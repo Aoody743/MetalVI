@@ -532,6 +532,19 @@ fn saturated_integer_pairs_pack_to_16_bits() {
 }
 
 #[test]
+fn normalized_float_pairs_pack_to_16_bits() {
+    // v_mov_b32 v2, 0; v_mov_b32 v3, 0; then v_cvt_pknorm_* v1, v2, v3.
+    let head = [0x7E04_0080u32, 0x7E06_0080];
+    let store = [0xD834_0000u32, 0x0000_0100, S_ENDPGM];
+    for (i, op) in [0xD769_0001u32, 0xD768_0001].into_iter().enumerate() {
+        let mut words = head.to_vec();
+        words.extend_from_slice(&[op, 0x0002_0702]);
+        words.extend_from_slice(&store);
+        lowers(&words, 0x8000).unwrap_or_else(|e| panic!("program {i}: {e}"));
+    }
+}
+
+#[test]
 #[ignore = "ours marks joins read through joins only with VICTORY_STRICT_JOINS (40 programs stop otherwise)"]
 fn a_missing_value_stays_missing_through_two_live_joins() {
     let mut words = [
