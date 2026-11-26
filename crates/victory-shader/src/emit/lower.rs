@@ -5958,7 +5958,10 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
+        let wide = name.ends_with("_b64")
+            || name.ends_with("_u64")
+            || name.ends_with("_i64")
+            || name == "s_bitreplicate_b64_b32";
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
             let nonzero = |l: &mut Self, a: V, b: V| {
@@ -6067,6 +6070,58 @@ impl<'a> Lower<'a> {
                     self.set(hi, Val::I32(rh));
                     let s = nonzero(self, rl, rh);
                     self.set(scc, Val::Bit(s));
+                    Ok(())
+                }
+                "s_bfm_b64" => {
+                    // ((1 << S0[5:0]) - 1) << S1[5:0]. No SCC.
+                    let (w, o) = (src32(self, 0)?, src32(self, 1)?);
+                    let c = self.cur;
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    let k63 = self.s.m.i32(63);
+                    let w = self.s.m.bin(c, Bin::And, w, k63);
+                    let w = self.s.m.cast(c, Cast::ZExt, w, i64t);
+                    let o = self.s.m.bin(c, Bin::And, o, k63);
+                    let o = self.s.m.cast(c, Cast::ZExt, o, i64t);
+                    let one = self.s.m.int_const(i64t, 1);
+                    let m = self.s.m.bin(c, Bin::Shl, one, w);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let r = self.s.m.bin(c, Bin::Shl, m, o);
+                    let k32 = self.s.m.int_const(i64t, 32);
+                    let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
+                    let rh = self.s.m.bin(c, Bin::LShr, r, k32);
+                    let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                    self.set(lo, Val::I32(rl));
+                    self.set(hi, Val::I32(rh));
+                    Ok(())
+                }
+                "s_bitreplicate_b64_b32" => {
+                    // Bit i of the 32-bit source to bits 2i and 2i+1. No SCC.
+                    let a = src32(self, 0)?;
+                    let c = self.cur;
+                    let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                    let halves = [
+                        (self.s.m.bin(c, Bin::And, a, low), lo),
+                        (self.s.m.bin(c, Bin::LShr, a, k16), hi),
+                    ];
+                    for (mut x, v) in halves {
+                        for (d, keep) in [
+                            (8, 0x00FF_00FF),
+                            (4, 0x0F0F_0F0F),
+                            (2, 0x3333_3333),
+                            (1, 0x5555_5555),
+                        ] {
+                            let d = self.s.m.i32(d);
+                            let t = self.s.m.bin(c, Bin::Shl, x, d);
+                            let t = self.s.m.bin(c, Bin::Or, x, t);
+                            let keep = self.s.m.i32(keep);
+                            x = self.s.m.bin(c, Bin::And, t, keep);
+                        }
+                        let one = self.s.m.i32(1);
+                        let t = self.s.m.bin(c, Bin::Shl, x, one);
+                        let x = self.s.m.bin(c, Bin::Or, x, t);
+                        self.set(v, Val::I32(x));
+                    }
                     Ok(())
                 }
                 "s_mov_b64" => {
@@ -6259,6 +6314,25 @@ impl<'a> Lower<'a> {
                     let nb = self.s.m.bin(c, Bin::Xor, bit, ones);
                     (self.s.m.bin(c, Bin::And, old, nb), None)
                 }
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // D = {S1 half, S0 half}. No SCC.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let c = self.cur;
+                let k16 = self.s.m.i32(16);
+                let a = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    let low = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    let high = self.s.m.i32(0xFFFF_0000);
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             "s_bfm_b32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -8654,11 +8728,34 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_cndmask_b32" => {
+                const UNTRACKED: Why = "a select on an untracked mask";
+                if let Some(&Operand::Const(k)) = v.src.get(2) {
+                    let x = crate::resource::inline(k).ok_or(UNTRACKED)?;
+                    let cond = if x == 0 {
+                        self.s.m.bool(false)
+                    } else if x == u32::MAX {
+                        self.s.m.bool(true)
+                    } else if self.mask_data == MaskData::Console && !self.local {
+                        let lo = self.s.m.i32(x);
+                        let hi = self.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 });
+                        self.cross_lane(false)?;
+                        self.lane_bit(self.cur, lo, Some(hi))
+                    } else {
+                        return Err("a constant lane mask");
+                    };
+                    if v.abs != 0 || v.neg != 0 {
+                        let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                        let r = self.s.m.select(self.cur, cond, bb, a);
+                        return float(self, r);
+                    }
+                    let (a, bb) = (s(self, 0)?, s(self, 1)?);
+                    let r = self.s.m.select(self.cur, cond, bb, a);
+                    return int(self, r);
+                }
                 let mask = match v.src.get(2) {
                     Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
                     _ => None,
                 };
-                const UNTRACKED: Why = "a select on an untracked mask";
                 let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
                     Some(m) => self.boolean(m, self.cur)?,
                     // A mask the code holds as a number (a constant bit
@@ -9977,6 +10074,22 @@ impl<'a> Lower<'a> {
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
                 self.s.m.bin(c, Bin::Add, n, b)
+            }
+            "v_mad_u32_u16" => {
+                // S0.u16 * S1.u16 + S2.u32, wrapping. op_sel bits 0 and 1
+                // pick the high halves. Bits 2 and 3, and integer source
+                // modifiers, are refused.
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                if v.opsel & 0b1100 != 0 || (v.abs | v.neg) & 0b11 != 0 {
+                    return Err("op_sel or modifiers on a 32-bit operand");
+                }
+                let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                let d = s(self, 2)?;
+                let c = self.cur;
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                self.s.m.bin(c, Bin::Add, m, d)
             }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
