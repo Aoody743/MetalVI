@@ -7982,8 +7982,26 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(rest) = name.strip_prefix("v_cmp_").or(name.strip_prefix("v_cmpx_")) {
-            let r = if v.dpp.is_some() {
-                Err("a compare with DPP")
+            // A full-mask DPP compare reads src0 from the lane `dpp` names
+            // (`src`, `half_src`, `fsrc`). A 64-bit compare reads a VGPR pair
+            // (`src64`), which that permute does not cover. Lanes a row or
+            // bank mask leaves out would keep their old bit; that is not
+            // modelled. Ported from Deya012/gta6-macos-metal@34de2dc3.
+            let r = if let Some(d) = v.dpp {
+                if rest.ends_with("64") {
+                    Err("a 64-bit compare with DPP")
+                } else {
+                    match self.dpp(inst, d) {
+                        Ok((_, Some(_))) => Err("a compare with DPP row masks or bounds"),
+                        Ok((x, None)) => {
+                            self.src0 = Some(x);
+                            let r = self.compare(inst, rest);
+                            self.src0 = None;
+                            r
+                        }
+                        Err(why) => Err(why),
+                    }
+                }
             } else {
                 self.compare(inst, rest)
             };

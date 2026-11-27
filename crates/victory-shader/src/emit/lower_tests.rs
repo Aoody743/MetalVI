@@ -532,6 +532,43 @@ fn saturated_integer_pairs_pack_to_16_bits() {
 }
 
 #[test]
+fn sixteen_bit_dpp_compares_lower_and_64_bit_ones_do_not() {
+    // The compare has to feed a branch. A lane mask nobody reads is recorded
+    // and the program still lowers, so a refusal would not surface.
+    let run = |cmp: [u32; 2], cmpx: bool| {
+        let mut words = vec![
+            0x7E04_02FF,
+            0x0000_3C00, // v_mov_b32 v2, 1.0f16
+            0x7E06_02FF,
+            0x0000_0204, // v_mov_b32 v3, class mask
+        ];
+        words.extend(cmp);
+        // s_cbranch_execnz / s_cbranch_vccnz over one nop.
+        words.push(if cmpx { 0xBF89_0001 } else { 0xBF87_0001 });
+        words.push(0xBF80_0000);
+        words.push(S_ENDPGM);
+        lowers(&words, 0x8000)
+    };
+    let why = |r: Result<(), crate::ShaderError>| match r {
+        Ok(()) => None,
+        Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(why(run([0x7D98_04FA, 0xFF4C_4E02], false)), None, "v_cmp_gt_f16");
+    assert_eq!(why(run([0x7D12_04FA, 0xFF08_1102], false)), None, "v_cmp_lt_i16");
+    assert_eq!(why(run([0x7D1E_06FA, 0xFF0C_1B02], false)), None, "v_cmp_class_f16");
+    assert_eq!(why(run([0x7D74_04FA, 0xFF0C_B102], true)), None, "v_cmpx_eq_u16");
+    assert_eq!(
+        why(run([0x7DC4_04FA, 0xFF0C_B102], false)),
+        Some("a 64-bit compare with DPP")
+    );
+    assert_eq!(
+        why(run([0x7D98_04FA, 0x530C_4E02], false)),
+        Some("a compare with DPP row masks or bounds")
+    );
+}
+
+#[test]
 fn a_clamped_unsigned_add_saturates() {
     // VOP3 v_add_nc_u32 v1, 1, 1 with the clamp bit. Opcode is the VOP2
     // opcode plus 0x100.
