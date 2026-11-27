@@ -516,6 +516,22 @@ fn packed_halves_bitmasks_and_constant_selects_lower() {
 }
 
 #[test]
+fn saturated_integer_pairs_pack_to_16_bits() {
+    // v_cvt_pk_u16_u32 v1, 1, 2 and v_cvt_pk_i16_i32 v1, 1, -1.
+    // VOP3: opcode at bits 25:16, vdst at 7:0; src0 at 8:0 and src1 at 17:9 of word 1.
+    let store = [0xD834_0000u32, 0x0000_0100, S_ENDPGM];
+    let programs = [
+        [0xD76A_0001, 0x0001_0481],
+        [0xD76B_0001, 0x0001_8281],
+    ];
+    for (i, head) in programs.into_iter().enumerate() {
+        let mut words = head.to_vec();
+        words.extend_from_slice(&store);
+        lowers(&words, 0x8000).unwrap_or_else(|e| panic!("program {i}: {e}"));
+    }
+}
+
+#[test]
 #[ignore = "ours marks joins read through joins only with VICTORY_STRICT_JOINS (40 programs stop otherwise)"]
 fn a_missing_value_stays_missing_through_two_live_joins() {
     let mut words = [
