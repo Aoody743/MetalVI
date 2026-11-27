@@ -532,6 +532,58 @@ fn saturated_integer_pairs_pack_to_16_bits() {
 }
 
 #[test]
+fn a_clamped_unsigned_add_saturates() {
+    // VOP3 v_add_nc_u32 v1, 1, 1 with the clamp bit. Opcode is the VOP2
+    // opcode plus 0x100.
+    let words = [0xD525_8001u32, 0x0001_0281, 0xD834_0000, 0x0000_0100, S_ENDPGM];
+    lowers(&words, 0x8000).unwrap();
+}
+
+#[test]
+fn buffer_atomic_sub_lowers_as_an_add() {
+    let words = [
+        0xBE85_0380u32,
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25,
+        0xBF8C_C07F,
+        0x7E00_0080, // v_mov_b32 v0, 0
+        0x7E0C_0281, // v_mov_b32 v6, 1
+        0xE0CC_1000,
+        0x8002_0600, // buffer_atomic_sub v6, v0, s[8:11], 0 offen
+        S_ENDPGM,
+    ];
+    let layout = vec![
+        RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 4,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        },
+        RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 1,
+        },
+    ];
+    let used = vec![UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    }];
+    lower_with(&words, layout, used).unwrap();
+}
+
+#[test]
 fn normalized_float_pairs_pack_to_16_bits() {
     // v_mov_b32 v2, 0; v_mov_b32 v3, 0; then v_cvt_pknorm_* v1, v2, v3.
     let head = [0x7E04_0080u32, 0x7E06_0080];
