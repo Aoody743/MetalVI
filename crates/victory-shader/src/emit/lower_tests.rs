@@ -642,6 +642,36 @@ fn a_signed_scalar_add_keeps_its_overflow_flag() {
 }
 
 #[test]
+fn a_buffer_load_through_the_code_table_lowers() {
+    // The console compiler's shape: s_getpc_b64, add 56, a 16-byte raw
+    // descriptor, buffer_load_dword. The table sits at byte 64. The load
+    // feeds a compare, so a refusal is not dropped.
+    let words = [
+        0x3402_0082u32,
+        0xBE84_1F00,
+        0x8004_FF04,
+        56,
+        0x8205_8005,
+        0xBE86_0390,
+        0xBE87_03FF,
+        0x3101_6FAC,
+        0x3604_0087,
+        0x3404_0482,
+        0xE030_1000,
+        0x8001_0302,
+        0xBF8C_3F70,
+        0x7D8A_0680,
+        0xBF87_0000,
+        S_ENDPGM,
+        11,
+        22,
+        33,
+        44,
+    ];
+    lowers(&words, 0x8000).expect("code-table buffer_load_dword");
+}
+
+#[test]
 fn a_clamped_unsigned_add_saturates() {
     // VOP3 v_add_nc_u32 v1, 1, 1 with the clamp bit. Opcode is the VOP2
     // opcode plus 0x100.
