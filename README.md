@@ -25,7 +25,7 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 The game boots, runs its menus, loads into the 3D world and plays the opening cutscene. **The 3D scene now draws and is lit**: the G-buffer is complete (streets, people, cars), and since 2026-11-29 the light volumes draw in full, so characters, grass, trees and buildings are lit. Exposure and bloom are still wrong: night street scenes drown in glow. It is **very slow: about 0.35 fps in 3D on an M1 Max** (Series X profile, new execution timeline and preparation path, stalls included), one frame every ~3 seconds, so the audio runs ahead of the picture. **It is not playable.**
 
-Why it is still slow: a per-frame time split (2026-11-29) shows the title's threads spend about 30% of the frame recording, much of it still for the old D3D12-era machinery (descriptor mirroring, 2.4 GB of shadow copies, per-frame hashing), and the execution timeline waits on a conservative in-flight budget while the GPU is only ~37% busy. The new preparation path is validated in game, so the old machinery can now be switched off, item by item; raising the in-flight budget first needs a residency-commit stall at 3D entry fixed.
+Why it is still slow: the GPU does about 1.2 s of work per 3D frame (the console target is 33 ms), and it is busy only about half the time because work waits on synchronization. Switching off the old D3D12-era machinery (done, on by default) freed CPU and memory but did not change the frame time. The next step is finding which passes cost the most GPU time, with per-pass timing on recorded frames.
 
 > ⚠️ **Safety:** experimental Metal paths have frozen whole Macs before (GPU work that ran for seconds; once a kernel panic). Runs now go through a supervisor with a GPU-time fuse, clamped indirect arguments, loop budgets and a hang watch, and none of the recent runs froze the machine. Still, **don't run the full game on a Mac that holds work you care about.**
 
@@ -44,7 +44,7 @@ Measured on an M1 Max (64 GB, macOS 15.7.9), Series X profile.
 | Mesh pipelines over Metal's 32 KiB output limit | ✅ 24 / 24 fit (output reordering, unread components trimmed, clip distances done in the pixel shader for the last one) |
 | Execution timeline (async queues, events, completion threads) | ✅ on by default since 2026-11-29 |
 | Independent preparation path (compute + draws) | ✅ validated in game, on by default since 2026-11-29: shadow mode finds 5 differences in 57,000 draws (timing races), the picture matches, the old preparation calls drop to zero |
-| Turning off the old D3D12-era machinery | 🚧 next; first attempt blocked by the residency-commit stall below |
+| Turning off the old D3D12-era machinery | ✅ on by default: draws go to Metal alone, D3D12 host copies, descriptor mirroring and write watch are skipped (per-frame texture hashing stays for now) |
 | Playable | ❌ not yet |
 
 ## Architecture
@@ -82,14 +82,14 @@ The plan is staged; each stage is merged behind a switch first and turned on onc
 
 ```mermaid
 flowchart LR
-    A["0–1 Safety<br/>✅"] --> B["R Root causes<br/>🟡 60%"] --> C["3 Timeline<br/>✅ default"] --> D["P Independent prep<br/>✅ in game"] --> E["O Old machinery off<br/>⏳"] --> F["Perf<br/>🟠"]
+    A["0–1 Safety<br/>✅"] --> B["R Root causes<br/>🟡 60%"] --> C["3 Timeline<br/>✅ default"] --> D["P Independent prep<br/>✅ in game"] --> E["O Old machinery off<br/>✅ default"] --> F["Perf<br/>🟠"]
     B -.-> G["C Picture<br/>🟡 70%"]
     classDef done fill:#2e7d32,color:#fff,stroke:#1b5e20
     classDef wip fill:#f9a825,color:#000,stroke:#f57f17
     classDef todo fill:#9e9e9e,color:#fff,stroke:#616161
-    class A,C,D done
+    class A,C,D,E done
     class B,G wip
-    class E,F todo
+    class F todo
 ```
 
 | Stage | What | Progress |
@@ -98,12 +98,13 @@ flowchart LR
 | R | Controlled game runs, root causes of hangs and black frames | 🟡 ~60% — span explosion, half-wave sync, loop skips, a host deadlock, depth/stencil views, stale spans fixed |
 | 3 | Execution timeline | ✅ on by default; in-flight budget tuned (200 ms) |
 | P | Independent preparation (compute, memory directory, draws) | ✅ validated in game, on by default |
-| O | Switch off descriptor mirroring → write watch → hashing → shadow copies | ⏳ next |
+| O | Switch off descriptor mirroring → write watch → hashing → shadow copies | ✅ default (hashing kept: macOS gives no CPU-write source to replace it) |
 | C | Picture correctness (lighting, exposure, bloom) | 🟡 ~75% — all shaders translate, all mesh pipelines fit, light volumes no longer cut by the indirect clamp; exposure/bloom under investigation with 3D frame packages |
 | Perf | Bounds-check allow-list (measured 15.6% on memory-heavy loops), pass merging, parallel encoding | 🟠 ~15% |
 | Later | Native ARM64 Wine + FEX, off Rosetta | ⏳ |
 
 Recent milestones:
+- **2026-11-29 (morning)** — the execution timeline, the independent preparation path and stage O are on by default; the stall when the game enters 3D drops from 16–17 s to ~5.5 s (rectangle pipelines translated a pixel-shader variant nobody used — 9 s — and re-specialized shared functions); the "stuck residency commit" reports were a stale hang-watch label.
 - **2026-11-29 (night)** — the independent preparation path passes in game (two of its bugs found by shadow mode and fixed: descriptors the title copies itself, and a per-remap walk that tripled frame time); first 3D frame package recorded and replayed; replaying it showed the indirect clamp cutting every light volume to a sliver — fixed, and scenes are now lit; a per-frame time split shows where the time goes.
 - **2026-11-29** — independent preparation for compute and draws merged; mirror eviction and batched residency wiring (opt-in); the hang watch publishes its phases soundly (community PR #1); the frame-package recorder records only the descriptor slots a frame uses and guards disk space — a recorded loading-screen frame replays offline, a 3D frame is next.
 - **2026-11-28** — execution timeline merged; every shader of the corpus translates; all over-limit mesh pipelines fit; stale title-memory spans eliminated; Series S multi-plane present fixed; switched to one console profile (Series X).
