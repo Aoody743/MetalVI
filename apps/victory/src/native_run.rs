@@ -10,7 +10,7 @@ use victory_loader::native::dll::{self, WithTitleDlls};
 use victory_loader::native::{self, NativeImage, teb};
 use victory_loader::{ImportResolver, UnimplementedPolicy};
 
-use crate::{Console, Unimplemented};
+use crate::{Console, Unimplemented, loader_lock::LoaderLock};
 
 pub fn run(
     exe: &Path,
@@ -39,11 +39,7 @@ pub fn run(
         Unimplemented::Trap => UnimplementedPolicy::Trap,
         Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
     };
-    let dlls = dll::map_title_dlls(image.info(), title_dir, &|name| {
-        !victory_hle::registry()
-            .iter()
-            .any(|module| module.serves(name))
-    })?;
+    let dlls = dll::map_title_dlls(image.info(), title_dir, &title_dll)?;
     let chain = WithTitleDlls { inner: resolver };
     for dll in &dlls {
         bind(&dll.name, &dll.image, &chain, policy)?;
@@ -90,6 +86,23 @@ pub fn run(
     unsafe { victory_gpu::object::set_table_bridge(bridge_gpu_table) };
     runtime::set_main_image(image.base());
     runtime::set_image_path(image.base(), &exe);
+    let title_dir = title_dir.to_owned();
+    let loader = LoaderLock::default();
+    let failed_loads = std::sync::Mutex::new(std::collections::HashMap::<String, String>::new());
+    runtime::set_title_dll_loader(Box::new(move |file| {
+        loader.hold(|| {
+            let name = file.to_ascii_lowercase();
+            let failed = || failed_loads.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(error) = failed().get(&name) {
+                return Err(error.clone());
+            }
+            load_late_dll(&name, &title_dir, resolver, policy).map_err(|error| {
+                let error = format!("{error:#}");
+                failed().insert(name, error.clone());
+                error
+            })
+        })
+    }));
 
     // TLS templates and callbacks refer to the image for the process lifetime.
     let image = Box::leak(Box::new(image));
@@ -113,6 +126,51 @@ pub fn run(
     victory_gpu::flush_pipeline_archive();
     anyhow::ensure!(code == 0, "title exited with {code:#010x}");
     Ok(())
+}
+
+fn title_dll(name: &str) -> bool {
+    !victory_hle::registry().iter().any(|module| module.serves(name))
+}
+
+fn load_late_dll(
+    file: &str,
+    title_dir: &Path,
+    resolver: &HleResolver,
+    policy: UnimplementedPolicy,
+) -> Result<Option<usize>> {
+    if let Some(base) = runtime::image_named(file) {
+        return Ok(Some(base));
+    }
+    let new = dll::map_title_dll(file, title_dir, &title_dll)?;
+    let chain = WithTitleDlls { inner: resolver };
+    let mut attached = 0;
+    let result = (|| {
+        for dll in &new {
+            bind(&dll.name, &dll.image, &chain, policy)?;
+            runtime::set_image_path(dll.image.base(), &dll.path);
+        }
+        for dll in &new {
+            // SAFETY: the loader registered TLS; all imports and image protections are ready.
+            let started = unsafe { native::attach_dll(&dll.image, 1, 0) };
+            anyhow::ensure!(started, "DllMain of {} returned FALSE", dll.name);
+            attached += 1;
+        }
+        for dll in &new {
+            native::register_dll_thread_notices(&dll.image);
+        }
+        Ok(new.last().map(|dll| dll.image.base()))
+    })();
+    if result.is_err() {
+        for dll in new[..attached].iter().rev() {
+            // SAFETY: this load attached the image on the calling thread.
+            unsafe { native::attach_dll(&dll.image, 0, 0) };
+        }
+        for dll in &new {
+            runtime::forget_image(dll.image.base());
+        }
+        dll::unpublish(&new);
+    }
+    result
 }
 
 extern "C" fn signal_metal_event(event: *mut c_void) {

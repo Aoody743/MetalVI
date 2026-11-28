@@ -54,6 +54,12 @@ pub fn find_base(base: usize) -> Option<&'static TitleDll> {
     registry().iter().find(|d| d.image.base() == base).copied()
 }
 
+/// Stops publishing DLLs from a failed load. Their images stay mapped
+/// because static TLS may already reference their templates.
+pub fn unpublish(dlls: &[&TitleDll]) {
+    registry().retain(|candidate| !dlls.iter().any(|dll| std::ptr::eq(*candidate, *dll)));
+}
+
 /// Maps the DLLs the title ships in `dir` that `main` imports, directly or
 /// through each other, in initialisation order (dependencies first). Only
 /// names `wanted` accepts are considered, so DLLs our runtime provides stay
@@ -77,7 +83,10 @@ pub fn map_title_dll(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<&'static TitleDll>> {
     let mut mapped = Vec::new();
-    map_dll(name, dir, wanted, &mut HashSet::new(), &mut mapped)?;
+    if let Err(error) = map_dll(name, dir, wanted, &mut HashSet::new(), &mut mapped) {
+        unpublish(&mapped);
+        return Err(error);
+    }
     Ok(mapped)
 }
 

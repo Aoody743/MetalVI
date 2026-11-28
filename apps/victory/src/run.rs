@@ -5,6 +5,8 @@ use anyhow::Result;
 use anyhow::Context;
 
 use crate::{Console, Unimplemented};
+#[cfg(windows)]
+use crate::loader_lock::LoaderLock;
 
 #[cfg(windows)]
 pub fn run(
@@ -351,61 +353,6 @@ impl LateDlls {
             }
             Err(error)
         })
-    }
-}
-
-/// The Windows loader lock's shape: one thread at a time, re-entered by
-/// the thread that holds it.
-#[cfg(windows)]
-#[derive(Default)]
-struct LoaderLock {
-    owner: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
-    free: std::sync::Condvar,
-}
-
-#[cfg(windows)]
-impl LoaderLock {
-    fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
-        let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let mut owner = lock();
-            while owner.0.is_some_and(|o| o != me) {
-                owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
-            }
-            *owner = (Some(me), owner.1 + 1);
-        }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
-        }
-        result
-    }
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn loader_lock_is_reentrant_and_exclusive() {
-        let lock = Arc::new(super::LoaderLock::default());
-        assert_eq!(lock.hold(|| lock.hold(|| 7)), 7);
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let other = lock.hold(|| {
-            let (theirs, their_order) = (lock.clone(), order.clone());
-            let other = std::thread::spawn(move || {
-                theirs.hold(|| their_order.lock().unwrap().push(2));
-            });
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            order.lock().unwrap().push(1);
-            other
-        });
-        other.join().unwrap();
-        assert_eq!(*order.lock().unwrap(), [1, 2]);
     }
 }
 

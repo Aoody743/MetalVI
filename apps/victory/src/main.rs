@@ -5,6 +5,8 @@
 
 mod census;
 mod inspect;
+#[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
+mod loader_lock;
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod native_run;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
