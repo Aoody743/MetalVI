@@ -342,6 +342,7 @@ fn force_runs_held_segment() {
 /// Eight rounds chained across the two queues by fences and a tag, with
 /// independent work in each round: (final memory, bottom-of-pipe writes in
 /// the order they ran, fence values, stats).
+#[allow(clippy::type_complexity)]
 fn chained_workload(sync: bool) -> (Vec<u32>, Vec<(usize, u32)>, [u64; 2], Stats) {
     let _pool = Pool::new();
     let g = Gpu::new();

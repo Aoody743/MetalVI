@@ -924,7 +924,7 @@ impl MetalBackend {
     /// Metal has no null texture in an argument buffer that is safe to read.
     fn null_texture(&self, words: Option<&[u32]>, unordered: bool) -> Option<DescriptorEntry> {
         let (type_, slices, format) = null_texture_shape(words, unordered);
-        let key = (0usize, [type_.0 as u32, format.0, u32::MAX, 0, 0, 0, 0, 0, 0, 0], unordered);
+        let key = (0usize, [type_.0, format.0, u32::MAX, 0, 0, 0, 0, 0, 0, 0], unordered);
         if let Some((_, e)) = self.views.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(*e);
         }
@@ -1089,7 +1089,7 @@ fn view_type(t: &MetalTexture, wanted: WMTTextureType, slices: u32) -> WMTTextur
         (b, w) if b == w => true,
         (T::WMTTextureType2D | T::WMTTextureType2DArray, T::WMTTextureType2D | T::WMTTextureType2DArray) => true,
         (T::WMTTextureType2DArray, T::WMTTextureTypeCube) => square && slices == 6,
-        (T::WMTTextureType2DArray, T::WMTTextureTypeCubeArray) => square && slices % 6 == 0 && slices > 0,
+        (T::WMTTextureType2DArray, T::WMTTextureTypeCubeArray) => square && slices.is_multiple_of(6) && slices > 0,
         _ => false,
     };
     if !ok {

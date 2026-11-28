@@ -152,7 +152,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("pipeline 1 created");
 
     let color = [0.86f32, 0.32, 0.55, 1.0];
-    let want1: Vec<[u8; 4]> = std::iter::repeat(expect_bgra(color)).take(BYTES / 4).collect();
+    let want1: Vec<[u8; 4]> = std::iter::repeat_n(expect_bgra(color), BYTES / 4).collect();
 
     let rt1 = device.new_texture(&rt_desc)?;
     let mut top1 = ps1.top_level.clone();

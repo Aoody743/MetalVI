@@ -941,6 +941,7 @@ fn frame_interval(frame: u64) {
     }
 }
 
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -1054,7 +1055,7 @@ fn present_frame(
     if crate::backend::metal_draw::draws_on()
         && let every = crate::backend::metal_draw::capture_every()
         && every > 0
-        && frame % every == 0
+        && frame.is_multiple_of(every)
         && planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
         && let Some(plane) = unsafe { plane_parameters.as_ref() }

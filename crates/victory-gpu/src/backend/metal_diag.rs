@@ -102,7 +102,7 @@ pub(crate) fn report(label: &str, command: usize, describe: impl FnOnce() -> Str
         if n < 64 || n.is_power_of_two() {
             // per loop: index, threads cut, header offset, the header's scalar joins
             let mut loops = Vec::new();
-            for &(d, n) in counts.iter().filter(|c| c.0 >= DIAG_LOOPS && (c.0 - DIAG_LOOPS) % DIAG_LOOP_DWORDS == 0) {
+            for &(d, n) in counts.iter().filter(|c| c.0 >= DIAG_LOOPS && (c.0 - DIAG_LOOPS).is_multiple_of(DIAG_LOOP_DWORDS)) {
                 let at = |i: u32| get(d + i);
                 let values: Vec<String> = (2..DIAG_LOOP_DWORDS).map(|i| format!("{:#x}", at(i))).collect();
                 loops.push(format!("loop{}:{n}@{:#x}[{}]", (d - DIAG_LOOPS) / DIAG_LOOP_DWORDS, at(1), values.join(" ")));

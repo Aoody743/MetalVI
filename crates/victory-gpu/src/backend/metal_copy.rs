@@ -184,7 +184,7 @@ fn mtl_fmt_class(fmt: u32) -> Option<MtlFmtClass> {
             MtlFmtClass { bytes: 8, block_w: 1, block_h: 1, family: 4 }
         }
         // 128-bit (16 B)
-        123 | 124 | 125 => MtlFmtClass { bytes: 16, block_w: 1, block_h: 1, family: 5 },
+        123..=125 => MtlFmtClass { bytes: 16, block_w: 1, block_h: 1, family: 5 },
         // BC1 (130, 131), BC4 (140, 141): 8 B per 4x4 block
         130 | 131 | 140 | 141 => MtlFmtClass { bytes: 8, block_w: 4, block_h: 4, family: 6 },
         // BC2 (132, 133), BC3 (134, 135), BC5 (142, 143), BC6H (150, 151), BC7 (152, 153): 16 B per 4x4 block
@@ -332,6 +332,7 @@ impl Tiler {
 
     /// Encodes one tile dispatch into `steps`:
     /// `src[src_offset + linear_row_pitch/image_pitch]` -> `dst[dst_offset + console tiled]`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode<'a>(
         &'a self,
         steps: &mut Vec<victory_metal::Compute<'a>>,

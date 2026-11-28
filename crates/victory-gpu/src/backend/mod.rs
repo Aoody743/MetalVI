@@ -3,7 +3,6 @@
 //! parts that touch Metal go through victory-metal (Windows/Wine only).
 
 // Not wired into the frame path yet (P1-4): kept compiled and tested.
-#[allow(dead_code)]
 pub mod metal_map;
 #[allow(dead_code)]
 pub mod metal_views;
@@ -36,7 +35,6 @@ pub mod metal_writeback;
 #[allow(dead_code)]
 pub mod metal_copy;
 // P2: graphics pipeline state → Metal descriptions (F7).
-#[allow(dead_code)]
 pub mod metal_render_map;
 #[cfg(windows)]
 pub mod metal_warm;
