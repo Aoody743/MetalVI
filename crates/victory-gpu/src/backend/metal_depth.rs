@@ -433,6 +433,24 @@ impl StencilTwin {
         }
     }
 
+    /// Every level and slice of the depth-stencil texture given what its
+    /// twins hold (`to_depth`), or the twins given what it holds, in a
+    /// command buffer of its own, waited for. For frame packages, which
+    /// read and write the texture itself while the twins are the truth.
+    pub(crate) fn sync_all(&self, device: &Device, queue: &victory_metal::Queue, to_depth: bool) -> Result<()> {
+        let cb = queue.command_buffer()?;
+        let mut scratch = None;
+        let levels = self.plane.mips.max(1);
+        let slices = self.plane.slices.max(1);
+        for level in 0..levels {
+            for slice in 0..slices {
+                self.copy_plane(device, &cb, &mut scratch, level as u16, slice as u16, to_depth)?;
+            }
+        }
+        cb.commit();
+        cb.wait()
+    }
+
     fn copy_plane(
         &self,
         device: &Device,

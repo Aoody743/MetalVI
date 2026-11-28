@@ -279,10 +279,34 @@ const TITLE_PAGES: u64 = 8;
 /// every page the GPU wrote must come out byte-identical.
 #[test]
 fn synthetic_compute_package_replays_byte_identical() {
+    synthetic_compute_package(false);
+}
+
+/// `VICTORY_METAL_PACKAGE_FROM_RUN`: the first run runs unrecorded; the
+/// package (its second run only) starts from the memory as that run left it
+/// (GPU writes and the CPU's changes after it) and replays byte identical.
+#[test]
+fn tail_only_package_starts_from_the_state_at_its_first_run() {
+    synthetic_compute_package(true);
+}
+
+/// Runs `ops` as [`run`] does with `rec` active.
+fn step(rec: &mut Recorder, backend: &MetalBackend, ops: &[Arc<MetalOp>]) {
+    if rec.take_run() {
+        let seen = rec.before(backend, ops);
+        assert!(backend.run(ops));
+        rec.after(&seen);
+    } else {
+        assert!(backend.run(ops));
+    }
+}
+
+/// Two runs recorded (`tail`: only the second, FROM_RUN=1) and replayed.
+fn synthetic_compute_package(tail: bool) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     let dxil = std::fs::read(dxil_dir().expect("F85 DXIL fixtures required").join("cs_order.dxil")).unwrap();
     let _pool = victory_metal::Pool::new();
-    let dir = std::env::temp_dir().join(format!("t3-framepkg-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("t3-framepkg-{}-{}", std::process::id(), u8::from(tail)));
     let _ = std::fs::remove_dir_all(&dir);
 
     // Title memory at an address the system picks, committed in the middle
@@ -374,9 +398,8 @@ fn synthetic_compute_package_replays_byte_identical() {
         let run2 = vec![mix_op(5, PAGE_OUT2), order_op(6, false)];
 
         let mut rec = Recorder::new(&dir, 7, 64 << 20).unwrap();
-        let seen = rec.before(&backend, &run1);
-        assert!(backend.run(&run1));
-        rec.after(&seen);
+        rec.from_run = FromRun::Run(u32::from(tail)).first(0);
+        step(&mut rec, &backend, &run1);
         // The CPU between the runs: a new input, and x changed after the GPU wrote it.
         // SAFETY: inside the allocation; the GPU is idle.
         unsafe {
@@ -385,9 +408,7 @@ fn synthetic_compute_package_replays_byte_identical() {
             }
             *words(PAGE_X) ^= 0x55;
         }
-        let seen = rec.before(&backend, &run2);
-        assert!(backend.run(&run2));
-        rec.after(&seen);
+        step(&mut rec, &backend, &run2);
         stats = rec.finish(Some(&backend)).unwrap();
         println!("recorded: {stats:?}");
 
@@ -409,7 +430,11 @@ fn synthetic_compute_package_replays_byte_identical() {
     assert_ne!(unsafe { VirtualFree(reserved as *mut core::ffi::c_void, 0, MEM_RELEASE) }, 0);
 
     // F1/F2: what the package holds.
-    assert_eq!((stats.runs, stats.ops, stats.dispatches, stats.indirect, stats.buffer_copies), (2, 7, 5, 1, 1));
+    if tail {
+        assert_eq!((stats.skipped_runs, stats.runs, stats.ops, stats.dispatches, stats.indirect, stats.buffer_copies), (1, 1, 2, 2, 0, 0));
+    } else {
+        assert_eq!((stats.skipped_runs, stats.runs, stats.ops, stats.dispatches, stats.indirect, stats.buffer_copies), (0, 2, 7, 5, 1, 1));
+    }
     assert_eq!(stats.unknown, 0, "unknown addresses: {:x?}", stats.unknown_samples);
     assert_eq!(stats.heap_unknown, 0, "unknown heap entries: {:x?}", stats.unknown_samples);
     assert_eq!(stats.pages, TITLE_PAGES, "only title pages are kept");
@@ -417,19 +442,29 @@ fn synthetic_compute_package_replays_byte_identical() {
     assert_eq!(stats.pipelines_without_source, 0);
     assert!(stats.stopped.is_none());
     let pkg = Package::open(&dir).unwrap();
-    assert_eq!(pkg.runs.len(), 2);
-    assert_eq!(pkg.runs[0].1.len(), 5);
     let epochs = |p: u64| -> Vec<u32> { pkg.memory.iter().filter(|m| m.va == page(p)).map(|m| m.epoch).collect() };
-    assert_eq!(epochs(PAGE_IN), vec![0, 1], "the CPU's new input is a second version");
-    assert_eq!(epochs(PAGE_X), vec![0, 1], "x changed by the CPU after the GPU wrote it");
-    assert_eq!(epochs(PAGE_OUT), vec![0], "the GPU's own writes are not stored again");
     let mut reference: Vec<u64> = pkg.reference.iter().map(|m| (m.va - title) / PAGE).collect();
     reference.sort_unstable();
-    assert_eq!(reference, vec![PAGE_X, PAGE_OUT, PAGE_COPY, PAGE_OUT2]);
+    if tail {
+        assert_eq!(pkg.runs.len(), 1);
+        assert_eq!(pkg.runs[0].1.len(), 2);
+        assert_eq!(epochs(PAGE_IN), vec![0], "the input as the CPU left it after run 1, once");
+        assert_eq!(epochs(PAGE_X), vec![0]);
+        assert_eq!(epochs(PAGE_OUT), vec![0], "run 1's GPU output is part of the start state");
+        assert_eq!(reference, vec![PAGE_X, PAGE_OUT2], "only the recorded run's writes are the reference");
+    } else {
+        assert_eq!(pkg.runs.len(), 2);
+        assert_eq!(pkg.runs[0].1.len(), 5);
+        assert_eq!(epochs(PAGE_IN), vec![0, 1], "the CPU's new input is a second version");
+        assert_eq!(epochs(PAGE_X), vec![0, 1], "x changed by the CPU after the GPU wrote it");
+        assert_eq!(epochs(PAGE_OUT), vec![0], "the GPU's own writes are not stored again");
+        assert_eq!(reference, vec![PAGE_X, PAGE_OUT, PAGE_COPY, PAGE_OUT2]);
+    }
     assert_eq!(pkg.heaps.len(), 2);
     assert_eq!((pkg.samplers.len(), pkg.typed.len()), (1, 1));
     let manifest = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
     assert!(manifest.contains("\"unknown_addresses\": 0"), "{manifest}");
+    assert!(manifest.contains(&format!("\"from_run\": {}", u8::from(tail))), "{manifest}");
 
     // F3: replay at the same addresses in a new backend.
     let placed = replay::place(&pkg).unwrap_or_else(|e| panic!("cannot place the title memory: {e}"));
@@ -438,14 +473,15 @@ fn synthetic_compute_package_replays_byte_identical() {
     let report = replay::replay(&backend, &pkg, &Options::default()).unwrap();
     println!("replay: {report:?}");
     assert_eq!(report.failed_run, None);
-    assert_eq!((report.runs, report.ops_run, report.pipelines_built), (2, 7, 2));
+    let (runs, ops) = if tail { (1, 2) } else { (2, 7) };
+    assert_eq!((report.runs, report.ops_run, report.pipelines_built), (runs, ops, 2));
     assert!(report.pipeline_errors.is_empty());
     assert_eq!(report.layout_mismatches + report.heap_capacity_mismatches, 0);
     assert_eq!(report.skipped_unsupported + report.skipped_no_pipeline + report.skipped_memory_directory + report.skipped_unmapped, 0);
     assert_eq!(report.zeroed_unknown + report.zeroed_texture + report.unmapped_title, 0);
     let cmp = replay::compare_reference(&pkg).unwrap();
     println!("compare: {cmp:?}");
-    assert_eq!(cmp.pages, 4);
+    assert_eq!(cmp.pages, if tail { 2 } else { 4 });
     assert!(cmp.differing.is_empty(), "differing pages: {:x?}", cmp.differing);
     // And the whole title range as the recording left it.
     for p in [PAGE_X, PAGE_OUT, PAGE_COPY, PAGE_OUT2, PAGE_IN, PAGE_TABLE, PAGE_RECORD] {
@@ -1174,13 +1210,92 @@ fn synthetic_rect_draw_package_replays_pixel_identical() {
 /// The frame to record: fixed, or by time (two frames past the first
 /// present after `seconds`, then fixed).
 #[test]
+fn from_run_parses_and_picks_the_first_recorded_run() {
+    assert_eq!(FromRun::parse(None), FromRun::All);
+    for v in ["", " ", "0", "-0", "x", "-x", "--3"] {
+        assert_eq!(FromRun::parse(Some(v)), FromRun::All, "{v:?}");
+    }
+    assert_eq!(FromRun::parse(Some("14")), FromRun::Run(14));
+    assert_eq!(FromRun::parse(Some(" -10 ")), FromRun::Last(10));
+    assert_eq!(FromRun::All.first(30), 0);
+    assert_eq!(FromRun::Run(14).first(30), 14);
+    assert_eq!(FromRun::Run(14).first(0), 14, "absolute: the frame before does not matter");
+    assert_eq!(FromRun::Last(10).first(30), 20);
+    assert_eq!(FromRun::Last(10).first(6), 0, "a short frame before: the whole frame");
+    assert_eq!(FromRun::Last(10).first(0), 0, "no frame before counted");
+}
+
+#[test]
 fn the_frame_is_chosen_by_number_or_by_time() {
-    let fixed = Settings { frame: 1100, seconds: None, dir: ".".into(), cap: 1 };
+    let fixed = Settings { frame: 1100, seconds: None, dir: ".".into(), cap: 1, from_run: FromRun::All };
     assert_eq!(target_frame(&fixed, 5), Some(1100));
     let _ = START.get_or_init(std::time::Instant::now);
-    let later = Settings { frame: 0, seconds: Some(3600), dir: ".".into(), cap: 1 };
+    let later = Settings { frame: 0, seconds: Some(3600), dir: ".".into(), cap: 1, from_run: FromRun::All };
     assert_eq!(target_frame(&later, 10), None, "not yet");
-    let now = Settings { frame: 0, seconds: Some(0), dir: ".".into(), cap: 1 };
+    let now = Settings { frame: 0, seconds: Some(0), dir: ".".into(), cap: 1, from_run: FromRun::All };
     assert_eq!(target_frame(&now, 10), Some(12));
     assert_eq!(target_frame(&now, 11), Some(12), "chosen once");
+}
+
+/// A twinned depth-stencil texture (A3: shaders write its twins) is read
+/// into a package as its twins hold it, and a replay's upload gives the
+/// twins what the package holds: a package that starts after the frame's
+/// classes were written (FROM_RUN) depth-tests against them, not against
+/// empty twins.
+#[test]
+fn package_textures_go_through_stencil_twins() {
+    use crate::backend::metal_depth::StencilTwin;
+    use victory_metal::sys::WMTPixelFormat as P;
+    // 16 × 16: every plane a whole number of the layout's 256-byte steps.
+    const N: u32 = 16;
+    let _pool = victory_metal::Pool::new();
+    let backend = MetalBackend::new().unwrap();
+    let desc = |format: u32, flags: u32| {
+        // SAFETY: ResourceDesc is an integer-only C record.
+        let mut d: crate::resource::ResourceDesc = unsafe { std::mem::zeroed() };
+        (d.width, d.height, d.dimension, d.format, d.flags, d.sample_count, d.mip_levels, d.depth_or_array_size) = (N.into(), N, 3, format, flags, 1, 1, 1);
+        d
+    };
+    let twinned = || {
+        let d = desc(19, 6);
+        assert!(StencilTwin::wanted(&d, P::WMTPixelFormatDepth32Float_Stencil8));
+        let depth = backend
+            .device
+            .new_texture(&victory_metal::texture::TextureDescriptor {
+                pixel_format: P::WMTPixelFormatDepth32Float_Stencil8,
+                width: N,
+                height: N,
+                usage: victory_metal::sys::WMTTextureUsage(1 | 2 | 4 | 0x10),
+                options: victory_metal::sys::WMTResourceOptions(0x20),
+                ..Default::default()
+            })
+            .unwrap();
+        let twin = Arc::new(StencilTwin::new(&backend.device, &depth, &d, 1, 1).unwrap());
+        crate::backend::metal_texture::MetalTexture { texture: depth, pixel: P::WMTPixelFormatDepth32Float_Stencil8, desc: d, mips: 1, slices: 1, companion: Default::default(), twin: Some(twin) }
+    };
+    // Classes (x + y) % 4 × 0x37800080 and mask 5 / 3, as the title's resolve writes them.
+    let unit = f32::from_bits(0x3780_0080);
+    let plane: Vec<u8> = (0..N * N).flat_map(|i| (((i % N + i / N) % 4) as f32 * unit).to_le_bytes()).collect();
+    let mask: Vec<u8> = (0..N * N).map(|i| if i % N < N / 2 { 5 } else { 3 }).collect();
+    let a = twinned();
+    let twin = a.twin.clone().unwrap();
+    let plane_def = draw::TexDef::of(1, 1, &twin.plane);
+    let mask_def = draw::TexDef::of(2, 2, &twin.stencil);
+    assert!(draw::write_texture(&backend, &twin.plane.texture, &plane_def, &plane));
+    assert!(draw::write_texture(&backend, &twin.stencil.texture, &mask_def, &mask));
+    let def = draw::TexDef::of(0, 0, &a);
+    let stale = draw::read_texture(&backend, &a.texture, &def).unwrap();
+    assert_ne!(&stale[..plane.len()], &plane[..], "the texture itself does not hold what the shaders wrote");
+    let bytes = draw::read_metal_texture(&backend, &a, &def).unwrap();
+    assert_eq!(bytes.len(), plane.len() + mask.len(), "depth plane, then stencil plane");
+    assert_eq!(&bytes[..plane.len()], &plane[..], "the depth plane as the twin holds it");
+    assert_eq!(&bytes[plane.len()..], &mask[..], "the stencil plane as the twin holds it");
+
+    // Replay: a fresh texture and twins, given the package's bytes.
+    let b = twinned();
+    assert!(draw::write_metal_texture(&backend, &b, &def, &bytes));
+    let twin = b.twin.clone().unwrap();
+    assert_eq!(draw::read_texture(&backend, &twin.plane.texture, &plane_def).unwrap(), plane, "the depth plane's twin");
+    assert_eq!(draw::read_texture(&backend, &twin.stencil.texture, &mask_def).unwrap(), mask, "the stencil twin");
+    assert_eq!(draw::read_texture(&backend, &b.texture, &def).unwrap(), bytes, "and the texture itself");
 }

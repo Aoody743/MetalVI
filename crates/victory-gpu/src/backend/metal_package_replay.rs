@@ -1012,7 +1012,7 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
         for v in pkg.texture_versions.iter().filter(|v| v.epoch == *run) {
             let (Some(f), Some(def), Some(t)) = (texture_file.as_mut(), pkg.texture_defs.get(v.id as usize), r.textures.get(&v.id)) else { continue };
             let bytes = read_blob(f, v.offset, v.len)?;
-            if draw::write_texture(m, &t.texture, def, &bytes) {
+            if draw::write_metal_texture(m, t, def, &bytes) {
                 r.report.texture_uploads += 1;
             } else {
                 r.report.texture_errors.push(format!("texture {}: upload failed", v.id));
@@ -1076,7 +1076,7 @@ impl Watcher {
         let mut out = Vec::new();
         for &id in &self.textures {
             let (Some(def), Some(t)) = (r.pkg.texture_defs.get(id as usize), r.textures.get(&id)) else { continue };
-            if let Some(bytes) = draw::read_texture(m, &t.texture, def) {
+            if let Some(bytes) = draw::read_metal_texture(m, t, def) {
                 out.push(((true, u64::from(id)), bytes));
             }
         }
@@ -1168,7 +1168,7 @@ pub(crate) fn compare_textures(m: &MetalBackend, pkg: &Package) -> Result<Compar
         let def = pkg.texture_defs.get(v.id as usize).ok_or("reference names an unknown texture")?;
         let t = m.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&(def.key as usize)).cloned().flatten();
         out.pages += 1;
-        let Some(got) = t.and_then(|t| draw::read_texture(m, &t.texture, def)) else {
+        let Some(got) = t.and_then(|t| draw::read_metal_texture(m, &t, def)) else {
             out.differing.push((u64::from(v.id), 0, want.len()));
             continue;
         };
@@ -1197,7 +1197,7 @@ pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package, out: Option<&Path>)
     for v in &pkg.texture_reference {
         let Some(def) = pkg.texture_defs.get(v.id as usize) else { continue };
         let t = m.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&(def.key as usize)).cloned().flatten();
-        let Some(bytes) = t.and_then(|t| draw::read_texture(m, &t.texture, def)) else { continue };
+        let Some(bytes) = t.and_then(|t| draw::read_metal_texture(m, &t, def)) else { continue };
         bin.write_all(&bytes).map_err(|e| e.to_string())?;
         super::put_u32(&mut idx, v.id);
         super::put_u32(&mut idx, u32::MAX);

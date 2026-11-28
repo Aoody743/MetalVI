@@ -8,6 +8,15 @@
 //! `VICTORY_METAL_PACKAGE_CAP_MB` (default 4096) of memory contents. Off by
 //! default: then the hooks cost one `OnceLock` read.
 //!
+//! Tail only: `VICTORY_METAL_PACKAGE_FROM_RUN=<n>` records the frame's runs
+//! from its run `n` on (0 = the first run after the present of frame n-1);
+//! `=-<k>` records its last `k` runs, counted by the run count of frame n-1.
+//! The runs before it run as usual, unrecorded; the package holds the memory
+//! and textures as they are when its first run starts, numbered from run 0
+//! (the manifest's `from_run` says which run of the frame that was). For
+//! late passes (lighting, exposure, bloom, tonemap) of frames too big or too
+//! slow to record whole. Default: the whole frame.
+//!
 //! What a package holds (all integers little endian):
 //! - `ops.bin`: per run a segment, per op a TLV; GPU addresses as [`Ref`]s
 //!   (title memory by host address, heaps by id, samplers/typed views by
@@ -801,6 +810,40 @@ pub(crate) struct Settings {
     pub(crate) seconds: Option<u64>,
     pub(crate) dir: PathBuf,
     pub(crate) cap: u64,
+    /// `VICTORY_METAL_PACKAGE_FROM_RUN`: the first run of the frame recorded.
+    pub(crate) from_run: FromRun,
+}
+
+/// Which of the frame's runs are recorded ([`Settings::from_run`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FromRun {
+    #[default]
+    All,
+    /// From this run of the frame on (0-based).
+    Run(u32),
+    /// The last this many runs, by the run count of the frame before.
+    Last(u32),
+}
+
+impl FromRun {
+    /// `<n>` or `-<k>` (`0`, `-0`, empty or unparsable: the whole frame).
+    pub(crate) fn parse(v: Option<&str>) -> Self {
+        let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Self::All };
+        match v.strip_prefix('-') {
+            Some(k) => k.parse().ok().filter(|&k| k > 0).map_or(Self::All, Self::Last),
+            None => v.parse().ok().filter(|&n| n > 0).map_or(Self::All, Self::Run),
+        }
+    }
+
+    /// The first run of the frame to record, given the frame before had
+    /// `previous_runs` runs.
+    pub(crate) fn first(self, previous_runs: u32) -> u32 {
+        match self {
+            Self::All => 0,
+            Self::Run(n) => n,
+            Self::Last(k) => previous_runs.saturating_sub(k),
+        }
+    }
 }
 
 /// `VICTORY_METAL_PACKAGE_FRAME` and friends, read once.
@@ -820,14 +863,15 @@ pub(crate) fn settings() -> Option<&'static Settings> {
         }
         let dir = std::env::var_os("VICTORY_METAL_PACKAGE_DIR").filter(|v| !v.is_empty()).map_or_else(|| PathBuf::from("."), PathBuf::from);
         let cap = std::env::var("VICTORY_METAL_PACKAGE_CAP_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4096) << 20;
-        tracing::warn!(frame, ?seconds, dir = %dir.display(), cap_mb = cap >> 20, "VICTORY_METAL_PACKAGE_FRAME/SECONDS: one frame's Metal work is recorded (slow frame)");
+        let from_run = FromRun::parse(std::env::var("VICTORY_METAL_PACKAGE_FROM_RUN").ok().as_deref());
+        tracing::warn!(frame, ?seconds, dir = %dir.display(), cap_mb = cap >> 20, ?from_run, "VICTORY_METAL_PACKAGE_FRAME/SECONDS: one frame's Metal work is recorded (slow frame)");
         // The variable only: asking the timeline here could start it early.
         if std::env::var("VICTORY_METAL_EXEC").as_deref() == Ok("1") {
             // Its timeline encodes compute (and with timeline draws, the
             // rest) without `queue::run_metal_checked`: those ops are missed.
             tracing::warn!("VICTORY_METAL_PACKAGE_FRAME with VICTORY_METAL_EXEC=1: timeline-encoded ops are not recorded; record with EXEC=0");
         }
-        Some(Settings { frame, seconds, dir, cap })
+        Some(Settings { frame, seconds, dir, cap, from_run })
     })
     .as_ref()
 }
@@ -851,6 +895,9 @@ fn target_frame(s: &Settings, frame: u64) -> Option<u64> {
     }
     Some(TARGET.load(Relaxed)).filter(|&n| n != 0)
 }
+
+/// Runs since the last present (counted only while a package is set up).
+static FRAME_RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The recording in progress (between the presents of frames n-1 and n).
 static ACTIVE: Mutex<Option<Recorder>> = Mutex::new(None);
@@ -889,8 +936,15 @@ pub(crate) fn run(m: &MetalBackend, ops: &[Arc<MetalOp>]) -> bool {
     if settings().is_none() {
         return m.run(ops);
     }
+    let index = FRAME_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(rec) = active.as_mut() else {
+    if active.is_none() && COLLECT.load(std::sync::atomic::Ordering::Relaxed) {
+        // The frame before the recorded one: its runs, to choose FROM_RUN by.
+        let [dispatches, draws, other] = run_shape(ops);
+        tracing::warn!(run = index, ops = ops.len(), dispatches, draws, other, "frame package: frame n-1 run");
+    }
+    let recorded = active.as_mut().is_some_and(Recorder::take_run);
+    let (true, Some(rec)) = (recorded, active.as_mut()) else {
         drop(active);
         return m.run(ops);
     };
@@ -898,6 +952,19 @@ pub(crate) fn run(m: &MetalBackend, ops: &[Arc<MetalOp>]) -> bool {
     let ok = m.run(ops);
     rec.after(&pages);
     ok
+}
+
+/// A run's ops as `[dispatches (direct and indirect), draws, the rest]`.
+pub(crate) fn run_shape(ops: &[Arc<MetalOp>]) -> [usize; 3] {
+    let mut n = [0; 3];
+    for op in ops {
+        n[match **op {
+            MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_) => 0,
+            MetalOp::Draw(_) => 1,
+            _ => 2,
+        }] += 1;
+    }
+    n
 }
 
 /// Free bytes for the caller on the volume of `dir`.
@@ -914,6 +981,7 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
 /// recording after frame n-1 and writes it out at frame n.
 pub(crate) fn frame_presented(frame: u64) {
     let Some(s) = settings() else { return };
+    let runs = FRAME_RUNS.swap(0, std::sync::atomic::Ordering::Relaxed);
     let Some(n) = target_frame(s, frame) else { return };
     if frame + 2 == n {
         collect_used(true);
@@ -935,7 +1003,8 @@ pub(crate) fn frame_presented(frame: u64) {
         match Recorder::new(&dir, n, s.cap) {
             Ok(mut r) => {
                 r.heap_filter = true;
-                tracing::warn!(dir = %dir.display(), "frame package: recording");
+                r.from_run = s.from_run.first(runs);
+                tracing::warn!(dir = %dir.display(), previous_frame_runs = runs, from_run = r.from_run, "frame package: recording");
                 *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             }
             Err(e) => tracing::error!(dir = %dir.display(), error = %e, "frame package: could not start"),
@@ -945,7 +1014,7 @@ pub(crate) fn frame_presented(frame: u64) {
         collect_used(false);
         let backend = super::BACKEND.get().and_then(Option::as_ref);
         match r.finish(backend) {
-            Ok(st) => tracing::warn!(runs = st.runs, ops = st.ops, unknown = st.unknown, memory_mb = st.memory_bytes >> 20, stopped = ?st.stopped, "frame package: written"),
+            Ok(st) => tracing::warn!(runs = st.runs, skipped_runs = st.skipped_runs, frame_runs = runs, ops = st.ops, unknown = st.unknown, memory_mb = st.memory_bytes >> 20, stopped = ?st.stopped, "frame package: written"),
             Err(e) => tracing::error!(error = %e, "frame package: could not be written"),
         }
     }
@@ -970,6 +1039,8 @@ struct HeapShadow {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Stats {
     pub(crate) runs: u32,
+    /// Runs of the frame before the first recorded one ([`FromRun`]).
+    pub(crate) skipped_runs: u32,
     pub(crate) ops: u64,
     pub(crate) dispatches: u64,
     pub(crate) indirect: u64,
@@ -1034,6 +1105,9 @@ pub(crate) struct Recorder {
     pending_written: BTreeSet<u32>,
     /// Only heap slots noted as used ([`note_used`]) count as referenced.
     pub(crate) heap_filter: bool,
+    /// The frame's first run recorded ([`FromRun::first`]); earlier ones
+    /// run unrecorded ([`Recorder::take_run`]).
+    pub(crate) from_run: u32,
 }
 
 /// The state of a recording before a run ([`Recorder::stop`]).
@@ -1101,7 +1175,18 @@ impl Recorder {
             graphics_bin: Vec::new(),
             pending_written: BTreeSet::new(),
             heap_filter: false,
+            from_run: 0,
         })
+    }
+
+    /// Whether the frame's next run is recorded: false (and counted) for
+    /// the runs before [`Self::from_run`].
+    pub(crate) fn take_run(&mut self) -> bool {
+        if self.stats.skipped_runs < self.from_run {
+            self.stats.skipped_runs += 1;
+            return false;
+        }
+        true
     }
 
     /// The address map of `m` now; ids are given to every heap, sampler,
@@ -1699,13 +1784,14 @@ impl Recorder {
         let samples = s.unknown_samples.iter().map(|v| format!("\"{v:#x}\"")).collect::<Vec<_>>().join(", ");
         let hashes = hashes.iter().map(|(n, h)| format!("    \"{n}\": \"{h}\"")).collect::<Vec<_>>().join(",\n");
         format!(
-            "{{\n  \"format\": \"victory-frame-package\",\n  \"version\": {VERSION},\n  \"frame\": {},\n  \"crate_version\": \"{}\",\n  \"commit\": \"{}\",\n  \"debug_assertions\": {},\n  \"diagnostics\": {},\n  \"msc_cache_key\": \"msc-4.0.3/bounds-check/v1\",\n  \"runs\": {},\n  \"ops\": {},\n  \"dispatches\": {},\n  \"indirect_dispatches\": {},\n  \"buffer_copies\": {},\n  \"ops_by_kind\": {{{kinds}}},\n  \"unsupported_ops_by_kind\": {{{unsupported}}},\n  \"unknown_addresses\": {},\n  \"heap_unknown\": {},\n  \"unknown_samples\": [{samples}],\n  \"heap_texture_view_refs\": {},\n  \"memory_directory_refs\": {},\n  \"pipelines\": {},\n  \"pipelines_without_source\": {},\n  \"pages\": {},\n  \"page_versions\": {},\n  \"unreadable_pages\": {},\n  \"memory_bytes\": {},\n  \"cap_bytes\": {},\n  \"heap_entries_written\": {},\n  \"heap_entries_unused_per_run_sum\": {},\n  \"reference_pages\": {},\n  \"pages_changed_by_cpu_after_last_run\": {},\n  \"remaps_under_spans_during_frame\": {},\n  \"stopped\": {},\n  \"graphics_pipelines\": {},\n  \"graphics_pipelines_without_source\": {},\n  \"textures\": {},\n  \"texture_versions\": {},\n  \"texture_bytes\": {},\n  \"textures_not_read\": {},\n  \"textures_with_stencil_twins\": {},\n  \"reference_textures\": {},\n  \"files\": {{\n{hashes}\n  }},\n  \"env\": {{\n{env}\n  }}\n}}\n",
+            "{{\n  \"format\": \"victory-frame-package\",\n  \"version\": {VERSION},\n  \"frame\": {},\n  \"crate_version\": \"{}\",\n  \"commit\": \"{}\",\n  \"debug_assertions\": {},\n  \"diagnostics\": {},\n  \"msc_cache_key\": \"msc-4.0.3/bounds-check/v1\",\n  \"runs\": {},\n  \"from_run\": {},\n  \"ops\": {},\n  \"dispatches\": {},\n  \"indirect_dispatches\": {},\n  \"buffer_copies\": {},\n  \"ops_by_kind\": {{{kinds}}},\n  \"unsupported_ops_by_kind\": {{{unsupported}}},\n  \"unknown_addresses\": {},\n  \"heap_unknown\": {},\n  \"unknown_samples\": [{samples}],\n  \"heap_texture_view_refs\": {},\n  \"memory_directory_refs\": {},\n  \"pipelines\": {},\n  \"pipelines_without_source\": {},\n  \"pages\": {},\n  \"page_versions\": {},\n  \"unreadable_pages\": {},\n  \"memory_bytes\": {},\n  \"cap_bytes\": {},\n  \"heap_entries_written\": {},\n  \"heap_entries_unused_per_run_sum\": {},\n  \"reference_pages\": {},\n  \"pages_changed_by_cpu_after_last_run\": {},\n  \"remaps_under_spans_during_frame\": {},\n  \"stopped\": {},\n  \"graphics_pipelines\": {},\n  \"graphics_pipelines_without_source\": {},\n  \"textures\": {},\n  \"texture_versions\": {},\n  \"texture_bytes\": {},\n  \"textures_not_read\": {},\n  \"textures_with_stencil_twins\": {},\n  \"reference_textures\": {},\n  \"files\": {{\n{hashes}\n  }},\n  \"env\": {{\n{env}\n  }}\n}}\n",
             self.frame,
             env!("CARGO_PKG_VERSION"),
             option_env!("VICTORY_GIT_COMMIT").unwrap_or("unknown"),
             cfg!(debug_assertions),
             cfg!(feature = "diagnostics"),
             s.runs,
+            s.skipped_runs,
             s.ops,
             s.dispatches,
             s.indirect,
