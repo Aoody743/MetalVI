@@ -270,3 +270,27 @@ fn an_overrun_packed_command_buffer_makes_its_indirect_ops_heavy() {
     s.check(mixed.len(), "alone round");
     work::LEARN_FOR_TEST.store(0, Ordering::Relaxed);
 }
+
+/// An indirect dispatch on the timeline's compute route (a command buffer
+/// of its own) is observed: its solo time is learned (twice seen, then an
+/// estimate under the window), so a long one is also logged by name.
+#[test]
+#[ignore = "requires Metal"]
+fn timeline_indirect_dispatches_are_observed() {
+    let _pool = victory_metal::Pool::new();
+    work::LEARN_FOR_TEST.store(1, Ordering::Relaxed);
+    let s = Setup::new();
+    let op = s.indirect(0, 64);
+    assert_eq!(work::cost(&op), (work::WINDOW_NS, false));
+    for round in 0..3 {
+        s.reset();
+        s.timeline.submit(0, segments(std::slice::from_ref(&op))).unwrap();
+        assert!(s.timeline.drain(Duration::from_secs(5)).unwrap());
+        assert!(s.timeline.stopped().is_none());
+        s.check(1, "indirect");
+        println!("round {round}: estimate {:?}", work::cost(&op));
+    }
+    let (est, packed) = work::cost(&op);
+    assert!(packed && est < work::WINDOW_NS, "{est}");
+    work::LEARN_FOR_TEST.store(0, Ordering::Relaxed);
+}

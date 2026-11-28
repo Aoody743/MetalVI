@@ -247,8 +247,12 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
         if steps.is_empty() { Ok(()) } else { e.cb.compute(&steps) }
     });
     let groups = u64::from(max).saturating_mul(u64::from(victory_metal::indirect::GROUPS_PER_RECORD)).saturating_mul(segments_of(&op));
-    Segment::new("title indirect compute", Work::Encode { ring_bytes: tables * 24, groups, encode })
-        .estimate(estimate)
+    // Its command buffer holds it alone: its time is its own (learned as a
+    // solo time with `VICTORY_METAL_INDIRECT_LEARN=1`, which only changes
+    // its in-flight reservation; logged when long, so a fuse names it).
+    let mut seg = Segment::new("title indirect compute", Work::Encode { ring_bytes: tables * 24, groups, encode });
+    seg.observe = Some(observer(vec![op.clone()]));
+    seg.estimate(estimate)
         .write(None, move || {
             if let Some(c) = for_report.get() {
                 // SAFETY: the write runs after the command buffer completed.
