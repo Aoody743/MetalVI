@@ -87,6 +87,9 @@ pub(crate) enum PDrawKind {
         /// The index buffer window, its type and capacity in indices.
         index: Option<(Ref, u8, u32)>,
     },
+    /// Rectangle emulation (MSC's geometry ABI): the draw's argument and
+    /// info words (`info[16..24]`, the index buffer address, zeroed: `index`).
+    Geometry { args: [u8; 20], info: [u8; 24], index: Option<Ref>, groups: [u64; 3], object_threads: [u64; 3], mesh_threads: [u64; 3] },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -323,6 +326,15 @@ pub(crate) fn put_draw(w: &mut Vec<u8>, d: &PDraw) {
             put_u8(w, t);
             put_u32(w, c);
         }
+        PDrawKind::Geometry { args, info, index, groups, object_threads, mesh_threads } => {
+            put_u8(w, 5);
+            w.extend_from_slice(args);
+            w.extend_from_slice(info);
+            put_opt_ref(w, index);
+            for v in groups.iter().chain(object_threads).chain(mesh_threads) {
+                put_u64(w, *v);
+            }
+        }
     }
 }
 
@@ -382,6 +394,16 @@ pub(crate) fn get_draw(r: &mut Reader<'_>) -> Option<PDraw> {
             let some = r.u8()? != 0;
             let index = (Ref::get(r)?, r.u8()?, r.u32()?);
             PDrawKind::Indirect { records, records_va, stride, max, count, count_va, index: some.then_some(index) }
+        }
+        5 => {
+            let args: [u8; 20] = r.bytes(20)?.try_into().ok()?;
+            let info: [u8; 24] = r.bytes(24)?.try_into().ok()?;
+            let index = get_opt_ref(r)?;
+            let mut v = [0u64; 9];
+            for x in &mut v {
+                *x = r.u64()?;
+            }
+            PDrawKind::Geometry { args, info, index, groups: [v[0], v[1], v[2]], object_threads: [v[3], v[4], v[5]], mesh_threads: [v[6], v[7], v[8]] }
         }
         _ => return None,
     };
@@ -506,6 +528,7 @@ pub(crate) fn draw_refs(d: &PDraw, out: &mut Vec<Ref>) {
             out.extend(*count);
             out.extend(index.map(|i| i.0));
         }
+        PDrawKind::Geometry { index, .. } => out.extend(*index),
         _ => {}
     }
 }
@@ -552,13 +575,107 @@ fn graphics_source(g: &Arc<MetalGraphics>) -> Option<Arc<GraphicsSource>> {
 /// Rectangle emulation and the debug fragment are not kept: their draws
 /// replay as pipelines without a source (skipped and counted).
 pub(crate) fn note_graphics(made: &Option<Arc<MetalGraphics>>, p: &crate::pipeline::host::HostPipeline, rects: bool) {
-    if super::settings().is_none() || rects {
+    if super::settings().is_none() {
         return;
     }
     let Some(g) = made else { return };
-    match derive(p) {
+    match if rects { derive_rects(p) } else { derive(p) } {
         Ok(src) => register_graphics(g, src),
         Err(e) => tracing::debug!(pipeline = %p.name, error = %e, "frame package: no source kept for a graphics pipeline"),
+    }
+}
+
+/// A rectangle-emulation pipeline's source, made again the way
+/// `make_graphics` makes it with `rects`: the vertex stage as an object
+/// stage with stage-in, `rect_list_gs` as the mesh stage.
+fn derive_rects(p: &crate::pipeline::host::HostPipeline) -> Result<GraphicsSource, String> {
+    use crate::backend::metal::{convert_cached, render_desc, root_params, static_samplers};
+    use crate::backend::metal_draw::{STAGE_FRAGMENT, STAGE_OBJECT};
+    use crate::backend::metal_render_map as map;
+    use victory_metal::msc::{Stage, convert_geometry, convert_geometry_vertex};
+    if p.mesh {
+        return Err("mesh pipeline cannot draw rectangles".into());
+    }
+    let input = p.metal_input.as_ref().ok_or("no graphics state kept")?;
+    let mm = map::map_pipeline_state(input);
+    let vs_host = &p.stages.iter().find(|s| s.shader.stage == "vertex").ok_or("no vertex stage")?.translated().host;
+    let ps_host = match p.stages.iter().find(|s| s.shader.stage == "pixel") {
+        Some(s) => Some(&s.shader.rect_translated().ok_or("pixel shader does not translate")?.host),
+        None => None,
+    };
+    let gs = victory_shader::emit::rect_list_gs(&vs_host.dxil, ps_host.map(|h| &h.dxil[..])).map_err(|e| format!("rect_list_gs: {e}"))?;
+    let elements = vertex_elements(input, p)?;
+    let (vs_params, vs_samplers) = (root_params(vs_host), static_samplers(vs_host));
+    let v = convert_geometry_vertex(&vs_host.dxil, &vs_params, &vs_samplers, &elements).map_err(|e| e.to_string())?;
+    let g = convert_geometry(&gs, &[], &[], v.vertex_output_size).map_err(|e| e.to_string())?;
+    let mut statics = Vec::new();
+    if !vs_samplers.is_empty() {
+        statics.push((STAGE_OBJECT, vs_params.len() as u32, vs_samplers));
+    }
+    let fragment = match ps_host {
+        Some(h) => {
+            let samplers = static_samplers(h);
+            if !samplers.is_empty() {
+                statics.push((STAGE_FRAGMENT, root_params(h).len() as u32, samplers));
+            }
+            let c = convert_cached(h, Stage::Fragment)?;
+            Some((Lib::Metallib(c.metallib), c.entry))
+        }
+        None => None,
+    };
+    Ok(GraphicsSource {
+        vertex: Some((Lib::Metallib(v.shader.shader.metallib), v.shader.shader.entry)),
+        fragment,
+        mesh: Some((Lib::Metallib(g.shader.metallib), g.shader.entry)),
+        stage_in: Some(Lib::Metallib(v.shader.stage_in)),
+        desc: render_desc(&mm),
+        dss: depth_stencil_desc(&mm, input),
+        static_samplers: statics,
+    })
+}
+
+/// The vertex inputs of `p` as `MetalBackend::vertex_inputs` makes them.
+fn vertex_elements<'a>(input: &'a crate::backend::metal_render_map::PipelineStateInput, p: &crate::pipeline::host::HostPipeline) -> Result<Vec<victory_metal::msc::VertexInput<'a>>, String> {
+    use victory_metal::msc::{VERTEX_TABLE_SLOTS, VertexInput};
+    if input.elements.is_empty() {
+        return Ok(Vec::new());
+    }
+    if input.elements.len() != p.inputs.len() {
+        return Err("vertex layout".into());
+    }
+    let mut elements = Vec::new();
+    for (source, resolved) in input.elements.iter().zip(&p.inputs) {
+        if source.input_slot as usize >= VERTEX_TABLE_SLOTS || !matches!(source.slot_class, 0 | 1) {
+            return Err("vertex input".into());
+        }
+        elements.push(VertexInput {
+            semantic: &source.semantic_name,
+            semantic_index: source.semantic_index,
+            format: resolved.format,
+            slot: source.input_slot,
+            offset: resolved.offset,
+            instance_step_rate: resolved.per_instance.then_some(source.instance_step_rate),
+        });
+    }
+    Ok(elements)
+}
+
+fn depth_stencil_desc(mm: &crate::backend::metal_render_map::RenderPipelineMap, input: &crate::backend::metal_render_map::PipelineStateInput) -> DepthStencilDesc {
+    let face = |f: &crate::backend::metal_render_map::StencilMap| StencilFace {
+        compare: f.compare as u64 as u8,
+        stencil_fail: f.stencil_fail as u64 as u8,
+        depth_fail: f.depth_fail as u64 as u8,
+        pass: f.depth_pass as u64 as u8,
+        read_mask: f.read_mask,
+        write_mask: f.write_mask,
+    };
+    let ds = &mm.depth_stencil;
+    DepthStencilDesc {
+        depth_compare: ds.depth_compare as u64 as u8,
+        depth_write: ds.depth_write,
+        stencil: input.depth_stencil.stencil_enable,
+        front: face(&ds.front),
+        back: face(&ds.back),
     }
 }
 
@@ -728,6 +845,10 @@ pub(crate) fn put_graphics(w: &mut Vec<u8>, id: u32, g: &MetalGraphics, source: 
         put_u64(w, t);
     }
     put_u8(w, g.geometry.is_some() as u8);
+    let cfg = g.geometry.map_or([0; 3], |c| [c.vertex_output_size, c.max_input_primitives, c.max_payload_size]);
+    for v in cfg {
+        put_u32(w, v);
+    }
     for c in g.colors {
         put_u32(w, c);
     }
@@ -766,7 +887,7 @@ pub(crate) struct GraphicsDef {
     pub(crate) vertex_slots: u32,
     pub(crate) mesh: bool,
     pub(crate) mesh_threads: [u64; 3],
-    pub(crate) geometry: bool,
+    pub(crate) geometry: Option<victory_metal::msc::GeometryConfig>,
     pub(crate) colors: [u32; 8],
     pub(crate) depth: u32,
     pub(crate) stencil: u32,
@@ -774,7 +895,10 @@ pub(crate) struct GraphicsDef {
     pub(crate) source: Option<GraphicsSource>,
 }
 
-pub(crate) fn get_graphics(r: &mut Reader<'_>) -> Option<GraphicsDef> {
+pub(crate) const GRAPHICS_MAGIC: &[u8; 8] = b"VPKGFX02";
+
+/// `version`: 1 (F4: a rectangle flag without its configuration) or 2.
+pub(crate) fn get_graphics(r: &mut Reader<'_>, version: u8) -> Option<GraphicsDef> {
     let id = r.u32()?;
     let name = r.text()?;
     let depth_write = r.u8()? != 0;
@@ -789,7 +913,9 @@ pub(crate) fn get_graphics(r: &mut Reader<'_>) -> Option<GraphicsDef> {
     let vertex_slots = r.u32()?;
     let mesh = r.u8()? != 0;
     let mesh_threads = [r.u64()?, r.u64()?, r.u64()?];
-    let geometry = r.u8()? != 0;
+    let some = r.u8()? != 0;
+    let cfg = if version >= 2 { [r.u32()?, r.u32()?, r.u32()?] } else { [0; 3] };
+    let geometry = some.then_some(victory_metal::msc::GeometryConfig { vertex_output_size: cfg[0], max_input_primitives: cfg[1], max_payload_size: cfg[2] });
     let mut colors = [0u32; 8];
     for c in &mut colors {
         *c = r.u32()?;
@@ -829,8 +955,8 @@ fn single_source(f: u8) -> u8 {
 pub(crate) fn build_graphics(m: &MetalBackend, def: &GraphicsDef) -> Result<MetalGraphics, String> {
     use victory_metal::ir::TopLevel;
     let s = def.source.as_ref().ok_or("no source recorded")?;
-    if def.geometry {
-        return Err("rectangle emulation is not replayed".into());
+    if def.geometry.is_some_and(|c| c.vertex_output_size == 0) {
+        return Err("a rectangle pipeline of a version 1 package (no configuration recorded)".into());
     }
     let lib = |l: &Lib| match l {
         Lib::Metallib(b) => m.device.library(b).map_err(|e| e.to_string()),
@@ -840,10 +966,12 @@ pub(crate) fn build_graphics(m: &MetalBackend, def: &GraphicsDef) -> Result<Meta
     let (vertex, fragment, mesh) = (f(&s.vertex)?, f(&s.fragment)?, f(&s.mesh)?);
     let stage_in = s.stage_in.as_ref().map(lib).transpose()?;
     let frag = fragment.as_ref().map(|(l, n)| (l, n.as_str()));
-    let make = |desc: &RenderPipelineDesc| match (&vertex, &mesh, &stage_in) {
-        (Some((l, n)), _, Some(sin)) => m.device.render_pipeline_stage_in((l, n), frag, desc, sin),
-        (Some((l, n)), _, None) => m.device.render_pipeline_desc((l, n), frag, desc),
-        (None, Some((l, n)), None) => m.device.mesh_render_pipeline_desc((l, n), frag, desc),
+    let make = |desc: &RenderPipelineDesc| match (def.geometry, &vertex, &mesh, &stage_in) {
+        (Some(cfg), Some((vl, vn)), Some((ml, mn)), Some(sin)) => m.device.geometry_render_pipeline_desc((vl, vn), (ml, mn), sin, frag, desc, cfg),
+        (Some(_), ..) => Err(victory_metal::Error("a rectangle pipeline without its object, mesh and stage-in libraries".into())),
+        (None, Some((l, n)), _, Some(sin)) => m.device.render_pipeline_stage_in((l, n), frag, desc, sin),
+        (None, Some((l, n)), _, None) => m.device.render_pipeline_desc((l, n), frag, desc),
+        (None, None, Some((l, n)), None) => m.device.mesh_render_pipeline_desc((l, n), frag, desc),
         _ => Err(victory_metal::Error("no vertex or mesh stage".into())),
     };
     let pso = match make(&s.desc) {
@@ -884,7 +1012,7 @@ pub(crate) fn build_graphics(m: &MetalBackend, def: &GraphicsDef) -> Result<Meta
         vertex_slots: def.vertex_slots,
         mesh: def.mesh,
         mesh_threads: def.mesh_threads,
-        geometry: None,
+        geometry: def.geometry,
         colors: def.colors,
         depth: def.depth,
         stencil: def.stencil,
@@ -1413,12 +1541,8 @@ impl DrawCtx<'_> {
         id
     }
 
-    /// `None` for rectangle emulation (not recorded yet).
     pub(crate) fn draw(&mut self, d: &MetalDraw) -> Option<PDraw> {
         let map = self.map;
-        if matches!(d.kind, DrawKind::Geometry { .. }) {
-            return None;
-        }
         let t = &d.targets;
         let mut targets = PTargets { stencil: t.stencil, width: t.width, height: t.height, samples: t.samples, ..Default::default() };
         for (i, c) in t.colors.iter().enumerate() {
@@ -1478,7 +1602,21 @@ impl DrawCtx<'_> {
                 count_va: *count_va,
                 index: index.as_ref().map(|(b, o, t, cap)| (map.address(b.gpu_address + o, Some(u64::from(*cap) * index_bytes(*t))), *t, *cap)),
             },
-            DrawKind::Geometry { .. } => return None,
+            DrawKind::Geometry { draw, .. } => {
+                let mut info = draw.info;
+                let address = u64::from_le_bytes(info[16..24].try_into().unwrap());
+                info[16..24].fill(0);
+                // An indexed draw (index type 1 or 2 in info[0..2]) names its index view.
+                let indexed = u16::from_le_bytes([info[0], info[1]]) != 0;
+                PDrawKind::Geometry {
+                    args: draw.args,
+                    info,
+                    index: (indexed && address != 0).then(|| map.address(address, None)),
+                    groups: draw.groups,
+                    object_threads: draw.object_threads,
+                    mesh_threads: draw.mesh_threads,
+                }
+            }
         };
         let v = &d.viewport;
         let s = &d.scissor;

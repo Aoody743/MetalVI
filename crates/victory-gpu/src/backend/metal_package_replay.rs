@@ -233,12 +233,14 @@ impl Package {
         let mut graphics = Vec::new();
         if let Ok(b) = crate::read_file(&dir.join("graphics.bin")) {
             let mut r = Reader::new(&b);
-            if r.bytes(8) != Some(b"VPKGFX01".as_slice()) {
-                return Err("graphics.bin: bad magic".into());
-            }
+            let version = match r.bytes(8) {
+                Some(b"VPKGFX01") => 1,
+                Some(m) if m == draw::GRAPHICS_MAGIC.as_slice() => 2,
+                _ => return Err("graphics.bin: bad magic".into()),
+            };
             let n = r.u32().ok_or("graphics.bin: truncated")?;
             for _ in 0..n {
-                graphics.push(draw::get_graphics(&mut r).ok_or("graphics.bin: truncated")?);
+                graphics.push(draw::get_graphics(&mut r, version).ok_or("graphics.bin: truncated")?);
             }
         }
         let mut texture_defs = Vec::new();
@@ -677,6 +679,22 @@ impl Replayer<'_> {
                     None => None,
                 };
                 DrawKind::Indirect { records, records_offset, records_va: *records_va, stride: *stride, max: *max, count, count_va: *count_va, index }
+            }
+            PDrawKind::Geometry { args, info, index, groups, object_threads, mesh_threads } => {
+                let mut info = *info;
+                let index = match index {
+                    Some(r) => {
+                        let Some((b, o)) = self.window(r) else {
+                            self.report.skipped_unmapped += 1;
+                            return None;
+                        };
+                        info[16..24].copy_from_slice(&(b.gpu_address + o).to_le_bytes());
+                        Some(b)
+                    }
+                    None => None,
+                };
+                let draw = victory_metal::msc::GeometryDraw { args: *args, info, groups: *groups, object_threads: *object_threads, mesh_threads: *mesh_threads };
+                DrawKind::Geometry { draw, _index: index }
             }
         };
         let v = d.viewport;

@@ -473,6 +473,20 @@ fn replay_package() {
     let _pool = victory_metal::Pool::new();
     let pkg = Package::open(std::path::Path::new(&dir)).unwrap();
     println!("package: {} runs, {} pipelines, {} memory pages, {} reference pages", pkg.runs.len(), pkg.pipelines.len(), pkg.memory.len(), pkg.reference.len());
+    // The ops, with the textures each reads and writes.
+    for (run, ops) in &pkg.runs {
+        for (i, op) in ops.iter().enumerate() {
+            let (mut reads, mut writes) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+            draw::op_textures(op, &mut reads, &mut writes);
+            let what = match op {
+                POp::Draw(d) => format!("draw pipeline {} {:?}", d.pipeline, std::mem::discriminant(&d.kind)),
+                POp::Dispatch { c, groups, .. } => format!("dispatch pipeline {} groups {groups:?}", c.pipeline),
+                POp::Unsupported { kind } => format!("unsupported kind {kind}"),
+                op => format!("kind {}", op.kind()),
+            };
+            println!("  run {run} op {i}: {what} textures {reads:?} written {writes:?}");
+        }
+    }
     // The memory goes in before the backend exists: its own allocations
     // must not take title addresses.
     if let Err(e) = replay::place(&pkg) {
@@ -530,6 +544,14 @@ fn draw_ops_round_trip() {
             count: Some(Ref::Title { va: 0x7100, len: 4 }),
             count_va: Some(0x7100),
             index: Some((Ref::Title { va: 0x8000, len: 1024 }, 1, 256)),
+        },
+        PDrawKind::Geometry {
+            args: [7; 20],
+            info: [3; 24],
+            index: Some(Ref::Title { va: 0xb000, len: 4096 }),
+            groups: [3, 1, 1],
+            object_threads: [9, 1, 1],
+            mesh_threads: [3, 1, 1],
         },
     ];
     let mut ops: Vec<POp> = kinds
@@ -1001,5 +1023,123 @@ fn cap_reached_mid_run_stops_at_the_last_whole_run() {
     assert_eq!(pkg.runs.len(), 1);
     assert_eq!(pkg.memory.len(), 8);
     assert!(pkg.memory.iter().all(|m| m.epoch == 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn rect_dir() -> Option<std::path::PathBuf> {
+    let default = std::path::Path::new(r"Z:\Users\aoody743\Documents\GTA VI\metal-backend\flash\F37");
+    default.join("rect_gs_a.dxil").exists().then(|| default.to_path_buf())
+}
+
+/// Rectangle emulation recorded and replayed: MSC's geometry pipeline (the
+/// vertex shader as an object stage with stage-in, `rect_list_gs` as the
+/// mesh stage; F37's fixtures, as `rectangle_probe` case 2), three
+/// rectangles over a cleared target; the target must replay identical.
+#[test]
+fn synthetic_rect_draw_package_replays_pixel_identical() {
+    use crate::backend::metal_draw::{Attachment, DrawKind, MetalClear, MetalDraw, MetalGraphics, STAGE_FRAGMENT, STAGE_OBJECT, StageBind, Targets};
+    use victory_metal::msc::{self, Stage};
+    use victory_metal::render::{ColorDesc, DepthStencilDesc, RenderPipelineDesc};
+    use victory_metal::sys::{WMTPixelFormat as P, WMTScissorRect, WMTViewport};
+    const K_RECT: usize = 0x7e57_2001;
+    let fixtures = rect_dir().expect("F37 rectangle fixtures required");
+    let read = |n: &str| std::fs::read(fixtures.join(n)).unwrap();
+    let _pool = victory_metal::Pool::new();
+    let dir = std::env::temp_dir().join(format!("t3-framepkg-rect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let stats;
+    {
+        let backend = MetalBackend::new().unwrap();
+        let rt = title_texture(&backend, K_RECT, 28, 1, P::WMTPixelFormatRGBA8Unorm, 64);
+        let v = msc::convert_geometry_vertex(&read("vs_a.dxil"), &[], &[], &[]).unwrap();
+        let g = msc::convert_geometry(&read("rect_gs_a.dxil"), &[], &[], v.vertex_output_size).unwrap();
+        let f = msc::convert(&read("ps_a.dxil"), Stage::Fragment, &[], &[]).unwrap();
+        let mut desc = RenderPipelineDesc { topology_class: 3, sample_count: 1, ..Default::default() };
+        desc.colors[0] = ColorDesc { pixel_format: P::WMTPixelFormatRGBA8Unorm.0, write_mask: 15, ..Default::default() };
+        let always = DepthStencilDesc { depth_compare: 7, ..Default::default() };
+        let pso = {
+            let (ol, sin, ml, fl) = (
+                backend.device.library(&v.shader.shader.metallib).unwrap(),
+                backend.device.library(&v.shader.stage_in).unwrap(),
+                backend.device.library(&g.shader.metallib).unwrap(),
+                backend.device.library(&f.metallib).unwrap(),
+            );
+            backend.device.geometry_render_pipeline_desc((&ol, &v.shader.shader.entry), (&ml, &g.shader.entry), &sin, Some((&fl, &f.entry)), &desc, g.config).unwrap()
+        };
+        let graphics = Arc::new(MetalGraphics {
+            cost_ns: Default::default(),
+            name: "rectangles".into(),
+            pso,
+            dss: backend.device.depth_stencil_state(&always).unwrap(),
+            depth_write: false,
+            raster: [0, 0, 0, 1],
+            bias: [0.0; 3],
+            stages: vec![(v.shader.shader.top_level.clone(), STAGE_OBJECT), (f.top_level.clone(), STAGE_FRAGMENT)],
+            vertex_slots: 0,
+            mesh: false,
+            mesh_threads: [1; 3],
+            geometry: Some(g.config),
+            colors: [P::WMTPixelFormatRGBA8Unorm.0, 0, 0, 0, 0, 0, 0, 0],
+            depth: 0,
+            stencil: 0,
+            samples: 1,
+        });
+        draw::register_graphics(&graphics, draw::GraphicsSource {
+            vertex: Some((draw::Lib::Metallib(v.shader.shader.metallib.clone()), v.shader.shader.entry.clone())),
+            fragment: Some((draw::Lib::Metallib(f.metallib.clone()), f.entry.clone())),
+            mesh: Some((draw::Lib::Metallib(g.shader.metallib.clone()), g.shader.entry.clone())),
+            stage_in: Some(draw::Lib::Metallib(v.shader.stage_in.clone())),
+            desc,
+            dss: always,
+            static_samplers: Vec::new(),
+        });
+        let target = Attachment { resource: K_RECT, texture: rt.texture.clone(), pixel: rt.pixel.0, level: 0, slice: 0, width: 64, height: 64, samples: 1, companion: None, twin: None };
+        let mut targets = Targets::default();
+        targets.colors[0] = Some(target.clone());
+        targets.finish();
+        let stage = |bind, top: &TopLevel| StageBind { bind, top: top.bytes.clone(), tables: Vec::new(), heap: None, sampler_heap: None };
+        let ops = vec![
+            Arc::new(MetalOp::Clear(MetalClear { target, color: Some([0.0, 0.0, 0.0, 1.0]), depth: None, stencil: None, has_stencil: false, rects: Vec::new() })),
+            Arc::new(MetalOp::Draw(MetalDraw {
+                trace_inputs: Vec::new(),
+                pso: graphics.clone(),
+                targets: Arc::new(targets),
+                stages: vec![stage(STAGE_OBJECT, &v.shader.shader.top_level), stage(STAGE_FRAGMENT, &f.top_level)],
+                vertex: None,
+                viewport: WMTViewport { originX: 0.0, originY: 0.0, width: 64.0, height: 64.0, znear: 0.0, zfar: 1.0 },
+                scissor: WMTScissorRect { x: 0, y: 0, width: 64, height: 64 },
+                blend: [1.0; 4],
+                stencil_ref: 0,
+                primitive: 3,
+                kind: DrawKind::Geometry { draw: g.config.draw(9, 1, 0, 0, None).unwrap(), _index: None },
+            })),
+        ];
+        let mut rec = Recorder::new(&dir, 3, 64 << 20).unwrap();
+        let seen = rec.before(&backend, &ops);
+        assert!(backend.run(&ops));
+        rec.after(&seen);
+        stats = rec.finish(Some(&backend)).unwrap();
+        println!("recorded: {stats:?}");
+    }
+    assert_eq!((stats.runs, stats.ops), (1, 2));
+    assert!(stats.unsupported.is_empty(), "the rectangle draw is recorded: {:?}", stats.unsupported);
+    assert_eq!((stats.graphics_pipelines, stats.graphics_without_source), (1, 0));
+    assert_eq!(stats.textures.reference, 1);
+    let pkg = Package::open(&dir).unwrap();
+    {
+        let r = &pkg.texture_reference[0];
+        let bin = std::fs::read(dir.join("reference").join("textures.bin")).unwrap();
+        let lit = bin[r.offset as usize..(r.offset + r.len) as usize].chunks_exact(4).filter(|p| p[..3] != [0, 0, 0]).count();
+        println!("reference: {lit} lit pixels");
+        assert_eq!(lit, 3 * 16 * 16, "three 16x16 rectangles");
+    }
+    let backend = MetalBackend::new().unwrap();
+    let report = replay::replay(&backend, &pkg, &Options::default()).unwrap();
+    println!("replay: {report:?}");
+    assert_eq!((report.ops_run, report.graphics_built, report.skipped_unsupported), (2, 1, 0));
+    assert!(report.graphics_errors.is_empty(), "{:?}", report.graphics_errors);
+    let cmp = replay::compare_textures(&backend, &pkg).unwrap();
+    println!("textures: {cmp:?}");
+    assert_eq!((cmp.pages, cmp.identical), (1, 1), "{:?}", cmp.differing);
     let _ = std::fs::remove_dir_all(&dir);
 }

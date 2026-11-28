@@ -1612,7 +1612,7 @@ impl Recorder {
         let mut pipelines = b"VPKPIP01".to_vec();
         put_u32(&mut pipelines, self.stats.pipelines);
         pipelines.extend_from_slice(&self.pipelines_bin);
-        let mut graphics = b"VPKGFX01".to_vec();
+        let mut graphics = draw::GRAPHICS_MAGIC.to_vec();
         put_u32(&mut graphics, self.graphics.len() as u32);
         graphics.extend_from_slice(&self.graphics_bin);
         self.stats.graphics_pipelines = self.graphics.len() as u32;
