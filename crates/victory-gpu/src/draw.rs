@@ -339,6 +339,30 @@ fn mesh_kept(pipeline: usize) -> bool {
 }
 
 /// Draws recorded on the host GPU since the last frame line.
+/// Draws go to Metal alone, with no D3D12 host recording (stage O, O1):
+/// `VICTORY_METAL_HOST_DRAWS=0` with `VICTORY_METAL_PREP=on` and Metal
+/// draws on. The independent binding layer builds them from the title's
+/// state; the host prepare (descriptor tables, host shadow copies of vertex
+/// and index buffers, resource states) and the host draw are skipped. Off
+/// by default; without the layer, Metal draws still need the record step.
+#[cfg(windows)]
+fn metal_draws_alone() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_HOST_DRAWS").is_ok_and(|v| v == "0")
+            && crate::backend::metal::prep::mode() == crate::backend::metal::prep::Mode::On;
+        if on {
+            tracing::warn!("VICTORY_METAL_HOST_DRAWS=0: draws go to Metal alone (no D3D12 host recording)");
+        }
+        on
+    }) && crate::backend::metal_draw::draws_on()
+}
+
+#[cfg(not(windows))]
+fn metal_draws_alone() -> bool {
+    false
+}
+
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
@@ -3111,6 +3135,16 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        #[cfg(windows)]
+        if metal_draws_alone() {
+            if mesh_test() != 1 && mesh_kept(self.pipeline) {
+                self.metal_draw(crate::backend::metal_draw::DrawKindIn::Mesh { groups: x });
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -3438,6 +3472,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        #[cfg(windows)]
+        if metal_draws_alone() {
+            // Rectangles, fans and quads: the Metal draw handles them itself.
+            self.metal_draw(crate::backend::metal_draw::DrawKindIn::Vertices { count: vertices, instances, first, first_instance });
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -3604,6 +3645,16 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
+        #[cfg(windows)]
+        if metal_draws_alone() {
+            if lost {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.metal_draw(crate::backend::metal_draw::DrawKindIn::Indexed { count: indices, instances, first, base, first_instance });
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         let expansion = crate::primitive::ListExpansion::from_topology(self.topology);
         let ran = !lost
             && self.prepare(list, expansion.is_none())
@@ -3715,6 +3766,9 @@ impl State {
             self.metal_dispatch_indirect(p, arguments, stride, max, count);
         } else if crate::backend::metal_draw::draws_on() && (kind == DRAW || kind == INDEXED || kind == MESH) && !made_rects {
             self.metal_draw(crate::backend::metal_draw::DrawKindIn::Indirect { indexed: kind == INDEXED, records: arguments, stride, max, count });
+            if metal_draws_alone() {
+                return true;
+            }
         }
         let len = u64::from(stride) * u64::from(max);
         let Some(args) = crate::shadow::find_any(arguments, len) else {
