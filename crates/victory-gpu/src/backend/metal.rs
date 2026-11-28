@@ -2918,6 +2918,10 @@ mod archive_tests;
 #[path = "metal_mesh32k_tests.rs"]
 mod mesh32k_tests;
 
+#[cfg(test)]
+#[path = "metal_entry_compile_tests.rs"]
+mod entry_compile_tests;
+
 /// Names what a command buffer that does not complete was running: a
 /// GPU-side hang (a shader that never ends) blocks `cb.wait()` with no
 /// error and no log, and the title stops presenting.

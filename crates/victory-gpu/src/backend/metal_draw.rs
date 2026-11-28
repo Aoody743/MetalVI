@@ -155,7 +155,7 @@ impl MetalBackend {
     }
 
     fn make_graphics(&self, p: &HostPipeline, rects: bool) -> Result<MetalGraphics, String> {
-        use victory_metal::msc::{Stage, convert_geometry, convert_geometry_vertex, convert_vertex_with_stage_in};
+        use victory_metal::msc::{Stage, convert_vertex_with_stage_in};
         let input = p.metal_input.as_ref().ok_or("no graphics state kept")?;
         let m = map::map_pipeline_state(input);
         map::check_integer_blending(&m.color)?;
@@ -175,34 +175,40 @@ impl MetalBackend {
             let vs_stage = p.stages.iter().find(|s| s.shader.stage == "vertex").ok_or("no vertex stage for rectangles")?;
             let ps_stage = p.stages.iter().find(|s| s.shader.stage == "pixel");
             let vs_host = &vs_stage.translated().host;
+            let t_pixel = std::time::Instant::now();
             let ps_host = match ps_stage {
                 Some(s) => Some(&s.shader.rect_translated().ok_or("pixel shader does not translate")?.host),
                 None => None,
             };
+            compile_timing::part(2, t_pixel.elapsed());
             let t_conv = std::time::Instant::now();
             let gs_dxil = victory_shader::emit::rect_list_gs(&vs_host.dxil, ps_host.map(|h| &h.dxil[..]))
                 .map_err(|e| format!("rect_list_gs: {e}"))?;
             let elements = Self::vertex_inputs(input, p, &mut vertex_slots)?;
             let vs_params = root_params(vs_host);
             let vs_samplers = static_samplers(vs_host);
-            let mut v = convert_geometry_vertex(&vs_host.dxil, &vs_params, &vs_samplers, &elements)
-                .map_err(|e| e.to_string())?;
-            self.bind_static_samplers(&mut v.shader.shader.top_level, vs_params.len(), &vs_samplers)?;
-            let g = convert_geometry(&gs_dxil, &[], &[], v.vertex_output_size).map_err(|e| e.to_string())?;
+            let v = rect_conv::vertex(&vs_host.dxil, &vs_params, &vs_samplers, &elements)?;
+            let mut v_top = v.shader.shader.top_level.clone();
+            self.bind_static_samplers(&mut v_top, vs_params.len(), &vs_samplers)?;
+            let g = rect_conv::geometry(&gs_dxil, v.vertex_output_size)?;
             compile_timing::part(0, t_conv.elapsed());
             let t_lib = std::time::Instant::now();
-            let olib = self.device.library(&v.shader.shader.metallib).map_err(|e| e.to_string())?;
-            let sin = self.device.library(&v.shader.stage_in).map_err(|e| e.to_string())?;
-            let mlib = self.device.library(&g.shader.metallib).map_err(|e| e.to_string())?;
+            // Shared library objects: victorymetal then specializes a vertex
+            // shader's object function once for all pixel shaders it meets.
+            let olib = self.device.library_shared(&v.shader.shader.metallib).map_err(|e| e.to_string())?;
+            let sin = self.device.library_shared(&v.shader.stage_in).map_err(|e| e.to_string())?;
+            let mlib = self.device.library_shared(&g.shader.metallib).map_err(|e| e.to_string())?;
             compile_timing::part(1, t_lib.elapsed());
+            let t_frag = std::time::Instant::now();
             let mut f = ps_host.map(|h| convert_cached(h, Stage::Fragment)).transpose()?;
             if let (Some(h), Some(c)) = (ps_host, &mut f) {
                 self.bind_static_samplers(&mut c.top_level, root_params(h).len(), &static_samplers(h))?;
             }
-            let flib = f.as_ref().map(|c| self.device.library(&c.metallib).map_err(|e| e.to_string())).transpose()?;
+            let flib = f.as_ref().map(|c| self.device.library_shared(&c.metallib).map_err(|e| e.to_string())).transpose()?;
+            compile_timing::part(3, t_frag.elapsed());
             for s in &p.stages {
                 match s.shader.stage {
-                    "vertex" => stages.push((v.shader.shader.top_level.clone(), STAGE_OBJECT)),
+                    "vertex" => stages.push((v_top.clone(), STAGE_OBJECT)),
                     "pixel" => {
                         if let Some(c) = &f {
                             stages.push((c.top_level.clone(), STAGE_FRAGMENT));
@@ -211,8 +217,8 @@ impl MetalBackend {
                     other => return Err(format!("{other} stage")),
                 }
             }
-            vertex = Some((olib, v.shader.shader.entry));
-            mesh = Some((mlib, g.shader.entry));
+            vertex = Some((olib, v.shader.shader.entry.clone()));
+            mesh = Some((mlib, g.shader.entry.clone()));
             stage_in = Some(sin);
             if let (Some(lib), Some(c)) = (flib, f) {
                 fragment = Some((lib, c.entry));
@@ -294,7 +300,12 @@ impl MetalBackend {
             (None, None, Some((l, n)), None) => self.device.mesh_render_pipeline_desc((l, n), frag, desc),
             _ => Err(victory_metal::Error("no vertex or mesh stage".into())),
         };
-        let pso = match make(&desc) {
+        let t_pso = std::time::Instant::now();
+        let made = make(&desc);
+        if geometry_config.is_some() {
+            compile_timing::part(4, t_pso.elapsed());
+        }
+        let pso = match made {
             Ok(pso) => pso,
             Err(e) if e.to_string().contains("index(1)") => {
                 for c in &mut desc.colors {
@@ -1209,8 +1220,10 @@ pub(crate) mod compile_timing {
     static NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static SLOWEST: Mutex<Vec<(u64, usize, String)>> = Mutex::new(Vec::new());
     /// Parts of the rectangle-emulation path: MSC conversions (with the
-    /// generated geometry shader), library loads.
-    static PART_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// generated geometry shader), library loads, the pixel shader's
+    /// rectangle variant, its fragment conversion and library, the
+    /// pipeline (`VM_NewGeometryPipeline`, through the archive if any).
+    static PART_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
     pub(crate) fn part(which: usize, took: std::time::Duration) {
         PART_NS[which].fetch_add(took.as_nanos() as u64, Relaxed);
@@ -1229,9 +1242,175 @@ pub(crate) mod compile_timing {
         if total % 64 == 0 {
             let by: Vec<String> = (0..4).map(|k| format!("{}={}/{}ms", KINDS[k], N[k].load(Relaxed), NS[k].load(Relaxed) / 1_000_000)).collect();
             let slow: Vec<String> = SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(ns, k, n)| format!("{}ms {} {n}", ns / 1_000_000, KINDS[*k])).collect();
-            let parts = format!("rect_convert={}ms rect_libraries={}ms", PART_NS[0].load(Relaxed) / 1_000_000, PART_NS[1].load(Relaxed) / 1_000_000);
+            let ms = |i: usize| PART_NS[i].load(Relaxed) / 1_000_000;
+            let parts = format!(
+                "rect_convert={}ms rect_libraries={}ms rect_pixel_variant={}ms rect_fragment={}ms rect_pipeline={}ms",
+                ms(0),
+                ms(1),
+                ms(2),
+                ms(3),
+                ms(4)
+            );
             tracing::info!(total, by = %by.join(" "), parts, slowest = ?slow, "Metal pipeline compile time by kind");
         }
     }
 }
 
+
+/// The rectangle path's two MSC conversions (the vertex shader as an
+/// object stage with its stage-in, `rect_list_gs` as the mesh stage),
+/// kept: in memory (one vertex shader meets many pixel shaders, and
+/// `rect_list_gs` makes few distinct geometry shaders: f941's 253 rectangle
+/// pipelines have 71 and 4) and on disk beside the other conversions
+/// (`msc_cache_path`, which keys the MSC version and the bounds-check
+/// choice), so a warm cache skips them. An entry is what MSC made for the
+/// same input; one that does not read back is converted again.
+pub(crate) mod rect_conv {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use victory_metal::msc::{
+        Converted, ConvertedGeometry, ConvertedGeometryVertex, ConvertedVertex, GeometryConfig, RootParam, StaticSampler, VertexInput,
+    };
+
+    type Kept<T> = Mutex<Option<HashMap<[u8; 32], Arc<T>>>>;
+    static VERTEX: Kept<ConvertedGeometryVertex> = Mutex::new(None);
+    static GEOMETRY: Kept<ConvertedGeometry> = Mutex::new(None);
+    const KEEP: usize = 2048;
+
+    fn get<T>(kept: &Kept<T>, key: &[u8; 32]) -> Option<Arc<T>> {
+        kept.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(key).cloned()
+    }
+
+    fn put<T>(kept: &Kept<T>, key: [u8; 32], value: T) -> Arc<T> {
+        let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = kept.get_or_insert_with(HashMap::new);
+        if kept.len() >= KEEP {
+            kept.clear();
+        }
+        kept.entry(key).or_insert_with(|| Arc::new(value)).clone()
+    }
+
+    fn write(path: &std::path::Path, bytes: &[u8]) {
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    fn vertex_bytes(v: &ConvertedGeometryVertex) -> Vec<u8> {
+        let mut out = b"VRGV0001".to_vec();
+        out.extend_from_slice(&v.vertex_output_size.to_le_bytes());
+        out.extend_from_slice(&(v.shader.stage_in.len() as u64).to_le_bytes());
+        out.extend_from_slice(&v.shader.stage_in);
+        out.extend_from_slice(&v.shader.shader.to_bytes());
+        out
+    }
+
+    fn vertex_from(b: &[u8]) -> Option<ConvertedGeometryVertex> {
+        let b = b.strip_prefix(b"VRGV0001")?;
+        let vertex_output_size = u32_at(b, 0)?;
+        let n = usize::try_from(u64::from_le_bytes(b.get(4..12)?.try_into().ok()?)).ok()?;
+        let stage_in = b.get(12..12usize.checked_add(n)?)?.to_vec();
+        let shader = Converted::from_bytes(b.get(12 + n..)?)?;
+        (vertex_output_size != 0 && !stage_in.is_empty())
+            .then_some(ConvertedGeometryVertex { shader: ConvertedVertex { shader, stage_in }, vertex_output_size })
+    }
+
+    fn geometry_bytes(g: &ConvertedGeometry) -> Vec<u8> {
+        let mut out = b"VRGG0001".to_vec();
+        for v in [g.config.vertex_output_size, g.config.max_input_primitives, g.config.max_payload_size] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&g.shader.to_bytes());
+        out
+    }
+
+    fn geometry_from(b: &[u8]) -> Option<ConvertedGeometry> {
+        let b = b.strip_prefix(b"VRGG0001")?;
+        let config = GeometryConfig { vertex_output_size: u32_at(b, 0)?, max_input_primitives: u32_at(b, 4)?, max_payload_size: u32_at(b, 8)? };
+        Some(ConvertedGeometry { shader: Converted::from_bytes(b.get(12..)?)?, config })
+    }
+
+    /// `convert_geometry_vertex`, kept.
+    pub(crate) fn vertex(
+        dxil: &[u8], params: &[RootParam], samplers: &[StaticSampler], elements: &[VertexInput<'_>],
+    ) -> Result<Arc<ConvertedGeometryVertex>, String> {
+        let base = super::super::metal::msc_cache_path(dxil, params, samplers);
+        let mut h = blake3::Hasher::new();
+        h.update(b"rect-vertex/v1\0");
+        // `msc_cache_path`'s file name keys the MSC version and the
+        // bounds-check choice (not its folder: each run has a copy).
+        h.update(base.as_ref().and_then(|p| p.file_name()).map_or(b"-".as_slice(), |n| n.as_encoded_bytes()));
+        h.update(dxil);
+        h.update(format!("{params:?}{samplers:?}{elements:?}").as_bytes());
+        let key = *h.finalize().as_bytes();
+        if let Some(v) = get(&VERTEX, &key) {
+            return Ok(v);
+        }
+        let path = base.map(|p| p.with_file_name(format!("{}.rectvs.vmsc", &blake3::hash(&key).to_hex()[..32])));
+        if let Some(path) = &path
+            && let Ok(bytes) = crate::read_file(path)
+            && let Some(v) = vertex_from(&bytes)
+        {
+            return Ok(put(&VERTEX, key, v));
+        }
+        let v = victory_metal::msc::convert_geometry_vertex(dxil, params, samplers, elements).map_err(|e| e.to_string())?;
+        if let Some(path) = &path {
+            write(path, &vertex_bytes(&v));
+        }
+        Ok(put(&VERTEX, key, v))
+    }
+
+    /// `convert_geometry` of a generated geometry shader (no root
+    /// parameters), kept.
+    pub(crate) fn geometry(dxil: &[u8], vertex_output_size: u32) -> Result<Arc<ConvertedGeometry>, String> {
+        let base = super::super::metal::msc_cache_path(dxil, &[], &[]);
+        let mut h = blake3::Hasher::new();
+        h.update(b"rect-geometry/v1\0");
+        h.update(base.as_ref().and_then(|p| p.file_name()).map_or(b"-".as_slice(), |n| n.as_encoded_bytes()));
+        h.update(dxil);
+        h.update(&vertex_output_size.to_le_bytes());
+        let key = *h.finalize().as_bytes();
+        if let Some(g) = get(&GEOMETRY, &key) {
+            return Ok(g);
+        }
+        let path = base.map(|p| p.with_file_name(format!("{}.rectgs.vmsc", &blake3::hash(&key).to_hex()[..32])));
+        if let Some(path) = &path
+            && let Ok(bytes) = crate::read_file(path)
+            && let Some(g) = geometry_from(&bytes)
+            && g.config.vertex_output_size == vertex_output_size
+        {
+            return Ok(put(&GEOMETRY, key, g));
+        }
+        let g = victory_metal::msc::convert_geometry(dxil, &[], &[], vertex_output_size).map_err(|e| e.to_string())?;
+        if let Some(path) = &path {
+            write(path, &geometry_bytes(&g));
+        }
+        Ok(put(&GEOMETRY, key, g))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn entries_round_trip() {
+            let top = victory_metal::ir::TopLevel::new(Vec::new(), 0);
+            let shader = || Converted { metallib: vec![1, 2, 3, 4, 5], entry: "main".into(), threadgroup: [1, 2, 3], top_level: top.clone() };
+            let v = ConvertedGeometryVertex { shader: ConvertedVertex { shader: shader(), stage_in: vec![9; 7] }, vertex_output_size: 48 };
+            let back = vertex_from(&vertex_bytes(&v)).unwrap();
+            assert_eq!((back.vertex_output_size, &back.shader.stage_in, &back.shader.shader.metallib), (48, &v.shader.stage_in, &v.shader.shader.metallib));
+            assert_eq!(back.shader.shader.entry, "main");
+            assert!(vertex_from(&vertex_bytes(&v)[..20]).is_none());
+            let g = ConvertedGeometry { shader: shader(), config: GeometryConfig { vertex_output_size: 48, max_input_primitives: 1, max_payload_size: 4096 } };
+            let back = geometry_from(&geometry_bytes(&g)).unwrap();
+            assert_eq!((back.config.vertex_output_size, back.config.max_input_primitives, back.config.max_payload_size), (48, 1, 4096));
+            assert_eq!(back.shader.metallib, g.shader.metallib);
+        }
+    }
+}

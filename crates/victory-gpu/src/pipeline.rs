@@ -220,6 +220,12 @@ impl Shader {
         }
         self.rect_translated
             .get_or_init(|| {
+                // The variant differs only where the shader reads its
+                // primitive id: skip the translation (it is never cached,
+                // and ran once per pixel shader on entering 3D) otherwise.
+                if reads_primitive_id(&plain.host.dxil) == Some(false) {
+                    return None;
+                }
                 let old = victory_shader::emit::set_rect_primitive_varying(true);
                 let done = translate(&self.container);
                 victory_shader::emit::set_rect_primitive_varying(old);
@@ -238,6 +244,32 @@ impl Shader {
             .as_ref()
             .or(Some(plain))
     }
+}
+
+/// Whether a host pixel shader reads its primitive id: an `SV_PrimitiveID`
+/// element (system value 7) in its input signature. Only then does its
+/// rectangle variant differ from it (`set_rect_primitive_varying` is read
+/// where the translator reads the primitive id, which adds that element).
+/// `None` when the container or the signature does not parse.
+pub(crate) fn reads_primitive_id(dxil: &[u8]) -> Option<bool> {
+    let c = victory_shader::Container::parse(dxil).ok()?;
+    let Some(part) = c.part(victory_shader::FourCC::ISG1) else {
+        return Some(false);
+    };
+    let p = part.data;
+    let word = |at: usize| p.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (count, base) = (word(0)? as usize, word(4)? as usize);
+    for i in 0..count {
+        let at = base.checked_add(i.checked_mul(32)?)?;
+        let name = p.get(word(at + 4)? as usize..)?.split(|&b| b == 0).next()?;
+        if word(at + 12)? == 7
+            || name.eq_ignore_ascii_case(b"SV_PrimitiveID")
+            || name == victory_shader::emit::RECT_PRIMITIVE_VARYING.as_bytes()
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[cfg(windows)]
