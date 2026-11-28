@@ -24,6 +24,8 @@ pub mod ir;
 pub mod sampler;
 pub mod sys;
 pub mod texture;
+#[cfg(test)]
+mod residency_lock_tests;
 
 use core::ffi::c_void;
 use std::fmt;

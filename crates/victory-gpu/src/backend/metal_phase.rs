@@ -216,6 +216,18 @@ pub(super) fn within(phase: Phase) -> impl Drop {
     )
 }
 
+/// Publishes idle on this thread's lane when the guard drops, whatever the
+/// phase was (for work that publishes phases outside a [`lane`] guard).
+pub(super) fn idle_on_exit() -> impl Drop {
+    struct Idle(usize);
+    impl Drop for Idle {
+        fn drop(&mut self) {
+            publish(self.0, Phase::Idle);
+        }
+    }
+    Idle(LANE.get())
+}
+
 /// After a wait or capture, return the capture lane to idle or the run lane to encoding.
 pub(super) fn after_wait() {
     let lane = LANE.get();
@@ -583,6 +595,18 @@ mod tests {
                 counts,
                 [("", 1), ("encode draws", 2), ("encode render pass", 1)]
             );
+        });
+    }
+
+    #[test]
+    fn idle_on_exit_clears_a_label_left_behind() {
+        with_test_phases(|| {
+            {
+                let _idle = idle_on_exit();
+                here(Phase::ResidencyCommit);
+                assert_eq!(label(LANE_CAPTURE), "residency commit");
+            }
+            assert!(is_idle(LANE_CAPTURE));
         });
     }
 }

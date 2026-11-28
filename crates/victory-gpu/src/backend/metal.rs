@@ -933,6 +933,11 @@ impl MetalBackend {
     fn run_batch_with(&self, ops: &[Arc<MetalOp>], mut ext: Option<&mut External>) -> bool {
         let _split = super::metal_split::scope(super::metal_split::B::Encode);
         let external = ext.is_some();
+        // Encoding for the timeline: no lane guard of `run` sets this
+        // thread's lane idle afterwards, so every way out does (a label
+        // left behind ages through whatever the thread does next and reads
+        // as a stuck phase).
+        let _idle = external.then(metal_phase::idle_on_exit);
         if fuse::tripped() {
             return false;
         }
@@ -1925,6 +1930,10 @@ impl MetalBackend {
         if let Some(x) = ext.as_deref_mut() {
             // The timeline commits it; this is reported once it completed.
             x.done = Some(Deferred { counter: clamp_counter.take(), traces: std::mem::take(&mut indirect_traces), batch });
+            // (`_idle` ends the phase: left at "residency commit", the label
+            // aged through whatever the thread did next, recording and
+            // compiles, and the hang watch reported a stuck residency commit
+            // at 3D entry in the 11-29 runs F, G, H, AR1 and AR2.)
             return true;
         }
         metal_phase::here(Phase::MainBatchSubmit);
