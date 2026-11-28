@@ -510,6 +510,8 @@ fn complete_checked(
     diag::report(label, command as usize, || inflight::describe(ops));
     #[cfg(test)]
     diag::LAST_GPU_NS.store(gpu_ns, std::sync::atomic::Ordering::Relaxed);
+    diag::GPU_NS_TOTAL.fetch_add(gpu_ns, std::sync::atomic::Ordering::Relaxed);
+    diag::GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     work::observe(ops, gpu_ns);
     work::gpu_busy(gpu_ns, ops);
     if super::metal_split::on() {

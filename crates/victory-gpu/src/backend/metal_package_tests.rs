@@ -550,8 +550,16 @@ fn replay_package() {
     }
     let backend = MetalBackend::new().unwrap();
     let out = inspect.out.clone();
+    let timing = inspect.timing;
     let report = replay::replay(&backend, &pkg, &Options { runs, inspect }).unwrap();
     println!("replay: {report:#?}");
+    if timing != super::inspect::Timing::Off {
+        let t = &report.gpu_times;
+        println!("timing: total {:.3} ms GPU over {} ops", t.total_ns as f64 / 1e6, report.ops_run);
+        for (key, ns, ops, buffers) in t.table() {
+            println!("timing: {:10.3} ms {:5.1}% ops {ops:5} buffers {buffers:5} {key}", ns as f64 / 1e6, 100.0 * ns as f64 / t.total_ns.max(1) as f64);
+        }
+    }
     let cmp = replay::compare_reference(&pkg).unwrap();
     println!("compare: {} pages, {} identical, {} differ", cmp.pages, cmp.identical, cmp.differing.len());
     for (va, first, n) in cmp.differing.iter().take(32) {

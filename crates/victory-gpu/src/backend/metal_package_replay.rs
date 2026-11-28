@@ -395,6 +395,8 @@ pub(crate) struct Report {
     /// Title references outside the package's memory (heap entries the
     /// filter left out, mostly); zeroed.
     pub(crate) unplaced_title: u64,
+    /// `VICTORY_FRAMEPKG_TIMING`: GPU time by pipeline (or run).
+    pub(crate) gpu_times: super::inspect::GpuTimes,
 }
 
 /// Fake title-heap keys for the replayed heaps in `MetalBackend::heaps`.
@@ -989,6 +991,31 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
             Err(e) => r.report.texture_errors.push(format!("texture {}: {e}", def.id)),
         }
     }
+    for &(view, source) in &opts.inspect.alias {
+        let (Some(def), Some(s)) = (pkg.texture_defs.get(view as usize), r.textures.get(&source).cloned()) else {
+            r.report.texture_errors.push(format!("alias {view}:{source}: no such texture"));
+            continue;
+        };
+        let type_ = victory_metal::sys::WMTTextureType(def.type_);
+        match crate::backend::metal_texture::alias_view(&s.texture, victory_metal::sys::WMTPixelFormat(def.pixel), type_, s.mips, s.slices) {
+            Some(texture) => {
+                let t = Arc::new(crate::backend::metal_texture::MetalTexture {
+                    texture,
+                    pixel: victory_metal::sys::WMTPixelFormat(def.pixel),
+                    desc: def.desc,
+                    mips: s.mips,
+                    slices: s.slices,
+                    companion: Default::default(),
+                    twin: None,
+                });
+                m.add_resident(&[t.texture.handle()]);
+                m.textures.lock().unwrap_or_else(|e| e.into_inner()).insert(def.key as usize, Some(t.clone()));
+                r.textures.insert(view, t);
+                println!("alias: texture {view} is a view of texture {source}");
+            }
+            None => r.report.texture_errors.push(format!("alias {view}:{source}: no view")),
+        }
+    }
     let mut texture_file = std::fs::File::open(pkg.dir.join("textures.bin")).ok();
     for def in &pkg.heaps {
         let h = m.new_heap(def.count, def.samplers).ok_or_else(|| format!("heap {}: could not be made", def.id))?;
@@ -1009,7 +1036,7 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
             break;
         }
         r.report.pages_written += write_epoch(pkg, &mut file, *run)? as u64;
-        for v in pkg.texture_versions.iter().filter(|v| v.epoch == *run) {
+        for v in pkg.texture_versions.iter().filter(|v| v.epoch == *run && !opts.inspect.alias.iter().any(|a| a.0 == v.id)) {
             let (Some(f), Some(def), Some(t)) = (texture_file.as_mut(), pkg.texture_defs.get(v.id as usize), r.textures.get(&v.id)) else { continue };
             let bytes = read_blob(f, v.offset, v.len)?;
             if draw::write_metal_texture(m, t, def, &bytes) {
@@ -1031,12 +1058,25 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
             if let [(n, _)] = step.as_slice() && inspect.alone(*n) {
                 // Before the GPU sees it: a validation abort names its op.
                 println!("step: op #{n} (run {run} op {})", n - first);
+                for (_, id, texel) in inspect.fill.iter().filter(|f| f.0 == *n) {
+                    println!("fill: texture {id} with {texel:02x?} before op #{n}: {}", fill_texture(m, &r, *id, texel));
+                }
             }
             let ops: Vec<Arc<MetalOp>> = step.iter().filter_map(|(_, op)| r.op(op, &pipelines, &graphics)).map(Arc::new).collect();
             r.report.ops_run += ops.len() as u64;
+            let before = gpu_clock();
             if !ops.is_empty() && !m.run(&ops) {
                 r.report.failed_run = Some(*run);
                 break 'runs;
+            }
+            if inspect.timing != super::inspect::Timing::Off && !ops.is_empty() {
+                let (ns, buffers) = gpu_clock();
+                let (ns, buffers) = (ns - before.0, buffers - before.1);
+                let key = match (inspect.timing, step.as_slice()) {
+                    (super::inspect::Timing::Ops, [(_, op)]) => op_pipeline(op, pkg),
+                    _ => format!("run {run}"),
+                };
+                r.report.gpu_times.add(&key, ns, ops.len() as u64, buffers);
             }
             if let (Some(a), Some(b)) = (step.first(), step.last()) {
                 watcher.check(m, &r, *run, (a.0, b.0), first);
@@ -1048,6 +1088,34 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
         }
     }
     Ok(r.report)
+}
+
+/// `VICTORY_FRAMEPKG_FILL`: every texel of texture `id` set to `texel`.
+fn fill_texture(m: &MetalBackend, r: &Replayer<'_>, id: u32, texel: &[u8]) -> String {
+    let (Some(def), Some(t)) = (r.pkg.texture_defs.get(id as usize), r.textures.get(&id)) else { return "no such texture".into() };
+    let Some((_, total)) = def.layout() else { return "layout unknown".into() };
+    if texel.is_empty() || total % texel.len() as u64 != 0 {
+        return format!("{} bytes do not divide the texture's {total}", texel.len());
+    }
+    let bytes = texel.repeat((total / texel.len() as u64) as usize);
+    if draw::write_metal_texture(m, t, def, &bytes) { "done".into() } else { "write failed".into() }
+}
+
+/// GPU time of every command buffer completed so far, and their number.
+fn gpu_clock() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (metal::diag::GPU_NS_TOTAL.load(Relaxed), metal::diag::GPU_BUFFERS.load(Relaxed))
+}
+
+/// What a timed op is counted under: its pipeline's name, or its kind.
+fn op_pipeline(op: &POp, pkg: &Package) -> String {
+    match op {
+        POp::Draw(d) => pkg.graphics.iter().find(|g| g.id == d.pipeline).map_or_else(|| format!("graphics {}", d.pipeline), |g| g.name.clone()),
+        POp::Dispatch { c, .. } | POp::DispatchIndirect { c, .. } => {
+            pkg.pipelines.iter().find(|p| p.id == c.pipeline).map_or_else(|| format!("compute {}", c.pipeline), |p| p.name.clone())
+        }
+        op => format!("kind {}", op.kind()),
+    }
 }
 
 /// `VICTORY_FRAMEPKG_WATCH` / `_WATCH_MEM` ([`super::inspect`]): the last
