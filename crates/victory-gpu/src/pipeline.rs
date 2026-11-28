@@ -684,7 +684,18 @@ fn hand_out(
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
+    // Its address names it from here on (the box does not move); cleared
+    // when it is dropped (`Drop for Pipeline`), also when not handed out.
+    #[cfg(windows)]
+    pipeline.host.set_title(std::ptr::from_ref::<Pipeline>(&pipeline) as usize);
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+}
+
+#[cfg(windows)]
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.host.set_title(0);
+    }
 }
 
 /// Device method.
@@ -948,7 +959,7 @@ pub(crate) mod host;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
-mod make;
+pub(crate) mod make;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

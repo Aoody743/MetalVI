@@ -46,6 +46,9 @@ pub mod metal_ambient;
 // P8: pipeline binary archive (VICTORY_METAL_ARCHIVE).
 #[cfg(windows)]
 pub(crate) mod metal_archive;
+// Metal pipelines made ahead of their first use (VICTORY_METAL_PREBUILD_THREADS).
+#[cfg(windows)]
+pub(crate) mod metal_prebuild;
 // Stage 3: the execution timeline behind the title's queues (opt-in).
 #[cfg(windows)]
 pub mod metal_exec;

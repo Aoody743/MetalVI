@@ -37,6 +37,9 @@ pub(crate) struct Pending {
     left_out: Option<&'static str>,
     /// When a worker began it ([`slow`]).
     begun: OnceLock<Instant>,
+    /// The title pipeline it belongs to (its address; 0 before it is handed
+    /// out and once it is released): the Metal backend's caches name it so.
+    title: std::sync::atomic::AtomicUsize,
 }
 
 /// Why a pipeline with these shaders is not made, if it is not.
@@ -117,16 +120,53 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            title: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    fn make(&self) {
+    fn make(self: &Arc<Self>) {
         let _ = self.begun.set(Instant::now());
         self.made
             .get_or_init(|| HostPipeline::new(&self.shaders, self.graphics.as_deref()));
         let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        self.prebuild();
+    }
+
+    /// The host pipeline, if it is made.
+    pub(crate) fn host(&self) -> Option<&HostPipeline> {
+        self.made.get()?.as_ref()
+    }
+
+    /// The title pipeline it belongs to (0: none, or released).
+    pub(crate) fn title(&self) -> usize {
+        self.title.load(Ordering::Acquire)
+    }
+
+    /// Names the title pipeline it belongs to (handed out), or none
+    /// (released: the Metal pipelines kept under its address go).
+    pub(crate) fn set_title(self: &Arc<Self>, title: usize) {
+        let old = self.title.swap(title, Ordering::AcqRel);
+        #[cfg(windows)]
+        if title == 0 {
+            crate::backend::metal::prebuild_forget(old);
+        } else {
+            // Made before it was handed out (an early start).
+            self.prebuild();
+        }
+        let _ = old;
+    }
+
+    /// Queues its Metal pipeline ahead of its first use, once it has a host
+    /// pipeline and a title pipeline (`metal::prebuild`).
+    fn prebuild(self: &Arc<Self>) {
+        #[cfg(windows)]
+        if self.host().is_some() {
+            crate::backend::metal::prebuild(self.title(), self);
+        }
     }
 }
 
