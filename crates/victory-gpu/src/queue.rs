@@ -963,6 +963,8 @@ extern "system" fn present(
     release_held(forces());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
+    victory_metal::chunks::tick();
+    #[cfg(windows)]
     crate::backend::metal::package::frame_presented(frame);
     frame_interval(frame);
     if frame.is_power_of_two() {

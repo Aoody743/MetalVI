@@ -35,6 +35,7 @@ impl Shared {
                 object,
                 gpu_address: info.gpu_address,
                 len: len as u64,
+                clones: None,
             },
             ptr,
         )

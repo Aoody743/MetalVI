@@ -77,6 +77,7 @@ fn timeline() -> Option<&'static Timeline> {
                 prepare: Box::new(|| {
                     let Some(m) = super::metal::backend() else { return false };
                     m.prewire_pending();
+                    m.retire_mirrors();
                     super::metal_texture::drain_remap_partial();
                     if !m.flush_uploads() {
                         return false;

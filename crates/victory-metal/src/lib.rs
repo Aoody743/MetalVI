@@ -205,7 +205,7 @@ impl Device {
         // SAFETY: info is valid for the call; the caller guarantees the memory.
         let buffer = Object::adopt(unsafe { sys::MTLDevice_newBuffer(self.handle(), &mut info) })
             .ok_or_else(|| Error(format!("newBufferWithBytesNoCopy({at:p}, {len:#x}) refused")))?;
-        Ok(Buffer { object: buffer, gpu_address: info.gpu_address, len })
+        Ok(Buffer { object: buffer, gpu_address: info.gpu_address, len, clones: None })
     }
 
     /// Allocates a Metal-owned buffer in private storage.
@@ -219,7 +219,7 @@ impl Device {
         // SAFETY: a live device; null memory requests a Metal-owned allocation.
         let object = Object::adopt(unsafe { sys::MTLDevice_newBuffer(self.handle(), &mut info) })
             .ok_or_else(|| Error(format!("newBufferWithLength({len:#x}) refused")))?;
-        Ok(Buffer { object, gpu_address: info.gpu_address, len })
+        Ok(Buffer { object, gpu_address: info.gpu_address, len, clones: None })
     }
 
     /// Creates a Metal-owned shared buffer initialized with a copy of `bytes`.
@@ -257,7 +257,7 @@ impl Device {
         }
         // SAFETY: the owned buffer has len bytes and cannot alias the input slice.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), info.memory.ptr.cast(), bytes.len()) };
-        Ok((Buffer { object, gpu_address: info.gpu_address, len }, info.memory.ptr.cast()))
+        Ok((Buffer { object, gpu_address: info.gpu_address, len, clones: None }, info.memory.ptr.cast()))
     }
 
     /// A compute pipeline from MSL source (runtime compiled: tests and our
@@ -322,11 +322,25 @@ pub struct Buffer {
     /// Where the GPU sees its first byte (not the CPU address).
     pub gpu_address: u64,
     pub len: u64,
+    /// Counts this value's clones once [`Buffer::tracked`] (Rust side only:
+    /// Metal's own references, such as a command buffer's, are not in it).
+    clones: Option<std::sync::Arc<()>>,
 }
 
 impl Buffer {
     pub fn handle(&self) -> obj_handle_t {
         self.object.handle()
+    }
+
+    /// Starts counting clones ([`Buffer::cloned_elsewhere`]).
+    pub fn tracked(mut self) -> Self {
+        self.clones = Some(std::sync::Arc::new(()));
+        self
+    }
+
+    /// Whether a clone of this (tracked) value is alive somewhere else.
+    pub fn cloned_elsewhere(&self) -> bool {
+        self.clones.as_ref().is_some_and(|c| std::sync::Arc::strong_count(c) > 1)
     }
 }
 
