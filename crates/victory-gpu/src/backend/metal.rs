@@ -752,8 +752,8 @@ pub(crate) fn prebuild_forget(title: usize) {
         return;
     }
     let Some(Some(m)) = BACKEND.get() else { return };
-    m.compute.forget(|k| *k == title);
-    m.graphics.forget(|k| k.0 == title);
+    m.compute.forget(&[title]);
+    m.graphics.forget(&[(title, false), (title, true)]);
 }
 
 /// The backend, made on first use when [`mode`] is not `Off`.
@@ -2588,7 +2588,7 @@ impl MetalBackend {
         }
         let (pso, mut converted) = self.device.compute_pipeline_dxil(&host.dxil, &params, &samplers).map_err(|e| e.to_string())?;
         if let Some(path) = &path {
-            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            let tmp = tmp_path(path);
             if std::fs::write(&tmp, converted.to_bytes()).is_ok() {
                 let _ = std::fs::rename(&tmp, path);
             }
@@ -2616,6 +2616,16 @@ pub(crate) fn msc_known_crash(shader: &str) -> Option<String> {
         return None;
     }
     Some(format!("Metal Shader Converter crashes on compute {known} (InstCombine): not converted"))
+}
+
+/// A temporary name beside `path` that no other writer uses: pipelines are
+/// made on several threads (prebuild workers, recording threads), and two
+/// may convert the same shader at once; each writes its own file, then
+/// renames it into place.
+pub(crate) fn tmp_path(path: &std::path::Path) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("tmp{}.{n}", std::process::id()))
 }
 
 /// Where Metal Shader Converter's output for a shader and root signature is
@@ -2870,7 +2880,7 @@ pub(crate) fn convert_cached(host: &HostShader, stage: victory_metal::msc::Stage
     }
     let c = victory_metal::msc::convert(&host.dxil, stage, &params, &samplers).map_err(|e| e.to_string())?;
     if let Some(path) = &path {
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let tmp = tmp_path(path);
         if std::fs::write(&tmp, c.to_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }

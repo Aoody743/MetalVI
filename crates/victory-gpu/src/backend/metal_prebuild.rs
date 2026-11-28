@@ -271,10 +271,13 @@ impl<K: Hash + Eq + Copy, T: Send + Sync + 'static> Cache<K, T> {
         true
     }
 
-    /// Forgets the keys `gone` names (their owner was released: the key may
-    /// name another pipeline next). Pipelines in use stay alive with their users.
-    pub(crate) fn forget(&self, gone: impl Fn(&K) -> bool) {
-        self.map().retain(|k, _| !gone(k));
+    /// Forgets `keys` (their owner was released: a key may name another
+    /// pipeline next). Pipelines in use stay alive with their users.
+    pub(crate) fn forget(&self, keys: &[K]) {
+        let mut map = self.map();
+        for k in keys {
+            map.remove(k);
+        }
     }
 
     #[cfg(test)]

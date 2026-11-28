@@ -1319,7 +1319,7 @@ pub(crate) mod rect_conv {
     }
 
     fn write(path: &std::path::Path, bytes: &[u8]) {
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let tmp = crate::backend::metal::tmp_path(path);
         if std::fs::write(&tmp, bytes).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }

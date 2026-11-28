@@ -122,7 +122,7 @@ fn queued_key_used_before_ready_is_made_once() {
     drop(hold_tx);
     assert!(drain(LONG));
     assert_eq!(cache.get_or_build(5, || panic!("made again")).0.as_deref(), Some(&50));
-    cache.forget(|k| *k == 5);
+    cache.forget(&[5]);
     assert_eq!(cache.get_or_build(5, || Some(Arc::new(51))), (Some(Arc::new(51)), Found::Fresh), "forgotten: made anew");
 }
 

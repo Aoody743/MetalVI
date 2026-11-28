@@ -128,6 +128,8 @@ impl Pending {
         let _ = self.begun.set(Instant::now());
         self.made
             .get_or_init(|| HostPipeline::new(&self.shaders, self.graphics.as_deref()));
+        // Against `set_title`: one of the two sees the other's write.
+        std::sync::atomic::fence(Ordering::SeqCst);
         let (lock, done) = &DONE;
         {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,13 +145,14 @@ impl Pending {
 
     /// The title pipeline it belongs to (0: none, or released).
     pub(crate) fn title(&self) -> usize {
-        self.title.load(Ordering::Acquire)
+        self.title.load(Ordering::SeqCst)
     }
 
     /// Names the title pipeline it belongs to (handed out), or none
     /// (released: the Metal pipelines kept under its address go).
     pub(crate) fn set_title(self: &Arc<Self>, title: usize) {
-        let old = self.title.swap(title, Ordering::AcqRel);
+        let old = self.title.swap(title, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
         #[cfg(windows)]
         if title == 0 {
             crate::backend::metal::prebuild_forget(old);
