@@ -733,6 +733,8 @@ mod tests {
         sum.add(&Frame { stalls: 1, ..one });
         sum.add(&one);
         let line = sum.fields();
+        // `metal-backend/tools/test_frame_split.py` keeps this line as GOLDEN.
+        println!("GOLDEN {line}");
         for want in [
             "frames=2 ",
             "wall_ms=3000.0 ",
