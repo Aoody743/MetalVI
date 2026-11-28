@@ -121,10 +121,16 @@ fn wiring_gate(start: u64, len: u64, aliased: bool) -> Box<dyn std::any::Any> {
             work::after_wait();
         }
     }
+    let t = std::time::Instant::now();
     let reading = crate::watch::title_memory_reading_range(start as usize, len as usize);
+    super::metal_mirrors::note_gate_wait("wiring", "mapping gate", t.elapsed());
     work::here("waiting for the GPU to go idle (wiring)");
+    let t = std::time::Instant::now();
     let flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    super::metal_mirrors::note_gate_wait("wiring", "IN_FLIGHT", t.elapsed());
+    let t = std::time::Instant::now();
     let timeline = super::metal_exec::gpu_idle_for_wiring();
+    super::metal_mirrors::note_gate_wait("wiring", "timeline idle", t.elapsed());
     work::here("wiring title memory");
     Box::new(Wiring(timeline, reading, flight))
 }
@@ -689,6 +695,7 @@ impl MetalBackend {
         chunks.alias = Some(physical_alias);
         chunks.mirror = Some(physical_mirror);
         chunks.gate = Some(wiring_gate);
+        super::metal_mirrors::configure(&mut chunks);
         let queue = device.new_queue(64)?;
         queue.add_residency_set(chunks.residency());
         Ok(Self {
@@ -725,14 +732,41 @@ impl MetalBackend {
         self.residency_dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Commits what was added to the residency set: this backend's own
+    /// buffers ([`MetalBackend::add_resident`]) and the spans whose commit
+    /// waited for the batch (batched wiring), in one commit. Each wait for
+    /// the gates and the commit itself are timed (slow ones logged).
     pub(crate) fn commit_residency(&self) {
-        if self.residency_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            let chunks = self.chunks();
-            // Wires what was added: never while xmem changes mappings.
-            let _gate = crate::watch::title_memory_reading();
-            let _flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-            let _timeline = super::metal_exec::gpu_idle_for_wiring();
-            chunks.residency().commit();
+        use super::metal_mirrors::{note_gate_wait, set_waiter};
+        let mut chunks = self.chunks();
+        let dirty = self.residency_dirty.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let (adds, bytes) = chunks.pending();
+        if !dirty && adds == 0 {
+            return;
+        }
+        set_waiter("residency commit (batch)");
+        // Wires what was added: never while xmem changes mappings.
+        let t = std::time::Instant::now();
+        let _gate = crate::watch::title_memory_reading();
+        note_gate_wait("residency commit", "mapping gate", t.elapsed());
+        let t = std::time::Instant::now();
+        let _flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        note_gate_wait("residency commit", "IN_FLIGHT", t.elapsed());
+        let t = std::time::Instant::now();
+        let _timeline = super::metal_exec::gpu_idle_for_wiring();
+        note_gate_wait("residency commit", "timeline idle", t.elapsed());
+        // One commit for the batch's spans and our own buffers.
+        let _ = bytes;
+        chunks.commit_all(if adds != 0 { "batch" } else { "own buffers" }, u64::from(dirty));
+        set_waiter("");
+    }
+
+    /// Retires mirror spans nobody holds (`VICTORY_METAL_MIRROR_EVICT=1`),
+    /// between batches: before this batch encodes, with no GPU work in
+    /// flight (the retire gate).
+    pub(crate) fn retire_mirrors(&self) {
+        if super::metal_mirrors::evict_on() {
+            super::metal_mirrors::retire(&mut self.chunks());
         }
     }
 
@@ -839,10 +873,19 @@ impl MetalBackend {
             static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let st = self.chunks().stats;
             let last = LOGGED.load(std::sync::atomic::Ordering::Relaxed);
-            if st.spans >= (last * 2).max(64) || st.spans >= last + 2048 || (st.capped > 0 && last != u64::MAX && st.spans == last) {
+            // And every 30 s (counters of mirrors and commits move without new spans).
+            static START: OnceLock<std::time::Instant> = OnceLock::new();
+            static LAST_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now_s = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+            let timed = now_s >= LAST_S.load(std::sync::atomic::Ordering::Relaxed) + 30;
+            if timed {
+                LAST_S.store(now_s, std::sync::atomic::Ordering::Relaxed);
+            }
+            if timed || st.spans >= (last * 2).max(64) || st.spans >= last + 2048 || (st.capped > 0 && last != u64::MAX && st.spans == last) {
                 LOGGED.store(if st.capped > 0 && st.spans == last { u64::MAX } else { st.spans }, std::sync::atomic::Ordering::Relaxed);
                 let stale_uses = victory_metal::chunks::STALE_USES.load(std::sync::atomic::Ordering::Relaxed);
-                tracing::info!(spans = st.spans, direct_spans = st.direct_spans, mirror_spans = st.mirror_spans, span_mb = st.span_bytes >> 20, capped = st.capped, refused = st.refused, remaps_under_spans = st.remaps_under_spans, stale_spans = st.stale_spans, stale_uses, "Metal: title memory span buffers");
+                let mirrors = super::metal_mirrors::summary(&self.chunks());
+                tracing::info!(spans = st.spans, direct_spans = st.direct_spans, mirror_spans = st.mirror_spans, span_mb = st.span_bytes >> 20, capped = st.capped, refused = st.refused, remaps_under_spans = st.remaps_under_spans, stale_spans = st.stale_spans, stale_uses, %mirrors, "Metal: title memory span buffers");
             }
         }
         use super::metal_draw::{DrawKind, STAGE_VERTEX, draw_params, stage_buffer};
@@ -937,6 +980,7 @@ impl MetalBackend {
         work::trace_ops(batch, ops);
         let started = std::time::Instant::now();
         self.prewire_pending();
+        self.retire_mirrors();
         super::metal_texture::drain_remap_partial();
         if !self.flush_uploads() {
             return false;
@@ -1987,7 +2031,7 @@ impl MetalBackend {
         index: u32,
         handle: u64,
     ) -> Option<(Buffer, u64, Option<super::metal_heap::Missing>)> {
-        let (entry, stride_word, missing) = self.resolve_slot(handle);
+        let ((entry, stride_word, missing), pins) = super::metal_mirrors::slot_scope(|| self.resolve_slot(handle));
         if !self.ensure_heap(heap, count, samplers) {
             return None;
         }
@@ -1998,6 +2042,7 @@ impl MetalBackend {
         }
         // SAFETY: index < count, the entries' memory holds >= count entries.
         unsafe { h.entries.add(index as usize).write(entry) };
+        super::metal_mirrors::slot_written(heap, index, pins);
         if let Some((_, strides_ptr)) = h.strides {
             // SAFETY: the strides table holds SLOT_STRIDES_DWORDS dwords (`new_heap`).
             unsafe { crate::descriptor::host::write_stride_slot(strides_ptr, index, stride_word.0, stride_word.1) };
@@ -2036,12 +2081,12 @@ impl MetalBackend {
             .unwrap_or_default();
         let started = (!dirty.is_empty()).then(std::time::Instant::now);
         let slots = dirty.len();
-        let resolved: Vec<(u32, DescriptorEntry, (u32, u64))> = dirty
+        let resolved: Vec<(u32, DescriptorEntry, (u32, u64), Option<victory_metal::chunks::Pins>)> = dirty
             .into_iter()
             .filter(|&(idx, _)| idx < count)
             .map(|(idx, handle)| {
-                let (entry, stride_word, _) = self.resolve_slot(handle);
-                (idx, entry, stride_word)
+                let ((entry, stride_word, _), pins) = super::metal_mirrors::slot_scope(|| self.resolve_slot(handle));
+                (idx, entry, stride_word, pins)
             })
             .collect();
         if !self.flush_uploads() {
@@ -2052,10 +2097,11 @@ impl MetalBackend {
         }
         let heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         let h = heaps.get(&heap)?;
-        for (idx, entry, stride_word) in resolved {
+        for (idx, entry, stride_word, pins) in resolved {
             if idx < h.count {
                 // SAFETY: idx < h.count.
                 unsafe { h.entries.add(idx as usize).write(entry) };
+                super::metal_mirrors::slot_written(heap, idx, pins);
                 if let Some((_, strides_ptr)) = h.strides {
                     // SAFETY: the strides table holds SLOT_STRIDES_DWORDS dwords (`new_heap`).
                     unsafe { crate::descriptor::host::write_stride_slot(strides_ptr, idx, stride_word.0, stride_word.1) };
@@ -2109,7 +2155,8 @@ impl MetalBackend {
         if elem == 0 {
             return None;
         }
-        let (buffer, offset) = self.chunks().window_buffer(va, bytes)?;
+        // Cached for good (the texture view keeps the span's address).
+        let (buffer, offset) = super::metal_mirrors::forever(|| self.chunks().window_buffer(va, bytes))?;
         let pixel = WMTPixelFormat(pixel as u32);
         // SAFETY: a plain query.
         let align = unsafe { victory_metal::sys::MTLDevice_minimumLinearTextureAlignmentForPixelFormat(self.device.handle(), pixel) }.max(1);
@@ -2749,6 +2796,9 @@ mod append_idiom_repro_tests;
 #[cfg(test)]
 #[path = "metal_submit_tests.rs"]
 mod submit_tests;
+#[cfg(test)]
+#[path = "metal_mirrors_tests.rs"]
+mod mirrors_tests;
 
 #[cfg(test)]
 #[path = "metal_msc_check_tests.rs"]

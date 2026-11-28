@@ -193,7 +193,8 @@ impl MetalBackend {
             st.refused += 1;
             return;
         }
-        let Some((span, offset)) = self.chunks().window_buffer(start, len) else {
+        // Views are kept for good (and keep the span).
+        let Some((span, offset)) = crate::backend::metal_mirrors::forever(|| self.chunks().window_buffer(start, len)) else {
             st.refused += 1;
             return;
         };

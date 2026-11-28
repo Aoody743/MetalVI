@@ -2031,6 +2031,7 @@ impl State {
         }
         use crate::backend::metal::backend;
         use crate::backend::metal::{Drop, count};
+        let scope = crate::backend::metal_mirrors::record_scope();
         let Some(m) = backend() else {
             count(Drop::NoBackend);
             return false;
@@ -2062,7 +2063,7 @@ impl State {
             }
             counts
         } else { None };
-        self.metal.push(std::sync::Arc::new(crate::backend::metal::MetalOp::Dispatch(crate::backend::metal::MetalCmd {
+        self.metal.push(crate::backend::metal_mirrors::attach(scope, std::sync::Arc::new(crate::backend::metal::MetalOp::Dispatch(crate::backend::metal::MetalCmd {
             pso: mp,
             heap: bound.heap,
             sampler_heap: bound.sampler_heap,
@@ -2071,7 +2072,7 @@ impl State {
             tables: bound.tables,
             loop_counts,
             after_barrier: !std::mem::replace(&mut self.metal_since_barrier, true),
-        })));
+        }))));
         if let Some(level) = crate::backend::metal_ambient::level()
             && p.stages[0].shader.probe_resolve
         {
@@ -2087,6 +2088,7 @@ impl State {
     #[cfg(windows)]
     fn metal_ambient(&mut self, m: &crate::backend::metal::MetalBackend, p: &HostPipeline, level: f32) {
         use crate::backend::metal_ambient::{LIGHT, MetalAmbient};
+        let scope = crate::backend::metal_mirrors::record_scope();
         static RAN: AtomicU64 = AtomicU64::new(0);
         let (slot, offset) = LIGHT;
         let writes = p.stages[0].translated().used.iter().any(|u| {
@@ -2119,13 +2121,14 @@ impl State {
         if RAN.fetch_add(1, Ordering::Relaxed) < 5 {
             tracing::info!(pipeline = %p.name, size = ?op.size, level, "Metal ambient: a constant stand-in after the probes' resolve");
         }
-        self.metal.push(std::sync::Arc::new(crate::backend::metal::MetalOp::Ambient(op)));
+        self.metal.push(crate::backend::metal_mirrors::attach(scope, std::sync::Arc::new(crate::backend::metal::MetalOp::Ambient(op))));
     }
 
     /// An indirect compute dispatch on Metal, encoded via `IndirectTranslator`.
     #[cfg(windows)]
     fn metal_dispatch_indirect(&mut self, p: &crate::pipeline::host::HostPipeline, records: u64, stride: u32, max: u32, count: Option<u64>) -> bool {
         use crate::backend::metal::{Drop, MetalDispatchIndirect, MetalOp, backend, count as count_outcome};
+        let scope = crate::backend::metal_mirrors::record_scope();
         let Some(m) = backend() else {
             count_outcome(Drop::NoBackend);
             return false;
@@ -2162,7 +2165,7 @@ impl State {
             }
         };
         count_outcome(bound.outcome);
-        self.metal.push(std::sync::Arc::new(MetalOp::DispatchIndirect(MetalDispatchIndirect {
+        self.metal.push(crate::backend::metal_mirrors::attach(scope, std::sync::Arc::new(MetalOp::DispatchIndirect(MetalDispatchIndirect {
             pso: mp,
             heap: bound.heap,
             sampler_heap: bound.sampler_heap,
@@ -2176,7 +2179,7 @@ impl State {
             records_va: records,
             count_va: count,
             group_base_at: bound.group_base_at,
-        })));
+        }))));
         true
     }
 
@@ -2208,6 +2211,7 @@ impl State {
 
     fn metal_draw(&mut self, kind: crate::backend::metal_draw::DrawKindIn) {
         use crate::backend::metal_draw::{DrawDrop, DrawKind, DrawKindIn, MetalDraw, StageBind, count_draw};
+        let scope = crate::backend::metal_mirrors::record_scope();
         let Some(m) = crate::backend::metal::backend() else { return };
         self.note_asked(6);
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -2530,7 +2534,7 @@ impl State {
             drop(after);
             tracing::info!(reads = ?reads, "Metal final-draw dossier: what the draw reads from the heap");
         }
-        self.metal.push(op);
+        self.metal.push(crate::backend::metal_mirrors::attach(scope, op));
     }
 
     /// A draw in console topology `c` as a [`DrawKind::Generated`]: its

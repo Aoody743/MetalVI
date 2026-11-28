@@ -24,6 +24,9 @@ use core::ffi::c_void;
 use crate::{Buffer, Device, Error, ResidencySet, Result};
 
 mod evict;
+mod mirrors;
+
+pub use mirrors::{CLOCK, Hold, HoldScope, Lifecycle, Pins, Policy, RetireGate, Retired, tick};
 
 pub const PAGE: u64 = 64 << 10;
 pub const CHUNK: u64 = 2 << 20;
@@ -80,7 +83,82 @@ pub struct Chunks {
     /// Taken around every wrap and residency commit of title memory
     /// ([`Gate`]).
     pub gate: Option<Gate>,
+    /// Who holds which mirror span ([`mirrors`]).
+    mirrors: mirrors::Book,
+    /// The runtime's side of a mirror's life; `None`: mirrors are never
+    /// retired (as before).
+    pub lifecycle: Option<Lifecycle>,
+    /// Taken (once per call) before [`Chunks::retire_mirrors`] retires
+    /// anything; `None`: nothing is retired.
+    pub retire_gate: Option<RetireGate>,
+    /// Spans at a home nobody remaps (an alias or a mirror) are added to the
+    /// residency set at once but committed with the next
+    /// [`Chunks::commit_pending`] (one commit per batch instead of one per
+    /// span); at most [`Chunks::batch_most`] additions or bytes wait.
+    pub defer_commits: bool,
+    pub batch_most: (u64, u64),
+    pending: Pending,
+    /// Called for every residency commit (or span wiring) that took longer
+    /// than `slow_ns`, with what it was and what it carried.
+    pub on_slow: Option<SlowHook>,
+    pub slow_ns: u64,
 }
+
+/// Additions to the residency set not committed yet, and the spans they are.
+#[derive(Debug, Default)]
+struct Pending {
+    adds: u64,
+    bytes: u64,
+    spans: std::collections::HashSet<(u64, u64)>,
+}
+
+thread_local! {
+    static DEFERRING: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// While alive, spans this thread makes at a home nobody remaps wait for
+/// the next batch commit ([`Chunks::defer_commits`]). Only for work that
+/// runs after such a commit: recording title lists (a batch commits before
+/// it encodes them). Outside every scope, a lookup that finds a span still
+/// waiting commits the waiting additions first (it may be encoded now).
+#[must_use]
+pub struct DeferScope(core::marker::PhantomData<*const ()>);
+
+impl DeferScope {
+    pub fn new() -> Self {
+        DEFERRING.with(|d| d.set(d.get() + 1));
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl Default for DeferScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DeferScope {
+    fn drop(&mut self) {
+        DEFERRING.with(|d| d.set(d.get() - 1));
+    }
+}
+
+fn deferring() -> bool {
+    DEFERRING.with(|d| d.get() > 0)
+}
+
+/// A slow residency commit or wiring: what (`span`, `batch`, `chunks`,
+/// `prewire`, `retire`, ...), how long, how many allocations it made take
+/// effect (added or removed) and their bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Slow {
+    pub what: &'static str,
+    pub ns: u64,
+    pub allocations: u64,
+    pub bytes: u64,
+}
+
+pub type SlowHook = fn(&Slow);
 
 /// Called before title memory `[start, start+len)` is wrapped and wired
 /// (`aliased`: at a persistent alias, never remapped); what it returns is
@@ -139,6 +217,25 @@ pub struct Stats {
     pub remaps_under_spans: u64,
     pub stale_spans: u64,
     pub stale_uses: u64,
+    /// Lookups that found an existing span over a mirror (an identical page
+    /// list: no new mirror span).
+    pub mirror_reuses: u64,
+    /// Mirror spans retired and their bytes; mirrors released that never
+    /// had a span; passes that retired something; passes the gate refused;
+    /// spans due at the last pass but held.
+    pub mirror_retired: u64,
+    pub mirror_retired_bytes: u64,
+    pub mirror_orphans: u64,
+    pub retire_passes: u64,
+    pub retire_skipped: u64,
+    pub mirror_held: u64,
+    /// Residency commits of this set, their total and longest time; spans
+    /// whose commit was deferred to a batch commit, and batch commits.
+    pub commits: u64,
+    pub commit_ns: u64,
+    pub commit_max_ns: u64,
+    pub deferred: u64,
+    pub batch_commits: u64,
 }
 
 /// Whether `[at, at+len)` is committed memory one could wrap.
@@ -218,6 +315,14 @@ impl Chunks {
             alias: None,
             mirror: None,
             gate: None,
+            mirrors: mirrors::Book::default(),
+            lifecycle: None,
+            retire_gate: None,
+            defer_commits: false,
+            batch_most: (256, 1 << 30),
+            pending: Pending::default(),
+            on_slow: None,
+            slow_ns: 100_000_000,
         })
     }
 
@@ -252,6 +357,14 @@ impl Chunks {
             alias: None,
             mirror: None,
             gate: None,
+            mirrors: mirrors::Book::default(),
+            lifecycle: None,
+            retire_gate: None,
+            defer_commits: false,
+            batch_most: (256, 1 << 30),
+            pending: Pending::default(),
+            on_slow: None,
+            slow_ns: 100_000_000,
         })
     }
 
@@ -290,7 +403,10 @@ impl Chunks {
             return (at, None);
         }
         match self.mirror.and_then(|f| f(va, len)) {
-            Some((at, start, bytes)) if start <= at && at + len <= start + bytes => (at, Some((start, start + bytes))),
+            Some((at, start, bytes)) if start <= at && at + len <= start + bytes => {
+                self.mirrors.knows(start, bytes);
+                (at, Some((start, start + bytes)))
+            }
             _ => (va, None),
         }
     }
@@ -300,7 +416,18 @@ impl Chunks {
         // Only at the range's home: where it has an alias or a mirror, a
         // span over its title addresses (made before, while its pages were
         // others) may show pages the title has since remapped.
-        self.lookup(self.home(va, len).0, len)
+        let (b, off) = self.lookup(self.home(va, len).0, len)?;
+        // Not resident yet (its commit waits for the batch): only for
+        // recording.
+        if !deferring() && self.pending_holds(&b, off) {
+            return None;
+        }
+        Some((b, off))
+    }
+
+    /// Whether a span found at `(b, off)` is one whose commit is waiting.
+    fn pending_holds(&self, b: &Buffer, _off: u64) -> bool {
+        !self.pending.spans.is_empty() && self.pending.spans.iter().any(|k| self.spans.get(k).is_some_and(|s| s.handle() == b.handle()))
     }
 
     fn lookup(&self, va: u64, len: u64) -> Option<(Buffer, u64)> {
@@ -334,6 +461,7 @@ impl Chunks {
                 if self.stale.contains(&(s, e)) {
                     STALE_USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                self.mirrors.handout(&(s, e));
                 (b.clone(), va - s)
             })
     }
@@ -394,6 +522,14 @@ impl Chunks {
         }
         let (home, mirrored) = self.home(va, len);
         if let Some(window) = self.lookup(home, len) {
+            if mirrored.is_some_and(|k| self.mirrors.is_mirror_span(&k)) {
+                self.stats.mirror_reuses += 1;
+            }
+            if !deferring() && self.pending_holds(&window.0, window.1) {
+                // It may be encoded now: make it resident first.
+                let _gate = self.gate.map(|g| g(home, len, true));
+                self.commit_pending();
+            }
             return Some(window);
         }
         let aliased = home != va;
@@ -409,13 +545,38 @@ impl Chunks {
                 return None;
             }
             let _gate = self.gate.map(|g| g(start, end - start, aliased));
+            let started = std::time::Instant::now();
             // SAFETY: committed now; the alias, where there is one, is
             // never remapped.
             match unsafe { self.device.wrap(start as *mut c_void, end - start) } {
                 Ok(b) => {
+                    // Clones of a mirror span are holders too (retired only
+                    // once none is left).
+                    let b = if mirrored.is_some() { b.tracked() } else { b };
                     self.residency.add(&[b.handle()]);
-                    self.residency.commit();
+                    if self.defer_commits && aliased && deferring() {
+                        // Its pages are never remapped: committed with the
+                        // batch (still under the gates, by the caller).
+                        self.pending.adds += 1;
+                        self.pending.bytes += end - start;
+                        self.pending.spans.insert((start, end));
+                        self.stats.deferred += 1;
+                        if self.pending.adds >= self.batch_most.0 || self.pending.bytes >= self.batch_most.1 {
+                            self.commit_pending();
+                        } else if let Some(slow) = self.on_slow.filter(|_| started.elapsed().as_nanos() as u64 > self.slow_ns) {
+                            slow(&Slow { what: "span wrap", ns: started.elapsed().as_nanos() as u64, allocations: 1, bytes: end - start });
+                        }
+                    } else {
+                        self.residency.commit();
+                        // Waiting additions took effect with it.
+                        let p = std::mem::take(&mut self.pending);
+                        self.note_commit("span", started.elapsed(), 1 + p.adds, end - start + p.bytes);
+                    }
                     self.spans.insert((start, end), b.clone());
+                    if mirrored.is_some() {
+                        self.mirrors.insert((start, end));
+                        self.mirrors.handout(&(start, end));
+                    }
                     self.stats.spans += 1;
                     if !aliased {
                         self.stats.direct_spans += 1;
@@ -475,11 +636,14 @@ impl Chunks {
             return false;
         }
         let _gate = self.gate.map(|g| g(start, len, true));
+        let started = std::time::Instant::now();
         // SAFETY: a mapping nobody remaps while its section lives.
         match unsafe { self.device.wrap(start as *mut c_void, len) } {
             Ok(b) => {
                 self.residency.add(&[b.handle()]);
                 self.residency.commit();
+                let pending = std::mem::take(&mut self.pending);
+                self.note_commit("prewire", started.elapsed(), 1 + pending.adds, len + pending.bytes);
                 self.spans.insert((start, end), b);
                 self.longest_span = self.longest_span.max(len);
                 self.stats.prewired += 1;
@@ -496,12 +660,57 @@ impl Chunks {
     /// Wraps every chunk touching `[at, at+len)` that is not wrapped yet.
     pub fn wrap(&mut self, at: u64, len: u64) {
         let _gate = self.gate.map(|g| g(at, len, false));
+        let started = std::time::Instant::now();
         for chunk in self.chunk_range(at, len) {
             if !self.chunks.contains_key(&chunk) {
                 self.wrap_chunk(chunk);
             }
         }
         self.residency.commit();
+        let pending = std::mem::take(&mut self.pending);
+        self.note_commit("chunks", started.elapsed(), pending.adds, len + pending.bytes);
+    }
+
+    /// Additions waiting for a commit ([`Chunks::defer_commits`]): (count, bytes).
+    pub fn pending(&self) -> (u64, u64) {
+        (self.pending.adds, self.pending.bytes)
+    }
+
+    /// Commits the additions [`Chunks::defer_commits`] left waiting, if any
+    /// (true then). The caller holds what [`Chunks::gate`] gives (the
+    /// mapping gate, no GPU work in flight): it is a wiring like any other.
+    pub fn commit_pending(&mut self) -> bool {
+        if self.pending.adds == 0 {
+            return false;
+        }
+        self.commit_all("batch", 0);
+        true
+    }
+
+    /// Commits the residency set now (`what` for the slow log; `extra`:
+    /// allocations added by others, e.g. the backend's own buffers), the
+    /// waiting additions with it. Same rule as [`Chunks::commit_pending`].
+    pub fn commit_all(&mut self, what: &'static str, extra: u64) {
+        let started = std::time::Instant::now();
+        self.residency.commit();
+        let p = std::mem::take(&mut self.pending);
+        if p.adds != 0 {
+            self.stats.batch_commits += 1;
+        }
+        self.note_commit(what, started.elapsed(), p.adds + extra, p.bytes);
+    }
+
+    /// Counts a residency commit and reports it if slow.
+    fn note_commit(&mut self, what: &'static str, took: std::time::Duration, allocations: u64, bytes: u64) {
+        let ns = took.as_nanos() as u64;
+        self.stats.commits += 1;
+        self.stats.commit_ns += ns;
+        self.stats.commit_max_ns = self.stats.commit_max_ns.max(ns);
+        if ns > self.slow_ns
+            && let Some(slow) = self.on_slow
+        {
+            slow(&Slow { what, ns, allocations, bytes });
+        }
     }
 
     /// Removes the resident wrappers for every touched chunk and clears
@@ -523,6 +732,7 @@ impl Chunks {
         for key in stale {
             if let Some(b) = self.spans.remove(&key) {
                 self.stats.span_bytes -= key.1 - key.0;
+                self.mirrors.remove(&key);
                 old_buffers.push(b);
             }
         }
@@ -538,11 +748,16 @@ impl Chunks {
                 self.set(p as usize, 0);
             }
         }
-        evict::remove_then_release(
+        let n = evict::remove_then_release(
             old_buffers,
             |buffers| self.residency.remove(&buffers.iter().map(Buffer::handle).collect::<Vec<_>>()),
             || self.residency.commit(),
-        )
+        );
+        if n != 0 {
+            // That commit made the deferred additions take effect too.
+            self.pending = Pending::default();
+        }
+        n
     }
 
     fn chunk_range(&self, at: u64, len: u64) -> std::ops::Range<u64> {
@@ -624,6 +839,9 @@ impl Chunks {
 unsafe impl Send for Chunks {}
 
 #[cfg(test)]
+mod mirror_tests;
+
+#[cfg(test)]
 mod span_tests {
     use super::*;
 
@@ -688,7 +906,7 @@ mod span_tests {
     /// The GPU copy of `len` bytes at `offset` in `src` (the destination is
     /// in no residency set: the command buffer makes its bound buffers
     /// resident).
-    fn gpu_read(device: &Device, queue: &crate::Queue, src: &Buffer, offset: u64, len: u64) -> Vec<u8> {
+    pub(super) fn gpu_read(device: &Device, queue: &crate::Queue, src: &Buffer, offset: u64, len: u64) -> Vec<u8> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let bytes = len.next_multiple_of(PAGE);
         // SAFETY: a fresh allocation of our own, never freed (test).
@@ -765,7 +983,7 @@ mod span_tests {
 
     /// `n` pages of `section` mapped one after another in a new placeholder
     /// reservation (as xmem maps physical pages).
-    fn map_pages(section: usize, pages: &[u64]) -> u64 {
+    pub(super) fn map_pages(section: usize, pages: &[u64]) -> u64 {
         use windows_sys::Win32::System::Memory::{MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc2, VirtualFree};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let total = pages.len() as u64 * PAGE;
