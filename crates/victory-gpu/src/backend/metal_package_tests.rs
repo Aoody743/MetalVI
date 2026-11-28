@@ -552,6 +552,13 @@ fn replay_package() {
     let out = inspect.out.clone();
     let report = replay::replay(&backend, &pkg, &Options { runs, inspect }).unwrap();
     println!("replay: {report:#?}");
+    // `VICTORY_METAL_ARCHIVE` with `VICTORY_METAL_ARCHIVE_TRACE=1`: save the
+    // archive the replay's pipelines went into (a replay makes no `tick`).
+    if std::env::var("VICTORY_METAL_ARCHIVE_TRACE").as_deref() == Ok("1")
+        && let Some(a) = victory_metal::archive::installed()
+    {
+        println!("ARCHIVE stats {:?} save {:?}", a.stats(), a.save());
+    }
     let cmp = replay::compare_reference(&pkg).unwrap();
     println!("compare: {} pages, {} identical, {} differ", cmp.pages, cmp.identical, cmp.differing.len());
     for (va, first, n) in cmp.differing.iter().take(32) {

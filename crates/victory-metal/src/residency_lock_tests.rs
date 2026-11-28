@@ -115,3 +115,43 @@ fn residency_commit_of_untouched_no_copy_memory() {
         unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 }
+
+/// Pipelines made from several threads at once into one binary archive,
+/// then saved: the 11-29 game runs failed every save ("cannot pack ...
+/// missing 'vertex' stage in pipeline no. N") while a one-thread replay of
+/// the same 783 pipelines saved fine.
+#[test]
+#[ignore = "requires Metal; LOCK_TEST_ARCHIVE=<Z: path of a scratch archive>"]
+fn archive_adds_from_several_threads_then_save() {
+    let Some(path) = std::env::var_os("LOCK_TEST_ARCHIVE") else { return };
+    let _pool = Pool::new();
+    let device = Device::first().expect("device");
+    let path = std::path::PathBuf::from(path);
+    let _ = std::fs::remove_file(&path);
+    let (archive, _) = crate::archive::PipelineArchive::open(&device, &path).expect("archive");
+    crate::archive::install(Some(std::sync::Arc::new(archive)));
+    let threads: usize = std::env::var("LOCK_TEST_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let each: usize = std::env::var("LOCK_TEST_EACH").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+    let handles: Vec<_> = (0..threads)
+        .map(|t| {
+            let device = device.clone();
+            std::thread::spawn(move || {
+                let _pool = Pool::new();
+                for k in 0..each {
+                    let src = format!(
+                        "#include <metal_stdlib>\nusing namespace metal;\nkernel void k(device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) {{ o[i] = sin(float(i) * {t}.{k}) + {k}.0; }}\n"
+                    );
+                    let lib = device.library_msl(&src).expect("library");
+                    device.compute_pipeline_from_library(&lib, "k").expect("pipeline");
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("thread");
+    }
+    let a = crate::archive::installed().expect("installed");
+    let saved = a.save();
+    println!("LOCK archive threads={threads} each={each} stats={:?} save={saved:?}", a.stats());
+    crate::archive::install(None);
+}

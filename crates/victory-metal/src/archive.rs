@@ -59,6 +59,9 @@ pub struct Stats {
 
 pub struct PipelineArchive {
     object: Object,
+    /// More archives looked in after `object` (read-only mode, see
+    /// [`PipelineArchive::also_look_in`]).
+    extra: Vec<Object>,
     /// The file as this (Windows) process names it, and as Metal does.
     path: PathBuf,
     loaded: bool,
@@ -153,6 +156,7 @@ impl PipelineArchive {
         Ok((
             Self {
                 object,
+                extra: Vec::new(),
                 path,
                 loaded,
                 hits: AtomicU64::new(0),
@@ -169,6 +173,19 @@ impl PipelineArchive {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Also looks pipelines up in the archive at `path` (loaded, never
+    /// written): several archives filled offline, one per frame package
+    /// (adding to a loaded archive and saving it failed with "Invalid
+    /// request data"). False if the file did not load.
+    pub fn also_look_in(&mut self, device: &Device, path: &Path) -> Result<bool> {
+        let path = windows_path(path);
+        if !std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            return Ok(false);
+        }
+        self.extra.push(new_archive(device, Some(&c_path(&path)?))?);
+        Ok(true)
     }
 
     pub fn handle(&self) -> obj_handle_t {
@@ -226,9 +243,9 @@ impl PipelineArchive {
     /// `make(lookup, &mut err)` runs the creation call with `lookup` copied
     /// into its info struct and returns the new (+1) pipeline handle or 0.
     pub fn create(&self, make: &dyn Fn(Lookup, &mut obj_handle_t) -> obj_handle_t, what: &str) -> Result<Object> {
-        let archives = [self.handle()];
+        let archives: Vec<obj_handle_t> = std::iter::once(self.handle()).chain(self.extra.iter().map(Object::handle)).collect();
         let mut err = 0;
-        let lookup = Lookup { archives: archives.as_ptr(), count: 1, serialize: 0, fail_on_miss: true };
+        let lookup = Lookup { archives: archives.as_ptr(), count: archives.len().min(255) as u8, serialize: 0, fail_on_miss: true };
         if let Some(pso) = Object::adopt(make(lookup, &mut err)) {
             release_error(err);
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -236,7 +253,10 @@ impl PipelineArchive {
         }
         release_error(err);
         let mut err = 0;
-        let pso = {
+        let pso = if read_only() {
+            // Look up only: a miss compiles as without an archive.
+            make(Lookup::NONE, &mut err)
+        } else {
             let _gate = self.gate.read().unwrap_or_else(|e| e.into_inner());
             let add = Lookup { archives: archives.as_ptr(), count: 1, serialize: self.handle(), fail_on_miss: false };
             make(add, &mut err)
@@ -244,8 +264,16 @@ impl PipelineArchive {
         match Object::adopt(pso) {
             Some(pso) => {
                 release_error(err);
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                self.unsaved.fetch_add(1, Ordering::Relaxed);
+                let n = self.misses.fetch_add(1, Ordering::Relaxed);
+                if !read_only() {
+                    self.unsaved.fetch_add(1, Ordering::Relaxed);
+                }
+                // `VICTORY_METAL_ARCHIVE_TRACE=1`: which pipeline was the
+                // n-th added (a failed save names one by its number).
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TRACE.get_or_init(|| std::env::var("VICTORY_METAL_ARCHIVE_TRACE").as_deref() == Ok("1")) {
+                    eprintln!("Metal pipeline archive: added n={n} what={what}");
+                }
                 Ok(pso)
             }
             None => {
@@ -279,6 +307,16 @@ static GLOBAL: RwLock<Option<Arc<PipelineArchive>>> = RwLock::new(None);
 /// (`None`: none, as before P8).
 pub fn install(archive: Option<Arc<PipelineArchive>>) {
     *GLOBAL.write().unwrap_or_else(|e| e.into_inner()) = archive;
+}
+
+/// `VICTORY_METAL_ARCHIVE_READONLY=1`: the archive is only looked in; a
+/// miss compiles without adding and nothing is saved. For an archive filled
+/// offline by one-thread frame-package replays: in game runs every save
+/// failed ("cannot pack ... missing 'vertex' stage in pipeline no. N", 11-29
+/// runs AR1/AR2) while a replay of the same 783 pipelines saved whole.
+pub fn read_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_ARCHIVE_READONLY").as_deref() == Ok("1"))
 }
 
 /// The installed archive, if any.
