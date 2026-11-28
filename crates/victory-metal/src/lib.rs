@@ -26,6 +26,8 @@ pub mod sys;
 pub mod texture;
 #[cfg(test)]
 mod residency_lock_tests;
+#[cfg(all(test, windows))]
+mod geometry_cache_tests;
 
 use core::ffi::c_void;
 use std::fmt;

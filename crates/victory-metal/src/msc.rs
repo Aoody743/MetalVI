@@ -650,6 +650,27 @@ impl Device {
             .ok_or_else(|| error_text(err, "newLibraryWithData"))
     }
 
+    /// A library from metallib bytes, shared: the same bytes give the same
+    /// library object (kept by BLAKE3 of the bytes). victorymetal keeps the
+    /// specialized functions of a geometry pipeline by library object, so
+    /// pipelines that share a vertex shader specialize its object function
+    /// once. Up to 4096 libraries are kept; then the set starts over.
+    pub fn library_shared(&self, metallib: &[u8]) -> Result<Object> {
+        type Kept = std::collections::HashMap<(sys::obj_handle_t, [u8; 32]), Object>;
+        static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+        let key = (self.handle(), *blake3::hash(metallib).as_bytes());
+        if let Some(lib) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|k| k.get(&key)) {
+            return Ok(lib.clone());
+        }
+        let lib = self.library(metallib)?;
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = kept.get_or_insert_with(Kept::new);
+        if kept.len() >= 4096 {
+            kept.clear();
+        }
+        Ok(kept.entry(key).or_insert(lib).clone())
+    }
+
     /// A compute pipeline from a translated compute shader, with the root
     /// signature `params` (and static samplers). Returns the pipeline and
     /// what the conversion says (threadgroup size, top-level layout).

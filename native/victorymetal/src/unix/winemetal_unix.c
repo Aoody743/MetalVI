@@ -9,6 +9,9 @@
 #include "objc/objc-runtime.h"
 #include <bootstrap.h>
 #include <mach/mach_port.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <stdlib.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
@@ -723,6 +726,78 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
   return new_mesh_render_pipeline(params, params->info.ptr, nil);
 }
 
+/* Geometry-emulation pipelines (VM_NewGeometryPipeline).
+ *
+ * Time per step (mach_absolute_time), printed to stderr every 64 calls:
+ * object-function specialization, mesh-function specialization, the
+ * stage-in helper, the pipeline (archive lookups with fail-on-miss apart).
+ *
+ * Specialized functions are kept by (library, function name, constants):
+ * the same vertex library makes the same object function for every pixel
+ * shader it is paired with, and an archive miss asks for the same pipeline
+ * twice (a lookup, then a create+add). The entry retains its library, so
+ * the address in the key cannot be reused while the entry lives. The cache
+ * is cleared once it holds SPEC_CACHE_MAX entries (a caller that passes a
+ * fresh library object for every pipeline only ever misses).
+ * VICTORY_METAL_SPEC_CACHE=0 turns it off (measurements). */
+enum { GT_OBJECT, GT_MESH, GT_HELPER, GT_LOOKUP, GT_PIPELINE, GT_COUNT };
+static _Atomic uint64_t geo_ticks[GT_COUNT];
+static _Atomic uint64_t geo_calls, geo_lookups, geo_spec_hits[2], geo_spec_made[2];
+#define SPEC_CACHE_MAX 4096
+static pthread_mutex_t spec_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary *spec_cache;
+
+static uint64_t
+geo_ms(uint64_t ticks) {
+  static mach_timebase_info_data_t tb;
+  if (!tb.denom)
+    mach_timebase_info(&tb);
+  return ticks * tb.numer / tb.denom / 1000000;
+}
+
+static int
+spec_cache_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("VICTORY_METAL_SPEC_CACHE");
+    on = !(e && e[0] == '0');
+  }
+  return on;
+}
+
+/* `kind` 0: object function (tessellationEnabled = NO); 1: mesh function
+ * (also vertex_shader_output_size_fc = size). Returns owned (+1). */
+static id<MTLFunction>
+specialized_function(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *values, int kind,
+                     uint32_t size, NSError **err) {
+  NSString *key = nil;
+  if (spec_cache_on()) {
+    key = [NSString stringWithFormat:@"%p|%d|%u|%@", lib, kind, size, name];
+    pthread_mutex_lock(&spec_lock);
+    NSArray *e = spec_cache ? [spec_cache objectForKey:key] : nil;
+    id<MTLFunction> f = e ? [[e objectAtIndex:1] retain] : nil;
+    pthread_mutex_unlock(&spec_lock);
+    if (f) {
+      atomic_fetch_add(&geo_spec_hits[kind], 1);
+      return f;
+    }
+  }
+  uint64_t t0 = mach_absolute_time();
+  id<MTLFunction> f = [lib newFunctionWithName:name constantValues:values error:err];
+  atomic_fetch_add(&geo_ticks[kind ? GT_MESH : GT_OBJECT], mach_absolute_time() - t0);
+  atomic_fetch_add(&geo_spec_made[kind], 1);
+  if (f && key) {
+    pthread_mutex_lock(&spec_lock);
+    if (!spec_cache)
+      spec_cache = [[NSMutableDictionary alloc] init];
+    if (spec_cache.count >= SPEC_CACHE_MAX)
+      [spec_cache removeAllObjects];
+    [spec_cache setObject:@[lib, f] forKey:key];
+    pthread_mutex_unlock(&spec_lock);
+  }
+  return f;
+}
+
 static NTSTATUS
 _VM_NewGeometryPipeline(void *obj) {
   struct unixcall_geometry_pso *params = obj;
@@ -741,25 +816,31 @@ _VM_NewGeometryPipeline(void *obj) {
   NSString *object_name = [NSString stringWithFormat:@"%s.dxil_irconverter_object_shader",
                            (const char *)f->vertex_name.ptr];
   NSError *err = nil;
-  id<MTLFunction> object = [(id<MTLLibrary>)f->vertex_library newFunctionWithName:object_name
-                                                             constantValues:values error:&err];
+  id<MTLFunction> object = specialized_function((id<MTLLibrary>)f->vertex_library, object_name, values, 0, 0, &err);
   id<MTLFunction> mesh = nil, helper = nil;
   if (object) {
     err = nil;
     [values setConstantValue:&f->vertex_output_size type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
     NSString *name = [NSString stringWithUTF8String:f->geometry_name.ptr];
-    mesh = [(id<MTLLibrary>)f->geometry_library newFunctionWithName:name constantValues:values error:&err];
+    mesh = specialized_function((id<MTLLibrary>)f->geometry_library, name, values, 1, f->vertex_output_size, &err);
   }
   if (mesh) {
+    uint64_t t0 = mach_absolute_time();
     id<MTLLibrary> lib = (id<MTLLibrary>)f->stage_in_library;
     NSString *name = lib.functionNames.firstObject;
     if (name)
       helper = [lib newFunctionWithName:name];
+    atomic_fetch_add(&geo_ticks[GT_HELPER], mach_absolute_time() - t0);
   }
   if (helper) {
     info.object_function = (obj_handle_t)object;
     info.mesh_function = (obj_handle_t)mesh;
+    int lookup = info.fail_on_binary_archive_miss != 0;
+    uint64_t t0 = mach_absolute_time();
     new_mesh_render_pipeline(&params->pipeline, &info, helper);
+    atomic_fetch_add(&geo_ticks[lookup ? GT_LOOKUP : GT_PIPELINE], mach_absolute_time() - t0);
+    if (lookup)
+      atomic_fetch_add(&geo_lookups, 1);
   } else {
     params->pipeline.ret_pso = 0;
     params->pipeline.ret_error = (obj_handle_t)(err ? [err retain] :
@@ -770,6 +851,17 @@ _VM_NewGeometryPipeline(void *obj) {
   [mesh release];
   [object release];
   [values release];
+  uint64_t n = atomic_fetch_add(&geo_calls, 1) + 1;
+  if (n % 64 == 0 || getenv("VICTORY_METAL_GEOMETRY_TIMING"))
+    fprintf(stderr,
+            "victorymetal: geometry pipelines calls=%llu object=%llums (made %llu, reused %llu) "
+            "mesh=%llums (made %llu, reused %llu) stage_in=%llums pipeline=%llums lookups=%llu/%llums\n",
+            (unsigned long long)n, (unsigned long long)geo_ms(geo_ticks[GT_OBJECT]),
+            (unsigned long long)geo_spec_made[0], (unsigned long long)geo_spec_hits[0],
+            (unsigned long long)geo_ms(geo_ticks[GT_MESH]), (unsigned long long)geo_spec_made[1],
+            (unsigned long long)geo_spec_hits[1], (unsigned long long)geo_ms(geo_ticks[GT_HELPER]),
+            (unsigned long long)geo_ms(geo_ticks[GT_PIPELINE]), (unsigned long long)geo_lookups,
+            (unsigned long long)geo_ms(geo_ticks[GT_LOOKUP]));
   return STATUS_SUCCESS;
 }
 
