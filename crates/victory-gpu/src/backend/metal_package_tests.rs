@@ -1268,6 +1268,7 @@ fn the_frame_is_chosen_by_number_or_by_time() {
 /// empty twins.
 #[test]
 fn package_textures_go_through_stencil_twins() {
+    victory_metal::require_metal!();
     use crate::backend::metal_depth::StencilTwin;
     use victory_metal::sys::WMTPixelFormat as P;
     // 16 × 16: every plane a whole number of the layout's 256-byte steps.

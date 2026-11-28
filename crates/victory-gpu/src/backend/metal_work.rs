@@ -324,6 +324,7 @@ pub(super) fn snapshot_words<const N: usize>(
 
 #[test]
 fn snapshot_indirect_arguments_reads_gpu_writes() {
+    victory_metal::require_metal!();
     use victory_metal::{Compute, Device, Pool};
     let _pool = Pool::new();
     let device = Device::first().unwrap();

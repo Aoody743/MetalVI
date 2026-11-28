@@ -126,6 +126,7 @@ const NOW: Policy = Policy { budget: u64::MAX, low: u64::MAX, idle: 1, most: 512
 /// right. Nothing panics; Metal API validation stays quiet.
 #[test]
 fn a_mirror_span_retired_while_gpu_work_reads_it_waits_for_the_work() {
+    crate::require_metal!();
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let Ok(device) = Device::first() else { return };
@@ -221,6 +222,7 @@ fn bytemuck_u64(words: &[u64]) -> &[u8] {
 /// good. An identical page list reuses its mirror and span (counted).
 #[test]
 fn held_mirror_spans_are_kept_and_identical_pages_reuse_their_span() {
+    crate::require_metal!();
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let Ok(device) = Device::first() else { return };
@@ -271,6 +273,7 @@ fn held_mirror_spans_are_kept_and_identical_pages_reuse_their_span() {
 /// a mirror a lookup got without a span is released as an orphan.
 #[test]
 fn outdated_mirrors_go_first_and_the_budget_bounds_live_bytes() {
+    crate::require_metal!();
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let Ok(device) = Device::first() else { return };
@@ -332,6 +335,7 @@ fn alloc(bytes: u64) -> u64 {
 /// (threshold 0) with its allocations and bytes. Times printed.
 #[test]
 fn spans_made_while_recording_commit_once_per_batch() {
+    crate::require_metal!();
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(device) = Device::first() else { return };
     let queue = device.new_queue(4).unwrap();

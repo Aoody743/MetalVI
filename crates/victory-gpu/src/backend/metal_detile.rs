@@ -1088,6 +1088,7 @@ mod gpu_tests {
 
     #[test]
     fn gpu_detile_matches_cpu() {
+        victory_metal::require_metal!();
         let _pool = Pool::new();
         let device = Device::first().expect("Device::first");
         let queue = device.new_queue(4).expect("new_queue");

@@ -97,6 +97,7 @@ fn the_title_mesh_pipelines_fit_and_build() {
 /// rule for the new edge against a test at the pixel centre).
 #[test]
 fn clip_distances_and_a_discard_cover_the_same_pixels() {
+    victory_metal::require_metal!();
     use victory_metal::render::{ColorDesc, PassColor, Render, RenderPass, RenderPipelineDesc};
     use victory_metal::sys::{WMTLoadAction, WMTPixelFormat as P, WMTPrimitiveType, WMTStoreAction, WMTViewport};
     const MSL: &str = r#"

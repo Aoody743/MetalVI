@@ -32,6 +32,23 @@ use std::fmt;
 
 use sys::obj_handle_t;
 
+/// First line of a test that needs Metal: without victorymetal.dll (Windows
+/// itself, CI) the test prints a `skipped:` line and returns; under a Wine
+/// with victorymetal installed it runs. `require_metal!(value)` returns
+/// `value` instead, for tests that return a `Result`.
+#[macro_export]
+macro_rules! require_metal {
+    () => {
+        $crate::require_metal!(())
+    };
+    ($skipped:expr) => {
+        if !$crate::sys::available() {
+            eprintln!("skipped: needs Metal (victorymetal.dll not loadable)");
+            return $skipped;
+        }
+    };
+}
+
 /// A failure reported by Metal (its `NSError` description) or a null result.
 #[derive(Debug, Clone)]
 pub struct Error(pub String);

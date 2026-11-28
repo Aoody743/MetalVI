@@ -18,6 +18,7 @@ fn dxil_dir() -> Option<std::path::PathBuf> {
 
 #[test]
 fn concurrent_auxiliary_submissions_complete() {
+    victory_metal::require_metal!();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
@@ -51,6 +52,7 @@ fn concurrent_auxiliary_submissions_complete() {
 
 #[test]
 fn depth_stencil_copy_keeps_only_depth() {
+    victory_metal::require_metal!();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
@@ -135,6 +137,7 @@ fn entry_bytes(entry: &DescriptorEntry) -> &[u8] {
 
 #[test]
 fn gpu_float_row_then_title_copy_preserves_order_and_guards() {
+    victory_metal::require_metal!();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
@@ -466,6 +469,7 @@ fn missing_event_stops_submission() { run_order_probe(Some("event")); }
 
 #[test]
 fn large_direct_dispatch_is_not_rejected() {
+    victory_metal::require_metal!();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     const GROUPS: u64 = 4097;
     const BYTES: usize = 32 * 1024;
