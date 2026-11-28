@@ -45,6 +45,10 @@ use crate::pipeline::Translated;
 #[path = "metal_prep_tests.rs"]
 mod tests;
 
+/// P3: draws through the layer.
+#[path = "metal_prep_draw.rs"]
+pub(crate) mod draws;
+
 /// What `VICTORY_METAL_PREP` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -142,11 +146,33 @@ pub(crate) enum Stat {
     HeapsMade,
     /// Shadow comparisons made.
     Compared,
+    /// Stages that read title memory by address (P2).
+    Memory,
+    /// Draws built by the layer (P3).
+    Draws,
+    /// On mode: draws it did not support, built by the record step instead.
+    DrawFallback,
+    /// Draw shadow comparisons made.
+    DrawsCompared,
 }
 
-const STATS: usize = 10;
-pub(crate) const STAT_NAMES: [&str; STATS] =
-    ["bound", "fallback", "writes", "write_resolved", "flush_resolved", "use_resolved", "hits", "invalidated", "heaps_made", "compared"];
+const STATS: usize = 14;
+pub(crate) const STAT_NAMES: [&str; STATS] = [
+    "bound",
+    "fallback",
+    "writes",
+    "write_resolved",
+    "flush_resolved",
+    "use_resolved",
+    "hits",
+    "invalidated",
+    "heaps_made",
+    "compared",
+    "memory",
+    "draws",
+    "draw_fallback",
+    "draws_compared",
+];
 static STAT: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
 
 fn bump(s: Stat) -> u64 {
@@ -190,9 +216,39 @@ pub(crate) enum Cat {
     TopOther,
     /// Not compared: this layer does not support the dispatch (reason logged).
     Unsupported,
+    /// The memory directory's run of views after the view heap (P2).
+    MemoryRun,
+    /// Draws (P3): refused for different reasons.
+    DrawOutcome,
+    /// The record step refused the draw, the layer built it.
+    DrawOldFailed,
+    /// The layer refused the draw, the record step built it.
+    DrawPrepFailed,
+    /// Another graphics pipeline.
+    Pipeline,
+    /// Render targets / depth (texture, format, level, slice, size, samples, stencil).
+    Targets,
+    /// The vertex fetch table (an entry's address, length or stride).
+    VertexTable,
+    /// The viewport.
+    Viewport,
+    /// The scissor rectangle.
+    Scissor,
+    /// The blend factor.
+    Blend,
+    /// The stencil reference.
+    StencilRef,
+    /// The primitive type.
+    Primitive,
+    /// What is drawn: kind, counts, index buffer, indirect records.
+    DrawKind,
+    /// A draw's buffer address through another wrapper of the same memory (informational).
+    DrawWrapper,
+    /// A draw stage's heap or one-view tables differ in number (stages by bind point).
+    DrawStages,
 }
 
-const CATS: usize = 16;
+const CATS: usize = 31;
 pub(crate) const CAT_NAMES: [&str; CATS] = [
     "user_data",
     "root_address",
@@ -210,6 +266,21 @@ pub(crate) const CAT_NAMES: [&str; CATS] = [
     "prep_failed",
     "top_other",
     "unsupported",
+    "memory_run",
+    "draw_outcome",
+    "draw_old_failed",
+    "draw_prep_failed",
+    "pipeline",
+    "targets",
+    "vertex_table",
+    "viewport",
+    "scissor",
+    "blend",
+    "stencil_ref",
+    "primitive",
+    "draw_kind",
+    "draw_wrapper",
+    "draw_stages",
 ];
 static MISMATCH: [AtomicU64; CATS] = [const { AtomicU64::new(0) }; CATS];
 /// Samples logged per category.
@@ -222,7 +293,7 @@ pub(crate) fn mismatches() -> [u64; CATS] {
 /// Mismatches that are not informational (wrappers) or not comparisons.
 pub(crate) fn real_mismatches() -> u64 {
     let m = mismatches();
-    [Cat::RootWrapper, Cat::TableWrapper, Cat::HeapWrapper, Cat::Unsupported]
+    [Cat::RootWrapper, Cat::TableWrapper, Cat::HeapWrapper, Cat::Unsupported, Cat::DrawWrapper]
         .iter()
         .fold(m.iter().sum::<u64>(), |sum, c| sum - m[*c as usize])
 }
@@ -347,7 +418,7 @@ const GRANULE_SHIFT: u32 = 21;
 /// Views over more granules than this are checked on every remap.
 const HUGE_GRANULES: u64 = 64;
 
-type Key = (usize, u32);
+pub(crate) type Key = (usize, u32);
 
 #[derive(Default)]
 struct Prep {
@@ -585,6 +656,7 @@ pub(crate) fn resource_gone(resource: usize) {
     if mode() == Mode::Off {
         return;
     }
+    draws::TARGETS_GEN.fetch_add(1, Relaxed);
     with(|p| p.resource_gone(resource));
 }
 
@@ -801,6 +873,9 @@ pub(crate) struct Input<'a> {
     pub(crate) heaps: [usize; 2],
     pub(crate) limit: u32,
     pub(crate) groups_xy: [u32; 2],
+    /// A compute stage (else a draw's: a graphics root CBV that names
+    /// memory without a GPU address refuses the draw, as the record step does).
+    pub(crate) compute: bool,
 }
 
 #[derive(Debug)]
@@ -814,7 +889,9 @@ pub(crate) enum Refusal {
 pub(crate) struct Bound {
     pub(crate) stage: MetalStage,
     /// The heap slots it reads (title heap, index).
-    used: Vec<Key>,
+    pub(crate) used: Vec<Key>,
+    /// The first slot of the memory directory's run of views, if it reads one.
+    pub(crate) memory: Option<u32>,
 }
 
 #[cfg(test)]
@@ -829,12 +906,36 @@ pub(crate) fn bind(m: &MetalBackend, input: &Input<'_>, mut top: TopLevel) -> Re
         USER_GROUP_COUNT_X, USER_GROUP_COUNT_Y, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     };
     let host = &input.t.host;
-    if host.root_srvs.contains(&SLOT_MEMORY) {
-        return Err(Refusal::Unsupported("memory_directory"));
-    }
     bump(Stat::Bound);
     apply_remaps();
     crate::backend::metal_texture::drain_remap_partial();
+
+    // Title memory by address (`SLOT_MEMORY`, P2): the views of what the
+    // root arguments name, in the run of slots after our view heap's.
+    let memory = if host.root_srvs.contains(&SLOT_MEMORY) {
+        if input.heaps[0] == 0 {
+            return Err(Refusal::Drop(Drop::MemoryDirectory));
+        }
+        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        for r in input.roots {
+            match r {
+                Root::View(address) => addresses.push(*address),
+                Root::Constants(values) => constants.extend_from_slice(values),
+                _ => {}
+            }
+        }
+        let key = input.heaps[0];
+        if heap(m, key).is_none() {
+            return Err(Refusal::Drop(Drop::MemoryDirectory));
+        }
+        bump(Stat::Memory);
+        match m.memory_ready_with(key | MEMORY_KEY, &addresses, &constants, |first, made, entries| memory_run(key, first, made, entries)) {
+            Some(r) => Some(r),
+            None => return Err(Refusal::Drop(Drop::MemoryDirectory)),
+        }
+    } else {
+        None
+    };
 
     let heap_of = |handle: u64| {
         input.heaps.iter().filter(|&&h| h != 0).map(|&h| crate::descriptor::heap(h as This)).find(|h| h.index(handle).is_some())
@@ -863,8 +964,9 @@ pub(crate) fn bind(m: &MetalBackend, input: &Input<'_>, mut top: TopLevel) -> Re
                 };
                 if k == USER_VIEW_ADDRESS { address as u32 } else { (address >> 32) as u32 }
             }
-            // The memory base (no directory here) or a host word unknown to
-            // this build: the old path refuses the dispatch too.
+            RootType::Other(k) if k == victory_shader::emit::USER_MEMORY_BASE && memory.is_some() => memory.as_ref().map_or(0, |r| r.base),
+            // A host word unknown to this build (or the memory base without
+            // a directory): the old path refuses the dispatch too.
             RootType::Other(_) => return Err(Refusal::Drop(Drop::MemoryDirectory)),
             RootType::Table => match root(u.slot) {
                 Some(&Root::Table(handle)) => heap_of(handle).map_or(0, |h| (handle - h.start) as u32),
@@ -920,8 +1022,12 @@ pub(crate) fn bind(m: &MetalBackend, input: &Input<'_>, mut top: TopLevel) -> Re
                     top.set_u64(i, diag_gpu);
                     continue;
                 }
+                RootSlot::Srv(s) if s == SLOT_MEMORY => {
+                    top.set_u64(i, memory.as_ref().map_or(0, |r| r.directory));
+                    continue;
+                }
                 RootSlot::Uav(s) if s == SLOT_FAULTS => {
-                    top.set_u64(i, 0);
+                    top.set_u64(i, memory.as_ref().map_or(0, |r| r.faults));
                     continue;
                 }
                 RootSlot::Cbv(s) | RootSlot::Srv(s) | RootSlot::Uav(s) | RootSlot::TableSrv(s) | RootSlot::TableUav(s) => s,
@@ -940,6 +1046,7 @@ pub(crate) fn bind(m: &MetalBackend, input: &Input<'_>, mut top: TopLevel) -> Re
             };
             let gpu = if extent == 0 { 0 } else { chunks.window(va, extent) };
             match r {
+                RootSlot::Cbv(_) if !input.compute && va != 0 && gpu == 0 => return Err(Refusal::Drop(Drop::SlotUnmapped)),
                 RootSlot::TableSrv(_) | RootSlot::TableUav(_) => {
                     let entry = if gpu == 0 { DescriptorEntry::NULL } else { DescriptorEntry::buffer(gpu, extent) };
                     if let Some(at) = top.offset_of(i) {
@@ -999,6 +1106,34 @@ pub(crate) fn bind(m: &MetalBackend, input: &Input<'_>, mut top: TopLevel) -> Re
     Ok(Bound {
         stage: MetalStage { top: top.bytes, tables, heap: heap_buffer, sampler_heap: sampler_buffer, outcome, group_base_at },
         used,
+        memory: memory.map(|r| r.base),
+    })
+}
+
+/// Our view heaps' keys in the title memory directory's table of heaps
+/// (`metal_memory`), apart from the record step's (heap objects are aligned).
+const MEMORY_KEY: usize = 1;
+
+/// The memory directory's run of views after our view heap `key`'s slots
+/// (as `MetalBackend::memory_run` for the record step's heaps): its null
+/// view (`first`) and `entries` from view `made + 1` on. The run's first slot.
+fn memory_run(key: usize, first: bool, made: u32, entries: &[DescriptorEntry]) -> Option<u32> {
+    with(|p| {
+        let gpu = p.heaps.get(&key)?.gpu.as_ref()?;
+        let base = gpu.count.max(victory_shader::emit::SLOT_STRIDES_COUNT);
+        if base + 1 + made + entries.len() as u32 > gpu.capacity {
+            return None;
+        }
+        // SAFETY: every slot written is below the capacity checked above.
+        unsafe {
+            if first {
+                gpu.entries.add(base as usize).write(DescriptorEntry::NULL);
+            }
+            for (k, e) in entries.iter().enumerate() {
+                gpu.entries.add((base + 1 + made) as usize + k).write(*e);
+            }
+        }
+        Some(base)
     })
 }
 
@@ -1168,6 +1303,14 @@ fn compare_bound(m: &MetalBackend, input: &Input<'_>, template: &TopLevel, o: &M
         }
     }
 
+    // The memory directory's run of views (every 16th comparison).
+    if let Some(base) = b.memory
+        && input.heaps[0] != 0
+        && n % 16 == 1
+    {
+        compare_run(m, input.heaps[0], base, name);
+    }
+
     // The heap slots it reads.
     let mut used = b.used.clone();
     used.sort_unstable();
@@ -1192,6 +1335,26 @@ fn compare_bound(m: &MetalBackend, input: &Input<'_>, template: &TopLevel, o: &M
                 compare_slot(m, (key, index), Cat::Bindless, Cat::HeapWrapper, name);
             }
         }
+    }
+}
+
+/// Any entry of a heap's buffer (the memory run lies past its slots).
+fn read_raw(gpu: &MetalHeap, index: u32) -> Option<DescriptorEntry> {
+    // SAFETY: index < capacity, the entries' memory holds them.
+    (index < gpu.capacity).then(|| unsafe { gpu.entries.add(index as usize).read_volatile() })
+}
+
+/// The record step's run of memory views after view heap `heap` against ours.
+fn compare_run(m: &MetalBackend, heap: usize, base: u32, name: &str) {
+    for k in 0..=super::memory::COPIES {
+        let index = base + k;
+        let old = lock(&m.heaps).get(&heap).and_then(|h| read_raw(h, index));
+        let ours = with(|p| read_raw(p.heaps.get(&heap)?.gpu.as_ref()?, index));
+        let (Some(o), Some(s)) = (old, ours) else { return };
+        if o == DescriptorEntry::NULL && s == DescriptorEntry::NULL && k > 0 {
+            return;
+        }
+        entries_differ(m, &o, &s, Cat::MemoryRun, Cat::HeapWrapper, name, &|| format!("memory view {k} (slot {index})"));
     }
 }
 
