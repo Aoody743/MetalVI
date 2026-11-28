@@ -2873,6 +2873,10 @@ mod stencil_twin_tests;
 mod ambient_tests;
 
 #[cfg(test)]
+#[path = "metal_alias_view_tests.rs"]
+mod alias_view_tests;
+
+#[cfg(test)]
 #[path = "metal_no_depth_tests.rs"]
 mod no_depth_tests;
 
