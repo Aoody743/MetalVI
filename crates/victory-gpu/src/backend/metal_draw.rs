@@ -175,10 +175,12 @@ impl MetalBackend {
             let vs_stage = p.stages.iter().find(|s| s.shader.stage == "vertex").ok_or("no vertex stage for rectangles")?;
             let ps_stage = p.stages.iter().find(|s| s.shader.stage == "pixel");
             let vs_host = &vs_stage.translated().host;
+            let t_pixel = std::time::Instant::now();
             let ps_host = match ps_stage {
                 Some(s) => Some(&s.shader.rect_translated().ok_or("pixel shader does not translate")?.host),
                 None => None,
             };
+            compile_timing::part(2, t_pixel.elapsed());
             let t_conv = std::time::Instant::now();
             let gs_dxil = victory_shader::emit::rect_list_gs(&vs_host.dxil, ps_host.map(|h| &h.dxil[..]))
                 .map_err(|e| format!("rect_list_gs: {e}"))?;
@@ -197,11 +199,13 @@ impl MetalBackend {
             let sin = self.device.library_shared(&v.shader.stage_in).map_err(|e| e.to_string())?;
             let mlib = self.device.library_shared(&g.shader.metallib).map_err(|e| e.to_string())?;
             compile_timing::part(1, t_lib.elapsed());
+            let t_frag = std::time::Instant::now();
             let mut f = ps_host.map(|h| convert_cached(h, Stage::Fragment)).transpose()?;
             if let (Some(h), Some(c)) = (ps_host, &mut f) {
                 self.bind_static_samplers(&mut c.top_level, root_params(h).len(), &static_samplers(h))?;
             }
             let flib = f.as_ref().map(|c| self.device.library_shared(&c.metallib).map_err(|e| e.to_string())).transpose()?;
+            compile_timing::part(3, t_frag.elapsed());
             for s in &p.stages {
                 match s.shader.stage {
                     "vertex" => stages.push((v_top.clone(), STAGE_OBJECT)),
@@ -296,7 +300,12 @@ impl MetalBackend {
             (None, None, Some((l, n)), None) => self.device.mesh_render_pipeline_desc((l, n), frag, desc),
             _ => Err(victory_metal::Error("no vertex or mesh stage".into())),
         };
-        let pso = match make(&desc) {
+        let t_pso = std::time::Instant::now();
+        let made = make(&desc);
+        if geometry_config.is_some() {
+            compile_timing::part(4, t_pso.elapsed());
+        }
+        let pso = match made {
             Ok(pso) => pso,
             Err(e) if e.to_string().contains("index(1)") => {
                 for c in &mut desc.colors {
@@ -1211,8 +1220,10 @@ pub(crate) mod compile_timing {
     static NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static SLOWEST: Mutex<Vec<(u64, usize, String)>> = Mutex::new(Vec::new());
     /// Parts of the rectangle-emulation path: MSC conversions (with the
-    /// generated geometry shader), library loads.
-    static PART_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// generated geometry shader), library loads, the pixel shader's
+    /// rectangle variant, its fragment conversion and library, the
+    /// pipeline (`VM_NewGeometryPipeline`, through the archive if any).
+    static PART_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
     pub(crate) fn part(which: usize, took: std::time::Duration) {
         PART_NS[which].fetch_add(took.as_nanos() as u64, Relaxed);
@@ -1231,7 +1242,15 @@ pub(crate) mod compile_timing {
         if total % 64 == 0 {
             let by: Vec<String> = (0..4).map(|k| format!("{}={}/{}ms", KINDS[k], N[k].load(Relaxed), NS[k].load(Relaxed) / 1_000_000)).collect();
             let slow: Vec<String> = SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(ns, k, n)| format!("{}ms {} {n}", ns / 1_000_000, KINDS[*k])).collect();
-            let parts = format!("rect_convert={}ms rect_libraries={}ms", PART_NS[0].load(Relaxed) / 1_000_000, PART_NS[1].load(Relaxed) / 1_000_000);
+            let ms = |i: usize| PART_NS[i].load(Relaxed) / 1_000_000;
+            let parts = format!(
+                "rect_convert={}ms rect_libraries={}ms rect_pixel_variant={}ms rect_fragment={}ms rect_pipeline={}ms",
+                ms(0),
+                ms(1),
+                ms(2),
+                ms(3),
+                ms(4)
+            );
             tracing::info!(total, by = %by.join(" "), parts, slowest = ?slow, "Metal pipeline compile time by kind");
         }
     }
