@@ -112,16 +112,19 @@ fn wiring_gate(start: u64, len: u64, aliased: bool) -> Box<dyn std::any::Any> {
         tracing::info!(n, at = format_args!("{start:#x}"), mb = len >> 20, kb = len >> 10, aliased, "Metal: wiring title memory");
     }
     // Fields drop in order: the timeline's commits resume first.
+    // The split scope drops last: the whole wiring counts as residency.
     struct Wiring(
         #[allow(dead_code)] Option<victory_metal::exec::GpuIdle<'static>>,
         #[allow(dead_code)] crate::watch::Reading,
         #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
+        #[allow(dead_code)] super::metal_split::Scope,
     );
     impl std::ops::Drop for Wiring {
         fn drop(&mut self) {
             metal_phase::after_wait();
         }
     }
+    let split = super::metal_split::scope(super::metal_split::B::Residency);
     let t = std::time::Instant::now();
     let reading = crate::watch::title_memory_reading_range(start as usize, len as usize);
     super::metal_mirrors::note_gate_wait("wiring", "mapping gate", t.elapsed());
@@ -133,7 +136,7 @@ fn wiring_gate(start: u64, len: u64, aliased: bool) -> Box<dyn std::any::Any> {
     let timeline = super::metal_exec::gpu_idle_for_wiring();
     super::metal_mirrors::note_gate_wait("wiring", "timeline idle", t.elapsed());
     metal_phase::here(Phase::WireTitleMemory);
-    Box::new(Wiring(timeline, reading, flight))
+    Box::new(Wiring(timeline, reading, flight, split))
 }
 
 /// Persistent views of physical-page sections the runtime made, to be wired
@@ -198,6 +201,7 @@ impl MetalBackend {
         if pending.is_empty() {
             return;
         }
+        let _split = super::metal_split::scope(super::metal_split::B::Residency);
         let mut chunks = self.chunks();
         for (at, len) in pending {
             if chunks.stats.prewired_bytes.saturating_add(len) > prewire_cap() {
@@ -471,6 +475,7 @@ fn complete_checked(
     work::report_large(label, encoded);
     let estimated_ns = work::reservation(ops);
     metal_phase::here(Phase::WaitForResidency);
+    let split = super::metal_split::scope(super::metal_split::B::GpuWait);
     let flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
     metal_phase::here(Phase::Commit);
     if !fuse::commit_if_open(cb) {
@@ -480,6 +485,7 @@ fn complete_checked(
     metal_phase::here(Phase::WaitForCommandBuffer);
     let result = cb.wait();
     drop(flight);
+    drop(split);
     metal_phase::after_wait();
     #[cfg(test)]
     let result = result.and_then(|()| if completion::INJECT_TIMEOUT.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -506,7 +512,37 @@ fn complete_checked(
     diag::LAST_GPU_NS.store(gpu_ns, std::sync::atomic::Ordering::Relaxed);
     work::observe(ops, gpu_ns);
     work::gpu_busy(gpu_ns, ops);
+    if super::metal_split::on() {
+        let (start, end) = cb.gpu_interval_ns();
+        super::metal_split::gpu(start, end);
+    }
     Ok(())
+}
+
+/// The execution timeline's command buffers in the periodic GPU busy line.
+pub(crate) fn timeline_gpu_busy(gpu_ns: u64) {
+    work::gpu_busy_as(gpu_ns, 0, Some("timeline"));
+}
+
+/// A residency commit that took longer than `VICTORY_METAL_RESIDENCY_LOG_MS`
+/// (default 1000), each step on its own: the mapping gate, `IN_FLIGHT`, the
+/// timeline going idle, and `commit()` (always on; a few clock reads per
+/// commit).
+fn residency_timing(total: std::time::Duration, steps: [std::time::Duration; 4], adds: u64, bytes: u64) {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let limit = *MS.get_or_init(|| std::env::var("VICTORY_METAL_RESIDENCY_LOG_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000));
+    if total.as_millis() as u64 <= limit {
+        return;
+    }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 200 || n.is_power_of_two() {
+        let ms = |d: std::time::Duration| d.as_millis() as u64;
+        let slowest = ["mapping gate", "IN_FLIGHT", "timeline idle", "commit"][(0..4).max_by_key(|&i| steps[i]).unwrap_or(0)];
+        tracing::warn!(n, total_ms = ms(total), gate_ms = ms(steps[0]), in_flight_ms = ms(steps[1]), timeline_ms = ms(steps[2]),
+            commit_ms = ms(steps[3]), slowest, adds, mb = bytes >> 20, frame = crate::frame::current(),
+            "Metal: slow residency commit (by step)");
+    }
 }
 
 /// Whether the process-wide fuse has tripped (for the execution timeline).
@@ -749,21 +785,40 @@ impl MetalBackend {
         if !dirty && adds == 0 {
             return;
         }
+        let _split = super::metal_split::scope(super::metal_split::B::Residency);
         set_waiter("residency commit (batch)");
+        // Each step timed (V0b X3 stuck here for ~20 s: which one?), and
+        // published as a host phase while it waits, so the hang watch names
+        // the step if it never returns.
+        let start = std::time::Instant::now();
         // Wires what was added: never while xmem changes mappings.
-        let t = std::time::Instant::now();
+        let gate_phase = metal_phase::within(Phase::ResidencyGate);
         let _gate = crate::watch::title_memory_reading();
-        note_gate_wait("residency commit", "mapping gate", t.elapsed());
+        drop(gate_phase);
+        let gate = start.elapsed();
+        note_gate_wait("residency commit", "mapping gate", gate);
         let t = std::time::Instant::now();
+        let flight_phase = metal_phase::within(Phase::ResidencyInFlight);
         let _flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        note_gate_wait("residency commit", "IN_FLIGHT", t.elapsed());
+        drop(flight_phase);
+        let in_flight = t.elapsed();
+        note_gate_wait("residency commit", "IN_FLIGHT", in_flight);
         let t = std::time::Instant::now();
+        let timeline_phase = metal_phase::within(Phase::ResidencyTimeline);
         let _timeline = super::metal_exec::gpu_idle_for_wiring();
-        note_gate_wait("residency commit", "timeline idle", t.elapsed());
+        drop(timeline_phase);
+        let timeline = t.elapsed();
+        note_gate_wait("residency commit", "timeline idle", timeline);
         // One commit for the batch's spans and our own buffers.
-        let _ = bytes;
+        let t = std::time::Instant::now();
+        let commit_phase = metal_phase::within(Phase::ResidencyCommit);
         chunks.commit_all(if adds != 0 { "batch" } else { "own buffers" }, u64::from(dirty));
+        drop(commit_phase);
+        let commit = t.elapsed();
         set_waiter("");
+        let ns = |d: std::time::Duration| d.as_nanos() as u64;
+        super::metal_split::residency([ns(gate), ns(in_flight), ns(timeline), ns(commit)]);
+        residency_timing(start.elapsed(), [gate, in_flight, timeline, commit], adds, bytes);
     }
 
     /// Retires mirror spans nobody holds (`VICTORY_METAL_MIRROR_EVICT=1`),
@@ -782,7 +837,10 @@ impl MetalBackend {
         if let Some(known) = self.compute.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return known.clone();
         }
-        let made = self.make_compute(p);
+        let made = {
+            let _split = super::metal_split::scope(super::metal_split::B::Compile);
+            self.make_compute(p)
+        };
         super::metal_archive::tick();
         if let Err(e) = &made {
             tracing::warn!(pipeline = %p.name, error = %e, "no Metal pipeline for a compute pipeline");
@@ -802,7 +860,10 @@ impl MetalBackend {
         static SUBMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
         // No phase while waiting for the lock: the holder's own phases show
         // whether it moves (a waiter behind a long batch is not a hang).
+        let waiting = super::metal_split::scope(super::metal_split::B::Wait);
         let _submission = SUBMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        drop(waiting);
+        let _split = super::metal_split::scope(super::metal_split::B::Encode);
         let _lane = metal_phase::lane(metal_phase::LANE_RUN);
         metal_phase::here(Phase::RunBatch);
         let ok = self.run_serial(ops);
@@ -870,6 +931,7 @@ impl MetalBackend {
     }
 
     fn run_batch_with(&self, ops: &[Arc<MetalOp>], mut ext: Option<&mut External>) -> bool {
+        let _split = super::metal_split::scope(super::metal_split::B::Encode);
         let external = ext.is_some();
         if fuse::tripped() {
             return false;

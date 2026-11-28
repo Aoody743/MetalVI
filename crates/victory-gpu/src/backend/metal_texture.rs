@@ -309,6 +309,7 @@ impl MetalBackend {
         if self.uploads_pending.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return true;
         }
+        let _split = super::metal_split::scope(super::metal_split::B::Texture);
         let mut uploads = self.pending_uploads.lock().unwrap_or_else(|e| e.into_inner());
         if !uploads.flush(&self.queue) {
             super::metal::stop_submissions("texture upload could not complete");

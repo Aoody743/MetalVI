@@ -718,6 +718,8 @@ impl Staging {
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(windows)]
+        let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Texture);
         let started = std::time::Instant::now();
         let read = self.refresh_now();
         let preparing = &crate::host::PREPARING;

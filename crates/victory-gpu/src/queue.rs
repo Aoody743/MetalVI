@@ -562,7 +562,13 @@ pub(crate) extern "system" fn create_x(
         flags: x.flags,
         nodes: 1,
     };
-    create(this, &desc, iid, out)
+    let hr = create(this, &desc, iid, out);
+    // The frame split's per-queue counts name the engine or pipe.
+    // SAFETY: `out` is the title's out pointer; read only if it is set.
+    if hr == S_OK && !out.is_null() && let made = unsafe { *out } && !made.is_null() {
+        crate::backend::metal_split::queue_made(made as usize, x.kind, x.engine_or_pipe, x.queue);
+    }
+    hr
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -588,6 +594,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Submit);
     // Metal ops run with their lists, after the same waits (held below, or
     // at once when nothing holds the submission). Without a host GPU they
     // run now.
@@ -603,7 +610,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Stage 3 (`VICTORY_METAL_EXEC=1`): the execution timeline orders
         // and runs it; this thread does not wait.
         if !this.is_null() && crate::backend::metal_exec::on() {
-            crate::backend::metal_exec::execute(queue(this).kind, lists);
+            crate::backend::metal_exec::execute(this as usize, queue(this).kind, lists);
             return;
         }
         if cuts() && !this.is_null() {
@@ -631,6 +638,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             }
         }
         let ops = metal_ops(lists);
+        if !this.is_null() {
+            crate::backend::metal_split::executed(this as usize, queue(this).kind, lists.len(), ops.commands.len());
+        }
         let mut pending = Some(ops);
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
@@ -744,6 +754,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Submit);
+    if !this.is_null() {
+        crate::backend::metal_split::fence_call(this as usize, queue(this).kind, false);
+    }
     #[cfg(windows)]
     if !this.is_null() && crate::backend::metal_exec::on() {
         crate::backend::metal_exec::signal(queue(this).kind, fence, value);
@@ -773,6 +787,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
+    }
+    let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Submit);
+    if !this.is_null() {
+        crate::backend::metal_split::fence_call(this as usize, queue(this).kind, true);
     }
     #[cfg(windows)]
     if !this.is_null() && crate::backend::metal_exec::on() {
@@ -930,6 +948,27 @@ pub(crate) fn presented() -> u64 {
 /// shortcut: one plane, no scaling or placement, the source expected in
 /// the common state.
 extern "system" fn present(
+    this: This,
+    planes: u32,
+    plane_parameters: *const Plane,
+    parameters: *const u8,
+) -> HRESULT {
+    let hr = {
+        let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Present);
+        present_frame(this, planes, plane_parameters, parameters)
+    };
+    // The frame split: one frame ends with its present.
+    if crate::backend::metal_split::on() {
+        #[cfg(windows)]
+        let timeline = crate::backend::metal_exec::split_counters();
+        #[cfg(not(windows))]
+        let timeline = None;
+        crate::backend::metal_split::frame(FRAMES.load(Ordering::Relaxed), timeline);
+    }
+    hr
+}
+
+fn present_frame(
     _: This,
     planes: u32,
     plane_parameters: *const Plane,
@@ -1199,6 +1238,7 @@ extern "system" fn copy_page_mappings(
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
+    let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Remap);
     // Stage 3: nothing in flight may read pages being remapped.
     #[cfg(windows)]
     crate::backend::metal_exec::drain(false, "page mapping");
