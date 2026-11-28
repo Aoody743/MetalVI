@@ -50,25 +50,17 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 MetalVI 用 **Rosetta 2** 运行游戏的 x86-64 代码，用 **Wine** 提供 Windows 环境，自己实现主机的系统库，重新编译主机 GPU 的 RDNA2 着色器，直接用 **Metal** 渲染。游戏内存**不经复制**直接交给 GPU（`newBufferWithBytesNoCopy` + `MTLResidencySet`）：Mac 和主机一样是统一内存，没有什么需要模拟的。
 
 ```mermaid
-flowchart TB
-    subgraph WIN["Windows 侧：Wine + Rosetta 2"]
-        T["游戏可执行文件<br/>（你自己的副本）"] --> L["victory-loader<br/>PE 加载 · 主机指令补丁 · 掩码存储修复"]
-        L --> H["victory-hle<br/>内核 · xmem · DirectStorage · XAsync · 输入 · 音频"]
-        H --> G["victory-gpu<br/>D3D12.X 命令列表"]
-        S["victory-shader<br/>RDNA2 指令 → DXIL"] --> G
-        G --> P["准备<br/>旧：D3D12 路径 · 新：独立准备层"]
-        P --> X["执行时间线<br/>多队列 · MTLSharedEvent 栅栏 · 完成线程"]
-        X --> M["victory-metal<br/>安全的 Metal API · 零拷贝 span · 常驻集"]
-    end
-    subgraph MAC["macOS 侧"]
-        U["victorymetal.so<br/>Wine unixlib（源自 dxmt）"]
-        C["Metal Shader Converter<br/>DXIL → metallib，进程内转换 + 二进制归档"]
-        MT["Metal / Apple GPU"]
-    end
-    M -- "__wine_unix_call" --> U
-    U --> C
-    U --> MT
+flowchart LR
+    G["游戏<br/>（你的副本）"] --> R["Rosetta 2 + Wine<br/>加载器 · HLE"]
+    R --> L["命令列表<br/>victory-gpu"]
+    S["着色器<br/>RDNA2 → DXIL → MSC"] --> L
+    L --> P["准备<br/>旧 D3D12 路径 → <b>新准备层</b>"]
+    P --> X["执行时间线<br/>多队列 · 事件"]
+    X --> M["Metal<br/>经 victorymetal"]
+    MEM[("游戏内存")] == "零拷贝" ==> M
 ```
+
+<sub>Windows 侧（Wine + Rosetta 2）：加载器、HLE、victory-gpu、着色器重编译器、准备层和执行时间线。macOS 侧：`victorymetal` unixlib（源自 dxmt）、进程内的苹果 Metal Shader Converter、GPU。</sub>
 
 | 组成部分 | 作用 | 状态 |
 | --- | --- | --- |
@@ -85,6 +77,18 @@ flowchart TB
 ## 开发进度
 
 计划分阶段推进。每项功能先带开关合入，默认关闭，游戏实测确认后再打开。
+
+```mermaid
+flowchart LR
+    A["0–1 安全<br/>✅"] --> B["R 查根因<br/>🟡 60%"] --> C["3 执行时间线<br/>🟡 已合入"] --> D["P 独立准备<br/>🟡 已合入"] --> E["O 关闭旧机制<br/>⏳"] --> F["性能<br/>🟠"]
+    B -.-> G["C 画面正确性<br/>🟡 70%"]
+    classDef done fill:#2e7d32,color:#fff,stroke:#1b5e20
+    classDef wip fill:#f9a825,color:#000,stroke:#f57f17
+    classDef todo fill:#9e9e9e,color:#fff,stroke:#616161
+    class A done
+    class B,C,D,G wip
+    class E,F todo
+```
 
 | 阶段 | 内容 | 进度 |
 | --- | --- | --- |

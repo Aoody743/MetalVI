@@ -50,25 +50,17 @@ Measured on an M1 Max (64 GB, macOS 15.7.9), Series X profile.
 MetalVI runs the game's x86-64 code under **Rosetta 2** and Windows under **Wine**, implements the console's system libraries itself, recompiles the console GPU's RDNA2 shaders, and renders straight to **Metal**. The game's memory is handed to the GPU **without copying** (`newBufferWithBytesNoCopy` + `MTLResidencySet`) — the Mac has unified memory just like the console, so there is nothing to emulate.
 
 ```mermaid
-flowchart TB
-    subgraph WIN["Windows side: Wine + Rosetta 2"]
-        T["Game executable<br/>(your own copy)"] --> L["victory-loader<br/>PE loader · console-insn patch · masked-store fix"]
-        L --> H["victory-hle<br/>kernel · xmem · DirectStorage · XAsync · input · audio"]
-        H --> G["victory-gpu<br/>D3D12.X command lists"]
-        S["victory-shader<br/>RDNA2 ISA → DXIL"] --> G
-        G --> P["Preparation<br/>old: D3D12 path · new: independent prep layer"]
-        P --> X["Execution timeline<br/>queues · MTLSharedEvent fences · completion threads"]
-        X --> M["victory-metal<br/>safe Metal API · zero-copy spans · residency"]
-    end
-    subgraph MAC["macOS side"]
-        U["victorymetal.so<br/>Wine unixlib (from dxmt)"]
-        C["Metal Shader Converter<br/>DXIL → metallib, in process + binary archives"]
-        MT["Metal / Apple GPU"]
-    end
-    M -- "__wine_unix_call" --> U
-    U --> C
-    U --> MT
+flowchart LR
+    G["Game<br/>(your copy)"] --> R["Rosetta 2 + Wine<br/>loader · HLE"]
+    R --> L["Command lists<br/>victory-gpu"]
+    S["Shaders<br/>RDNA2 → DXIL → MSC"] --> L
+    L --> P["Preparation<br/>old D3D12 path → <b>new prep layer</b>"]
+    P --> X["Execution timeline<br/>queues · events"]
+    X --> M["Metal<br/>via victorymetal"]
+    MEM[("Game memory")] == "zero-copy" ==> M
 ```
+
+<sub>Windows side (Wine + Rosetta 2): loader, HLE, victory-gpu, the shader recompiler, preparation and timeline. macOS side: the `victorymetal` unixlib (from dxmt), Apple's Metal Shader Converter in process, the GPU.</sub>
 
 | Piece | What it does | State |
 | --- | --- | --- |
@@ -85,6 +77,18 @@ Design documents: [execution architecture](docs/metal-architecture-v2.md) · [ol
 ## Development progress
 
 The plan is staged; each stage is merged behind a switch first and turned on once game runs confirm it.
+
+```mermaid
+flowchart LR
+    A["0–1 Safety<br/>✅"] --> B["R Root causes<br/>🟡 60%"] --> C["3 Timeline<br/>🟡 merged"] --> D["P Independent prep<br/>🟡 merged"] --> E["O Old machinery off<br/>⏳"] --> F["Perf<br/>🟠"]
+    B -.-> G["C Picture<br/>🟡 70%"]
+    classDef done fill:#2e7d32,color:#fff,stroke:#1b5e20
+    classDef wip fill:#f9a825,color:#000,stroke:#f57f17
+    classDef todo fill:#9e9e9e,color:#fff,stroke:#616161
+    class A done
+    class B,C,D,G wip
+    class E,F todo
+```
 
 | Stage | What | Progress |
 | --- | --- | --- |
