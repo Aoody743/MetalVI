@@ -126,17 +126,23 @@ pub(crate) fn should_skip_d3d12_host(
     metal_draw: Option<&str>,
     metal_present: Option<&str>,
     cuts: Option<&str>,
+    metal_alone: bool,
 ) -> bool {
-    // Opt-in only. Metal draws are still recorded only for draws the D3D12
-    // path prepared (its descriptor mirroring among them), so skipping that
-    // work drops every draw on both paths and the title stalls on its first
-    // screen (runs metal85-87). The other switches no longer turn it on.
+    // Explicit `1`/`0` decide. Unset: on only when the D3D12 path has
+    // nothing left to do for Metal (`metal_alone`: the independent layer on
+    // and draws going to Metal alone, stage O). Before that layer, Metal
+    // draws were recorded only for draws the D3D12 path prepared, so the
+    // cuts dropped every draw (runs metal85-87, H2).
     let _ = (metal, metal_draw, metal_present);
-    cuts == Some("1")
+    match cuts {
+        Some("1") => true,
+        Some(v) if !v.is_empty() => false,
+        _ => metal_alone,
+    }
 }
 
 /// Whether D3D12-only host copies, descriptor mirroring, and write-watch
-/// tracking are skipped: only with `VICTORY_METAL_CPU_CUTS=1`, for when Metal
+/// tracking are skipped: `VICTORY_METAL_CPU_CUTS=1`, or unset while Metal
 /// no longer depends on the D3D12 path (see `should_skip_d3d12_host`).
 pub(crate) fn skip_d3d12_host() -> bool {
     static SKIP: LazyLock<bool> = LazyLock::new(|| {
@@ -146,6 +152,7 @@ pub(crate) fn skip_d3d12_host() -> bool {
             val("VICTORY_METAL_DRAW").as_deref(),
             val("VICTORY_METAL_PRESENT").as_deref(),
             val("VICTORY_METAL_CPU_CUTS").as_deref(),
+            crate::draw::metal_draws_alone(),
         );
         if skip {
             tracing::info!("Metal CPU cuts active: skipping D3D12 host copies, descriptor mirroring, and write-watch guards");
@@ -1760,12 +1767,15 @@ mod mapping_tests {
     #[test]
     fn metal_host_skip_gate_matrix() {
         use super::should_skip_d3d12_host;
-        assert!(!should_skip_d3d12_host(None, None, None, None));
-        assert!(!should_skip_d3d12_host(Some("compute"), None, None, None));
-        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), None, None));
-        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("0"), None));
-        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("1"), None));
-        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("1"), Some("0")));
-        assert!(should_skip_d3d12_host(None, None, None, Some("1")));
+        assert!(!should_skip_d3d12_host(None, None, None, None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), None, None, None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), None, None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("0"), None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("1"), None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("1"), Some("0"), false));
+        assert!(should_skip_d3d12_host(None, None, None, Some("1"), false));
+        // Unset follows whether Metal draws alone; an explicit value wins.
+        assert!(should_skip_d3d12_host(Some("compute"), Some("1"), None, None, true));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), None, Some("0"), true));
     }
 }

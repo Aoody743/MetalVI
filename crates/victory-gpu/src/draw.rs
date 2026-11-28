@@ -338,18 +338,19 @@ fn mesh_kept(pipeline: usize) -> bool {
     last.as_bytes().contains(&hash[15]) && (before.is_empty() || before.as_bytes().contains(&hash[14]))
 }
 
-/// Draws recorded on the host GPU since the last frame line.
 /// Draws go to Metal alone, with no D3D12 host recording (stage O, O1):
-/// `VICTORY_METAL_HOST_DRAWS=0` with `VICTORY_METAL_PREP=on` and Metal
-/// draws on. The independent binding layer builds them from the title's
+/// with `VICTORY_METAL_PREP=on` and Metal draws on, unless
+/// `VICTORY_METAL_HOST_DRAWS=1`. The independent binding layer builds them from the title's
 /// state; the host prepare (descriptor tables, host shadow copies of vertex
 /// and index buffers, resource states) and the host draw are skipped. Off
-/// by default; without the layer, Metal draws still need the record step.
+/// by default only where the layer is off: there Metal draws still need the record step.
 #[cfg(windows)]
-fn metal_draws_alone() -> bool {
+pub(crate) fn metal_draws_alone() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_METAL_HOST_DRAWS").is_ok_and(|v| v == "0")
+        // Unset: Metal alone whenever the layer is on (stage O, 11-29: runs
+        // O1/O1c drew the same picture, no slower); `1` keeps the host.
+        let on = std::env::var("VICTORY_METAL_HOST_DRAWS").as_deref() != Ok("1")
             && crate::backend::metal::prep::mode() == crate::backend::metal::prep::Mode::On;
         if on {
             tracing::warn!("VICTORY_METAL_HOST_DRAWS=0: draws go to Metal alone (no D3D12 host recording)");
@@ -359,10 +360,11 @@ fn metal_draws_alone() -> bool {
 }
 
 #[cfg(not(windows))]
-fn metal_draws_alone() -> bool {
+pub(crate) fn metal_draws_alone() -> bool {
     false
 }
 
+/// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
