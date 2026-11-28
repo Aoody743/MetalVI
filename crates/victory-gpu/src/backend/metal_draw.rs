@@ -99,10 +99,12 @@ impl MetalBackend {
         if let Some(known) = self.graphics.lock().unwrap_or_else(|e| e.into_inner()).get(&(key, rects)) {
             return known.clone();
         }
+        let started = std::time::Instant::now();
         let made = {
             let _split = super::metal_split::scope(super::metal_split::B::Compile);
             self.make_graphics(p, rects)
         };
+        compile_timing::note(if rects { 2 } else if p.mesh { 1 } else { 0 }, started.elapsed(), &p.name);
         super::metal_archive::tick();
         if made.is_err() {
             dump_failed(p);
@@ -1189,3 +1191,35 @@ pub(crate) fn note_targets(t: &Targets) {
         }
     }
 }
+
+/// Pipeline creation time by kind (11-29: ~15 s of compiling at 3D entry
+/// that a pipeline archive did not shorten): kinds 0 render, 1 mesh,
+/// 2 rectangle emulation (geometry: specialized object/mesh functions),
+/// 3 compute. Logged every 64 pipelines with the slowest so far.
+pub(crate) mod compile_timing {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const KINDS: [&str; 4] = ["render", "mesh", "rect_emulation", "compute"];
+    static N: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SLOWEST: Mutex<Vec<(u64, usize, String)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn note(kind: usize, took: std::time::Duration, name: &str) {
+        let ns = took.as_nanos() as u64;
+        let total = N[kind].fetch_add(1, Relaxed) + 1 + (0..4).filter(|&k| k != kind).map(|k| N[k].load(Relaxed)).sum::<u64>();
+        NS[kind].fetch_add(ns, Relaxed);
+        {
+            let mut s = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+            s.push((ns, kind, name.chars().take(60).collect()));
+            s.sort_by(|a, b| b.0.cmp(&a.0));
+            s.truncate(6);
+        }
+        if total % 64 == 0 {
+            let by: Vec<String> = (0..4).map(|k| format!("{}={}/{}ms", KINDS[k], N[k].load(Relaxed), NS[k].load(Relaxed) / 1_000_000)).collect();
+            let slow: Vec<String> = SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(ns, k, n)| format!("{}ms {} {n}", ns / 1_000_000, KINDS[*k])).collect();
+            tracing::info!(total, by = %by.join(" "), slowest = ?slow, "Metal pipeline compile time by kind");
+        }
+    }
+}
+

@@ -837,10 +837,12 @@ impl MetalBackend {
         if let Some(known) = self.compute.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return known.clone();
         }
+        let started = std::time::Instant::now();
         let made = {
             let _split = super::metal_split::scope(super::metal_split::B::Compile);
             self.make_compute(p)
         };
+        super::metal_draw::compile_timing::note(3, started.elapsed(), &p.name);
         super::metal_archive::tick();
         if let Err(e) = &made {
             tracing::warn!(pipeline = %p.name, error = %e, "no Metal pipeline for a compute pipeline");
