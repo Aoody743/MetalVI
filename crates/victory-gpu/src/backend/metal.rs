@@ -1547,6 +1547,8 @@ impl MetalBackend {
                         return false;
                     }
                     if let Some(color) = c.color {
+                        // D3D's float-to-integer conversion for an integer target, not Metal's (+inf).
+                        let color = victory_metal::clear_resolve::d3d_clear_color(sys::WMTPixelFormat(c.target.pixel), color);
                         pass.colors[0] = Some(PassColor { texture: &c.target.texture, level: c.target.level, slice: c.target.slice, load: clear, store, clear: color });
                     } else {
                         let d = PassDepth {
