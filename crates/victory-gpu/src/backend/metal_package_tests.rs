@@ -1236,3 +1236,66 @@ fn the_frame_is_chosen_by_number_or_by_time() {
     assert_eq!(target_frame(&now, 10), Some(12));
     assert_eq!(target_frame(&now, 11), Some(12), "chosen once");
 }
+
+/// A twinned depth-stencil texture (A3: shaders write its twins) is read
+/// into a package as its twins hold it, and a replay's upload gives the
+/// twins what the package holds: a package that starts after the frame's
+/// classes were written (FROM_RUN) depth-tests against them, not against
+/// empty twins.
+#[test]
+fn package_textures_go_through_stencil_twins() {
+    use crate::backend::metal_depth::StencilTwin;
+    use victory_metal::sys::WMTPixelFormat as P;
+    // 16 × 16: every plane a whole number of the layout's 256-byte steps.
+    const N: u32 = 16;
+    let _pool = victory_metal::Pool::new();
+    let backend = MetalBackend::new().unwrap();
+    let desc = |format: u32, flags: u32| {
+        // SAFETY: ResourceDesc is an integer-only C record.
+        let mut d: crate::resource::ResourceDesc = unsafe { std::mem::zeroed() };
+        (d.width, d.height, d.dimension, d.format, d.flags, d.sample_count, d.mip_levels, d.depth_or_array_size) = (N.into(), N, 3, format, flags, 1, 1, 1);
+        d
+    };
+    let twinned = || {
+        let d = desc(19, 6);
+        assert!(StencilTwin::wanted(&d, P::WMTPixelFormatDepth32Float_Stencil8));
+        let depth = backend
+            .device
+            .new_texture(&victory_metal::texture::TextureDescriptor {
+                pixel_format: P::WMTPixelFormatDepth32Float_Stencil8,
+                width: N,
+                height: N,
+                usage: victory_metal::sys::WMTTextureUsage(1 | 2 | 4 | 0x10),
+                options: victory_metal::sys::WMTResourceOptions(0x20),
+                ..Default::default()
+            })
+            .unwrap();
+        let twin = Arc::new(StencilTwin::new(&backend.device, &depth, &d, 1, 1).unwrap());
+        crate::backend::metal_texture::MetalTexture { texture: depth, pixel: P::WMTPixelFormatDepth32Float_Stencil8, desc: d, mips: 1, slices: 1, companion: Default::default(), twin: Some(twin) }
+    };
+    // Classes (x + y) % 4 × 0x37800080 and mask 5 / 3, as the title's resolve writes them.
+    let unit = f32::from_bits(0x3780_0080);
+    let plane: Vec<u8> = (0..N * N).flat_map(|i| (((i % N + i / N) % 4) as f32 * unit).to_le_bytes()).collect();
+    let mask: Vec<u8> = (0..N * N).map(|i| if i % N < N / 2 { 5 } else { 3 }).collect();
+    let a = twinned();
+    let twin = a.twin.clone().unwrap();
+    let plane_def = draw::TexDef::of(1, 1, &twin.plane);
+    let mask_def = draw::TexDef::of(2, 2, &twin.stencil);
+    assert!(draw::write_texture(&backend, &twin.plane.texture, &plane_def, &plane));
+    assert!(draw::write_texture(&backend, &twin.stencil.texture, &mask_def, &mask));
+    let def = draw::TexDef::of(0, 0, &a);
+    let stale = draw::read_texture(&backend, &a.texture, &def).unwrap();
+    assert_ne!(&stale[..plane.len()], &plane[..], "the texture itself does not hold what the shaders wrote");
+    let bytes = draw::read_metal_texture(&backend, &a, &def).unwrap();
+    assert_eq!(bytes.len(), plane.len() + mask.len(), "depth plane, then stencil plane");
+    assert_eq!(&bytes[..plane.len()], &plane[..], "the depth plane as the twin holds it");
+    assert_eq!(&bytes[plane.len()..], &mask[..], "the stencil plane as the twin holds it");
+
+    // Replay: a fresh texture and twins, given the package's bytes.
+    let b = twinned();
+    assert!(draw::write_metal_texture(&backend, &b, &def, &bytes));
+    let twin = b.twin.clone().unwrap();
+    assert_eq!(draw::read_texture(&backend, &twin.plane.texture, &plane_def).unwrap(), plane, "the depth plane's twin");
+    assert_eq!(draw::read_texture(&backend, &twin.stencil.texture, &mask_def).unwrap(), mask, "the stencil twin");
+    assert_eq!(draw::read_texture(&backend, &b.texture, &def).unwrap(), bytes, "and the texture itself");
+}

@@ -8,7 +8,13 @@
 //!   writable ones: render target, depth, unordered access) or again
 //!   whenever its bytes changed (title-filled ones, refilled by the CPU);
 //!   the ones the frame may have written again at its end (the reference).
-//!   Multisampled textures and stencil twins are not read (counted).
+//!   Multisampled textures are not read (counted). A depth-stencil texture
+//!   with stencil twins is read as its twins hold it (they are the truth
+//!   between runs: shaders write them, not the texture), and written back
+//!   to both ([`read_metal_texture`], [`write_metal_texture`]); without
+//!   that a package starting after the twins were written (a tail-only one,
+//!   `VICTORY_METAL_PACKAGE_FROM_RUN`) replays its first depth tests against
+//!   empty twins.
 //! - Draw, Clear, Copy, Resolve, FloatRowReadback and Ambient are encoded
 //!   here; graphics pipelines are rebuilt from their converted libraries and
 //!   descriptions ([`GraphicsSource`]).
@@ -1208,6 +1214,26 @@ pub(crate) fn read_texture(m: &MetalBackend, texture: &Texture, def: &TexDef) ->
     Some(unsafe { std::slice::from_raw_parts(mem.cast_const(), total as usize) }.to_vec())
 }
 
+/// [`read_texture`] of `t`; a twinned depth-stencil texture is first given
+/// what its twins hold.
+pub(crate) fn read_metal_texture(m: &MetalBackend, t: &MetalTexture, def: &TexDef) -> Option<Vec<u8>> {
+    if let Some(twin) = &t.twin {
+        let _pool = victory_metal::Pool::new();
+        twin.sync_all(&m.device, &m.queue, true).ok()?;
+    }
+    read_texture(m, &t.texture, def)
+}
+
+/// [`write_texture`] into `t`; a twinned depth-stencil texture's twins are
+/// then given what it holds.
+pub(crate) fn write_metal_texture(m: &MetalBackend, t: &MetalTexture, def: &TexDef, bytes: &[u8]) -> bool {
+    if !write_texture(m, &t.texture, def, bytes) {
+        return false;
+    }
+    let _pool = victory_metal::Pool::new();
+    t.twin.as_ref().is_none_or(|twin| twin.sync_all(&m.device, &m.queue, false).is_ok())
+}
+
 /// Writes `bytes` (laid out as `def` says) into `texture`.
 pub(crate) fn write_texture(m: &MetalBackend, texture: &Texture, def: &TexDef, bytes: &[u8]) -> bool {
     let Some((subs, total)) = def.layout() else { return false };
@@ -1375,7 +1401,7 @@ impl TextureRecorder {
             }
             let def = s.def;
             let Some(t) = map.textures.get(&(def.key as usize)) else { continue };
-            let Some(bytes) = read_texture(m, &t.texture, &def) else {
+            let Some(bytes) = read_metal_texture(m, t, &def) else {
                 self.states[id as usize].unread = true;
                 stats.unread += 1;
                 continue;
@@ -1445,7 +1471,7 @@ impl TextureRecorder {
             let map = TexMap::of(m);
             for s in self.states.iter().filter(|s| s.written && !s.unread) {
                 let Some(t) = map.textures.get(&(s.def.key as usize)) else { continue };
-                let Some(bytes) = read_texture(m, &t.texture, &s.def) else { continue };
+                let Some(bytes) = read_metal_texture(m, t, &s.def) else { continue };
                 ref_bin.write_all(&bytes)?;
                 put_u32(&mut ref_idx, s.def.id);
                 put_u32(&mut ref_idx, u32::MAX);
