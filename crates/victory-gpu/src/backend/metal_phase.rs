@@ -50,6 +50,9 @@ phases! {
     DepthCompanionLoad => "depth companion load",
     DepthCompanionStore => "depth companion store",
     EncodeRenderPass => "encode render pass",
+    ResidencyGate => "residency commit: waiting for the mapping gate",
+    ResidencyInFlight => "residency commit: waiting for IN_FLIGHT",
+    ResidencyTimeline => "residency commit: waiting for the timeline to go idle",
 }
 
 const PHASE_BITS: u32 = 5;

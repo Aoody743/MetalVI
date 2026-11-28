@@ -57,3 +57,5 @@ pub(crate) mod metal_mirrors;
 // P5: texture ownership, judge only (VICTORY_METAL_TEXOWN=shadow).
 #[cfg(windows)]
 pub(crate) mod metal_texown;
+// Plan v3 S3 "D": the frame split (VICTORY_METAL_FRAME_SPLIT).
+pub(crate) mod metal_split;

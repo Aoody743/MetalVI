@@ -85,6 +85,12 @@ fn timeline() -> Option<&'static Timeline> {
                     m.commit_residency();
                     true
                 }),
+                // GPU busy: the frame split, and the periodic busy-share line
+                // (which showed 0% under EXEC=1 before: V0b, run 2).
+                completed: Box::new(|_q, start, end| {
+                    super::metal_split::gpu(start, end);
+                    super::metal::timeline_gpu_busy(end.saturating_sub(start));
+                }),
             };
             // One segment per command buffer: segments are already cut where
             // the old path cuts command buffers.
@@ -160,11 +166,13 @@ struct Owned<T>(T);
 // SAFETY: see above; each value is touched by one thread at a time.
 unsafe impl<T> Send for Owned<T> {}
 
-/// `ExecuteCommandLists` on the timeline (see the module comment).
-pub(crate) fn execute(kind: u32, lists: &[This]) {
+/// `ExecuteCommandLists` on the timeline (see the module comment), on
+/// title queue `queue` (its address, for the frame split's counts).
+pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
     let Some(t) = timeline() else { return };
     let q = queue_of(kind);
     let ops = crate::queue::metal_ops(lists);
+    super::metal_split::executed(queue, kind, lists.len(), ops.commands.len());
     let parts = crate::list::detach_parts(lists);
     let n = parts.len();
     let mut ops = Some(Owned(ops));
@@ -231,6 +239,8 @@ pub(crate) fn execute(kind: u32, lists: &[This]) {
         segments.extend(segs);
         segments.push(seg);
     }
+    // Blocks only when the encoder is `max_pending` segments behind.
+    let _split = super::metal_split::scope(super::metal_split::B::Wait);
     if let Err(e) = t.submit(q, segments) {
         tracing::warn!(error = %e, "Metal: submission refused by the execution timeline");
     }
@@ -273,6 +283,7 @@ pub(crate) fn drain(force: bool, why: &'static str) {
         return;
     }
     let Some(t) = timeline() else { return };
+    let _split = super::metal_split::scope(super::metal_split::B::Wait);
     if force {
         let _ = t.force();
     }
@@ -308,6 +319,8 @@ pub(crate) fn drain(force: bool, why: &'static str) {
             gpu_tag_waits = s.gpu_tag_waits,
             gpu_fence_waits = s.gpu_fence_waits,
             budget_stalls = s.budget_stalls,
+            blocked_ms = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.ns[c as usize] / 1_000_000)).collect::<Vec<_>>().join(","),
+            blocked_n = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.stretches[c as usize])).collect::<Vec<_>>().join(","),
             barriers = s.barriers,
             barriers_elided = s.barriers_elided,
             timeline_dispatches = super::metal::exec_compute::ENCODED[0].load(std::sync::atomic::Ordering::Relaxed),
@@ -320,9 +333,33 @@ pub(crate) fn drain(force: bool, why: &'static str) {
     }
 }
 
+/// The timeline's counters for the frame split (`None` when it is off).
+pub(crate) fn split_counters() -> Option<super::metal_split::Timeline> {
+    if !on() {
+        return None;
+    }
+    let s = timeline()?.counters();
+    let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+    Some(super::metal_split::Timeline {
+        encode_ns: s.encode_ns,
+        callback_ns: s.callback_ns,
+        commit_gate_ns: s.commit_gate_ns,
+        host_ns: s.host_ns,
+        blocked_ns: s.blocked.ns,
+        blocked_n: s.blocked.stretches,
+        budget_stalls: s.budget_stalls,
+        committed: [at(&s.committed, 0), at(&s.committed, 1)],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_causes_match_the_timeline() {
+        assert_eq!(exec::Blocked::ALL.map(exec::Blocked::name), crate::backend::metal_split::CAUSES);
+    }
 
     #[test]
     fn queue_kinds_map_to_timelines() {

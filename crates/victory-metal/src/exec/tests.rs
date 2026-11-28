@@ -633,6 +633,63 @@ fn in_flight_budget_blocks_the_encoder_only() {
     assert_eq!(s.max_in_flight[0], 2);
     assert!(s.budget_stalls > 0);
     assert!(submitted * 2 < all);
+    // The frame split's causes: the count budget held the queue, for a
+    // measurable time, and every stretch ended (none is left open).
+    let c = Blocked::InFlightBuffers as usize;
+    println!("blocked: {:?}", s.blocked);
+    assert!(s.blocked.stretches[c] > 0 && s.blocked.ns[c] > 0);
+    assert!(s.blocked.checks[c] >= s.blocked.stretches[c]);
+    assert!(s.blocked.ns[c] < all.as_nanos() as u64);
+    assert!(s.encode_ns >= s.callback_ns);
+}
+
+/// The `completed` hook sees every command buffer's GPU interval, on both
+/// queues (the frame split's GPU busy under `VICTORY_METAL_EXEC=1`).
+#[test]
+#[ignore = "requires Metal"]
+fn completed_hook_sees_gpu_intervals() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(200_000);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let hooks = Hooks { completed: Box::new(move |q, start, end| lock(&s2).push((q, start, end))), ..Hooks::default() };
+    let t = Timeline::new(g.device.clone(), cfg(false), hooks).unwrap();
+    for q in [0, 1, 0] {
+        t.submit(q, vec![Segment::new("spin", Work::Compute(vec![g.spin_item(&spin, 0, 1)])).write(None, || {})]).unwrap();
+    }
+    assert!(t.drain(SECOND).unwrap(), "everything ran");
+    let seen = lock(&seen).clone();
+    let s = t.stats();
+    assert_eq!(seen.len() as u64, s.committed.iter().sum::<u64>());
+    assert_eq!(seen.iter().filter(|i| i.0 == 1).count() as u64, s.committed[1]);
+    assert!(seen.iter().all(|&(_, a, b)| b >= a && b > 0), "{seen:?}");
+    let busy: u64 = seen.iter().map(|&(_, a, b)| b - a).sum();
+    assert_eq!(busy, s.gpu_ns.iter().sum::<u64>());
+}
+
+/// Blocked stretches: one per change of cause, time summed when the cause
+/// changes or the queue moves; repeated checks of one cause are one stretch.
+#[test]
+fn blocked_clock_counts_stretches() {
+    let mut c = BlockedCounts::default();
+    let mut k = BlockedClock::default();
+    let t0 = Instant::now();
+    let ms = |n| t0 + Duration::from_millis(n);
+    k.block(Blocked::InFlightBuffers, ms(0), &mut c);
+    k.block(Blocked::InFlightBuffers, ms(5), &mut c);
+    k.block(Blocked::Ring, ms(10), &mut c);
+    k.end(ms(14), &mut c);
+    k.end(ms(20), &mut c);
+    k.block(Blocked::InFlightBuffers, ms(30), &mut c);
+    k.end(ms(31), &mut c);
+    let (b, r) = (Blocked::InFlightBuffers as usize, Blocked::Ring as usize);
+    assert_eq!(c.stretches[b], 2);
+    assert_eq!(c.checks[b], 3);
+    assert_eq!(c.ns[b], 11_000_000);
+    assert_eq!((c.stretches[r], c.checks[r], c.ns[r]), (1, 1, 4_000_000));
+    assert!(!k.is_open());
+    assert_eq!(Blocked::ALL.map(Blocked::name)[5], "commit_gate");
 }
 
 // Fault injection.
@@ -953,6 +1010,12 @@ fn gpu_idle_waits_and_holds_commits() {
     drop(idle);
     assert!(t.drain(SECOND).unwrap(), "everything ran");
     assert_eq!(g.get(2), 16);
+    // The held commit counts as a commit-gate stretch of about 30 ms.
+    let s = t.counters();
+    let c = Blocked::CommitGate as usize;
+    assert_eq!(s.blocked.stretches[c], 1, "{:?}", s.blocked);
+    assert!(s.blocked.ns[c] >= 20_000_000 && s.commit_gate_ns == s.blocked.ns[c], "{:?}", s.blocked);
+    assert!(s.intervals.is_empty() && !t.stats().intervals.is_empty());
     // Nothing in flight: idle at once.
     assert!(t.gpu_idle(SECOND).idle());
     assert!(t.stopped().is_none());

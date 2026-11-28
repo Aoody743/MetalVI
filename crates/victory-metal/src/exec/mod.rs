@@ -212,11 +212,21 @@ pub struct Hooks {
     /// Run on the encoder thread before each command buffer is encoded
     /// (pending uploads, residency commits). False stops submission.
     pub prepare: Box<dyn Fn() -> bool + Send + Sync>,
+    /// A command buffer completed on its queue: its GPU start and end
+    /// timestamps (ns, GPU clock; 0 if unknown). On the completion thread;
+    /// must be cheap (the frame split's GPU-busy accounting).
+    pub completed: Box<dyn Fn(QueueId, u64, u64) + Send + Sync>,
 }
 
 impl Default for Hooks {
     fn default() -> Self {
-        Self { stopped: Box::new(|| false), stop: Box::new(|_| {}), fence_reached: Box::new(|_, _| {}), prepare: Box::new(|| true) }
+        Self {
+            stopped: Box::new(|| false),
+            stop: Box::new(|_| {}),
+            fence_reached: Box::new(|_, _| {}),
+            prepare: Box::new(|| true),
+            completed: Box::new(|_, _, _| {}),
+        }
     }
 }
 
@@ -332,6 +342,73 @@ impl Segment {
     }
 }
 
+/// Why a queue's next command buffer could not be committed (the frame
+/// split's budget-stall causes; [`Stats::blocked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// [`Config::max_in_flight`] command buffers in flight.
+    InFlightBuffers = 0,
+    /// The estimated GPU time in flight ([`Config::in_flight_ns`]).
+    InFlightTime = 1,
+    /// No ring space.
+    Ring = 2,
+    /// Host work waiting for its queue to have nothing in flight.
+    HostIdle = 3,
+    /// Held at a wait on the CPU (a fence or memory value not reached).
+    Held = 4,
+    /// Encoded, waiting for a [`Timeline::gpu_idle`] guard (residency
+    /// wiring) to let commits go on.
+    CommitGate = 5,
+}
+
+impl Blocked {
+    pub const ALL: [Blocked; 6] =
+        [Blocked::InFlightBuffers, Blocked::InFlightTime, Blocked::Ring, Blocked::HostIdle, Blocked::Held, Blocked::CommitGate];
+    pub fn name(self) -> &'static str {
+        ["inflight_cbs", "inflight_ns", "ring", "host_idle", "held", "commit_gate"][self as usize]
+    }
+}
+
+/// Per [`Blocked`] cause: stretches (a queue's front blocked from the first
+/// time it is found blocked for this cause until it moves or the cause
+/// changes), their summed wall time, and raw checks that found it blocked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockedCounts {
+    pub stretches: [u64; 6],
+    pub ns: [u64; 6],
+    pub checks: [u64; 6],
+}
+
+/// A queue's open blocked stretch (the encoder thread's bookkeeping).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BlockedClock {
+    open: Option<(Blocked, Instant)>,
+}
+
+impl BlockedClock {
+    /// The queue's front is blocked for `cause` now.
+    pub(crate) fn block(&mut self, cause: Blocked, now: Instant, c: &mut BlockedCounts) {
+        c.checks[cause as usize] += 1;
+        match self.open {
+            Some((open, _)) if open == cause => {}
+            _ => {
+                self.end(now, c);
+                c.stretches[cause as usize] += 1;
+                self.open = Some((cause, now));
+            }
+        }
+    }
+    /// The queue moved (or emptied): the open stretch, if any, ends.
+    pub(crate) fn end(&mut self, now: Instant, c: &mut BlockedCounts) {
+        if let Some((cause, since)) = self.open.take() {
+            c.ns[cause as usize] += now.saturating_duration_since(since).as_nanos() as u64;
+        }
+    }
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+}
+
 /// One completed command buffer's GPU interval.
 #[derive(Clone, Debug)]
 pub struct Interval {
@@ -370,6 +447,16 @@ pub struct Stats {
     pub chain_waits_skipped: u64,
     /// Times a queue's in-flight budget held its next command buffer back.
     pub budget_stalls: u64,
+    /// Blocked stretches by cause (budget, ring, host idle, held, commit
+    /// gate), over all queues: how long, not only how often.
+    pub blocked: BlockedCounts,
+    /// Of `encode_ns`: time in the owner's code (the `prepare` hook,
+    /// segments' `before` and `Work::Encode` closures) and waiting at the
+    /// commit gate. The rest is this module's own encoding and commit.
+    pub callback_ns: u64,
+    pub commit_gate_ns: u64,
+    /// Encoder thread time running host work.
+    pub host_ns: u64,
     /// Times ring space held a command buffer back.
     pub ring_stalls: u64,
     pub ring_high_water: Vec<usize>,
@@ -591,6 +678,7 @@ impl Inner {
             let gpu = flight.cb.gpu_time_ns();
             measured = gpu;
             let (start, end) = flight.cb.gpu_interval_ns();
+            (self.hooks.completed)(q, start, end);
             {
                 let mut st = lock(&self.stats);
                 st.gpu_ns[q] += gpu;
@@ -746,7 +834,16 @@ impl Timeline {
             std::thread::Builder::new()
                 .name("metal-encoder".into())
                 .spawn(move || {
-                    let mut e = Encoder { inner, pending: (0..n).map(|_| VecDeque::new()).collect(), seq: vec![0; n], fenced: vec![false; n], completion, quiesce: Vec::new(), drains: Vec::new() };
+                    let mut e = Encoder {
+                        inner,
+                        pending: (0..n).map(|_| VecDeque::new()).collect(),
+                        seq: vec![0; n],
+                        fenced: vec![false; n],
+                        completion,
+                        quiesce: Vec::new(),
+                        drains: Vec::new(),
+                        blocked: vec![BlockedClock::default(); n],
+                    };
                     e.run(rx);
                     drop(e);
                     for j in joins {
@@ -887,6 +984,15 @@ impl Timeline {
         if self.inner.is_stopped() { Some(lock(&self.inner.reason).clone().unwrap_or_default()) } else { None }
     }
 
+    /// [`Timeline::stats`] without the GPU intervals (cheap: per frame).
+    pub fn counters(&self) -> Stats {
+        let mut st = lock(&self.inner.stats);
+        let intervals = std::mem::take(&mut st.intervals);
+        let s = st.clone();
+        st.intervals = intervals;
+        s
+    }
+
     pub fn stats(&self) -> Stats {
         let mut s = lock(&self.inner.stats).clone();
         for (q, qs) in self.inner.queues.iter().enumerate() {
@@ -931,6 +1037,8 @@ struct Encoder {
     completion: Vec<Option<mpsc::Sender<Flight>>>,
     quiesce: Vec<mpsc::Sender<Result<()>>>,
     drains: Vec<mpsc::Sender<Result<bool>>>,
+    /// Per queue: the open blocked stretch ([`Stats::blocked`]).
+    blocked: Vec<BlockedClock>,
 }
 
 /// How a segment's waits stand.
@@ -971,6 +1079,7 @@ impl Encoder {
     }
 
     fn discard(&mut self) {
+        self.unblock_all();
         let n: usize = self.pending.iter().map(VecDeque::len).sum();
         if n > 0 {
             for q in &mut self.pending {
@@ -978,6 +1087,26 @@ impl Encoder {
             }
             lock(&self.inner.stats).discarded += n as u64;
             self.inner.pending_done(n);
+        }
+    }
+
+    /// The queue's front is blocked for `cause`.
+    fn block(&mut self, q: QueueId, cause: Blocked) {
+        let mut st = lock(&self.inner.stats);
+        self.blocked[q].block(cause, Instant::now(), &mut st.blocked);
+    }
+
+    /// The queue moved or emptied: its blocked stretch ends.
+    fn unblock(&mut self, q: QueueId) {
+        if self.blocked[q].is_open() {
+            let mut st = lock(&self.inner.stats);
+            self.blocked[q].end(Instant::now(), &mut st.blocked);
+        }
+    }
+
+    fn unblock_all(&mut self) {
+        for q in 0..self.blocked.len() {
+            self.unblock(q);
         }
     }
 
@@ -1080,7 +1209,10 @@ impl Encoder {
         let inner = self.inner.clone();
         let cfg = &inner.cfg;
         let qs = &inner.queues[q];
-        let Some(front) = self.pending[q].front() else { return false };
+        let Some(front) = self.pending[q].front() else {
+            self.unblock(q);
+            return false;
+        };
         let (front_estimate, front_host) = (front.estimate_ns, matches!(front.work, Work::Host(_)));
         let (in_flight, in_flight_ns) = *lock(&qs.in_flight);
         if !cfg.sync
@@ -1088,6 +1220,7 @@ impl Encoder {
                 || (in_flight > 0 && in_flight_ns + front_estimate.min(cfg.in_flight_ns) > cfg.in_flight_ns))
         {
             lock(&inner.stats).budget_stalls += 1;
+            self.block(q, if in_flight >= cfg.max_in_flight { Blocked::InFlightBuffers } else { Blocked::InFlightTime });
             return false;
         }
         let ready = match self.ready(front) {
@@ -1104,6 +1237,7 @@ impl Encoder {
                     front.held_counted = true;
                     lock(&inner.stats).cpu_held += 1;
                 }
+                self.block(q, Blocked::Held);
                 return false;
             }
         };
@@ -1113,8 +1247,10 @@ impl Encoder {
         inner.progressed();
         if front_host {
             if in_flight > 0 {
+                self.block(q, Blocked::HostIdle);
                 return false;
             }
+            self.unblock(q);
             return self.host(q);
         }
         // Gather segments for one command buffer.
@@ -1162,16 +1298,21 @@ impl Encoder {
                     drop(ring);
                     lock(&inner.stats).ring_stalls += 1;
                     put_back(self, segs);
+                    self.block(q, Blocked::Ring);
                     return false;
                 }
             }
         };
+        self.unblock(q);
+        let callbacks = Instant::now();
         for s in &mut segs {
             if let Some(f) = s.before.take() {
                 f();
             }
         }
-        if !(inner.hooks.prepare)() {
+        let prepared = (inner.hooks.prepare)();
+        let mut callback_ns = callbacks.elapsed().as_nanos() as u64;
+        if !prepared {
             lock(&qs.ring).fifo.give_back(token);
             inner.fault(format!("queue {q}: preparing a command buffer failed"));
             inner.pending_done(n);
@@ -1225,7 +1366,10 @@ impl Encoder {
                     }
                     Work::Encode { encode, .. } => {
                         has_work = true;
-                        encode(&mut Encoding { device: &inner.device, cb: &cb, ring: &mut slice })?;
+                        let t = Instant::now();
+                        let r = encode(&mut Encoding { device: &inner.device, cb: &cb, ring: &mut slice });
+                        callback_ns += t.elapsed().as_nanos() as u64;
+                        r?;
                         encoders += 1;
                     }
                 }
@@ -1265,8 +1409,18 @@ impl Encoder {
         // the wait, and the command buffer is committed to be completed as
         // a stopped one).
         let mut commits = lock(&inner.commits);
+        let gate = (commits.0 > 0).then(Instant::now);
         while commits.0 > 0 && !inner.is_stopped() {
             commits = inner.commits_changed.wait_timeout(commits, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if let Some(t) = gate {
+            let gate_ns = t.elapsed().as_nanos() as u64;
+            let mut st = lock(&inner.stats);
+            let c = Blocked::CommitGate as usize;
+            st.blocked.stretches[c] += 1;
+            st.blocked.checks[c] += 1;
+            st.blocked.ns[c] += gate_ns;
+            st.commit_gate_ns += gate_ns;
         }
         self.seq[q] += 1;
         self.fenced[q] = this_fenced;
@@ -1308,7 +1462,11 @@ impl Encoder {
             drop(commits);
             self.enqueued(&signalled, &tagged);
         }
-        lock(&inner.stats).encode_ns += started.elapsed().as_nanos() as u64;
+        {
+            let mut st = lock(&inner.stats);
+            st.encode_ns += started.elapsed().as_nanos() as u64;
+            st.callback_ns += callback_ns;
+        }
         inner.progressed();
         inner.pending_done(n);
         true
@@ -1346,11 +1504,16 @@ impl Encoder {
         if s.forced && !s.waits.is_empty() {
             lock(&inner.stats).forced += 1;
         }
+        let t = Instant::now();
         if let Some(f) = s.before {
             f();
         }
         let ok = run();
-        lock(&inner.stats).host_runs += 1;
+        {
+            let mut st = lock(&inner.stats);
+            st.host_runs += 1;
+            st.host_ns += t.elapsed().as_nanos() as u64;
+        }
         inner.progressed();
         if !ok {
             inner.fault(format!("queue {q}: host work ({}) failed", s.label));

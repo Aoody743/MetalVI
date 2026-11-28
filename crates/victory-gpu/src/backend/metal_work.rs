@@ -167,16 +167,22 @@ pub(super) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
 pub(super) static RUN_NS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn gpu_busy(gpu_ns: u64, ops: &[Arc<MetalOp>]) {
+    gpu_busy_as(gpu_ns, ops.len() as u64, ops.first().map(|op| kind(op)));
+}
+
+/// [`gpu_busy`] for a command buffer of `ops` operations whose first is of
+/// kind `first` (the execution timeline's: `"timeline"`).
+pub(super) fn gpu_busy_as(gpu_ns: u64, ops: u64, first: Option<&'static str>) {
     struct Busy { since: std::time::Instant, gpu_ns: u64, buffers: u64, ops: u64, top: HashMap<&'static str, u64> }
     static BUSY: std::sync::Mutex<Option<Busy>> = std::sync::Mutex::new(None);
     let mut guard = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     let b = guard.get_or_insert_with(|| Busy { since: std::time::Instant::now(), gpu_ns: 0, buffers: 0, ops: 0, top: HashMap::new() });
     b.gpu_ns = b.gpu_ns.saturating_add(gpu_ns);
     b.buffers += 1;
-    b.ops += ops.len() as u64;
+    b.ops += ops;
     // A buffer's time by the kind of its first operation.
-    if let Some(op) = ops.first() {
-        *b.top.entry(kind(op)).or_insert(0) += gpu_ns;
+    if let Some(k) = first {
+        *b.top.entry(k).or_insert(0) += gpu_ns;
     }
     let wall = b.since.elapsed();
     if wall >= std::time::Duration::from_secs(5) {

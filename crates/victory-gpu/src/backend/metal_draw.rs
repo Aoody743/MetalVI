@@ -99,7 +99,10 @@ impl MetalBackend {
         if let Some(known) = self.graphics.lock().unwrap_or_else(|e| e.into_inner()).get(&(key, rects)) {
             return known.clone();
         }
-        let made = self.make_graphics(p, rects);
+        let made = {
+            let _split = super::metal_split::scope(super::metal_split::B::Compile);
+            self.make_graphics(p, rects)
+        };
         super::metal_archive::tick();
         if made.is_err() {
             dump_failed(p);
