@@ -140,8 +140,39 @@ render_link!(
     sys::wmtcmd_render_draw_meshthreadgroups,
     sys::wmtcmd_render_draw_indirect,
     sys::wmtcmd_render_draw_indexed_indirect,
-    sys::wmtcmd_render_draw_meshthreadgroups_indirect
+    sys::wmtcmd_render_draw_meshthreadgroups_indirect,
+    sys::wmtcmd_render_fence_op
 );
+
+/// The serial fence's wait (before the vertex, object and mesh stages) or
+/// update (after every stage) in a render encoder
+/// ([`CommandBuffer::serialize_encoders`]).
+fn render_fence(fence: &crate::events::Fence, wait: bool) -> sys::wmtcmd_render_fence_op {
+    sys::wmtcmd_render_fence_op {
+        type_: if wait { sys::WMTRenderCommandType::WMTRenderCommandWaitForFence } else { sys::WMTRenderCommandType::WMTRenderCommandUpdateFence },
+        reserved: [0; 3],
+        next: null_next(),
+        fence: fence.handle(),
+        stages: if wait {
+            sys::WMTRenderStages::WMTRenderStagePreRaster
+        } else {
+            sys::WMTRenderStages(sys::WMTRenderStages::WMTRenderStagePreRaster.0 | sys::WMTRenderStages::WMTRenderStageFragment.0)
+        },
+    }
+}
+
+impl CommandBuffer {
+    /// For an encoder made outside [`CommandBuffer::render_pass_with`]
+    /// (`clear_resolve`'s resolve pass): the serial fence's wait (`wait`)
+    /// or update, if one is set.
+    pub(crate) fn render_serial_fence(&self, encoder: crate::sys::obj_handle_t, wait: bool) {
+        if let Some(fence) = self.serial_fence() {
+            let op = render_fence(&fence, wait);
+            // SAFETY: a live render encoder; one command, valid for the call.
+            unsafe { sys::MTLRenderCommandEncoder_encodeCommands(encoder, (&op as *const sys::wmtcmd_render_fence_op).cast()) };
+        }
+    }
+}
 
 /// A Metal depth-stencil state (+1 reference released on drop).
 #[derive(Clone, Debug)]
@@ -792,6 +823,10 @@ impl CommandBuffer {
                     })
                 }
             });
+        }
+        if let Some(fence) = self.serial_fence() {
+            chain.insert(0, Box::new(render_fence(&fence, true)));
+            chain.push(Box::new(render_fence(&fence, false)));
         }
         for i in 1..chain.len() {
             let next = chain[i].as_base();

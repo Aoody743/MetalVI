@@ -997,6 +997,9 @@ fn resolve_render_pass(
     if encoder == 0 {
         return Err(Error("renderCommandEncoder (resolve)".into()));
     }
+    // Ordered like the crate's other encoders (`serialize_encoders`).
+    cb.render_serial_fence(encoder, true);
+    cb.render_serial_fence(encoder, false);
     // SAFETY: `encoder` is a live render command encoder.
     unsafe { sys::MTLCommandEncoder_endEncoding(encoder) };
     Ok(())

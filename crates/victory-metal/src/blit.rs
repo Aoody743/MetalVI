@@ -24,6 +24,9 @@ pub struct BlitEncoder {
     encoder: obj_handle_t,
     commands: Vec<Box<dyn BlitCmd>>,
     finished: bool,
+    /// [`CommandBuffer::serialize_encoders`]'s fence: waited for first,
+    /// updated last.
+    serial: Option<crate::events::Fence>,
 }
 
 /// One winemetal blit command: every one starts like [`sys::wmtcmd_base`].
@@ -52,8 +55,18 @@ blit_cmd!(
     sys::wmtcmd_blit_copy_from_texture_to_buffer_withblitoption,
     sys::wmtcmd_blit_copy_from_texture_to_texture,
     sys::wmtcmd_blit_copy_texture,
-    sys::wmtcmd_blit_fillbuffer
+    sys::wmtcmd_blit_fillbuffer,
+    sys::wmtcmd_blit_fence_op
 );
+
+fn blit_fence(fence: &crate::events::Fence, wait: bool) -> sys::wmtcmd_blit_fence_op {
+    sys::wmtcmd_blit_fence_op {
+        type_: if wait { sys::WMTBlitCommandType::WMTBlitCommandWaitForFence } else { sys::WMTBlitCommandType::WMTBlitCommandUpdateFence },
+        reserved: [0; 3],
+        next: null_next(),
+        fence: fence.handle(),
+    }
+}
 
 fn null_next() -> sys::WMTMemoryPointer {
     sys::WMTMemoryPointer { ptr: core::ptr::null_mut() }
@@ -67,7 +80,12 @@ impl CommandBuffer {
         if encoder == 0 {
             return Err(Error("blitCommandEncoder".into()));
         }
-        Ok(BlitEncoder { work: self.1.clone(), encoder, commands: Vec::new(), finished: false })
+        let serial = self.serial_fence();
+        let commands: Vec<Box<dyn BlitCmd>> = match &serial {
+            Some(f) => vec![Box::new(blit_fence(f, true))],
+            None => Vec::new(),
+        };
+        Ok(BlitEncoder { work: self.1.clone(), encoder, commands, finished: false, serial })
     }
 }
 
@@ -294,6 +312,9 @@ impl BlitEncoder {
     pub fn finish(&mut self) {
         if self.finished {
             return;
+        }
+        if let Some(f) = self.serial.take() {
+            self.commands.push(Box::new(blit_fence(&f, false)));
         }
         for i in 1..self.commands.len() {
             let next = self.commands[i].as_base();

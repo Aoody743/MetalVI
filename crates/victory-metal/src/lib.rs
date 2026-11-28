@@ -402,7 +402,7 @@ impl Queue {
         // SAFETY: a live queue.
         let cb = Object::retain(unsafe { sys::MTLCommandQueue_commandBuffer(self.0.handle()) })
             .ok_or(Error("commandBuffer".into()))?;
-        Ok(CommandBuffer(cb, Default::default()))
+        Ok(CommandBuffer(cb, Default::default(), Default::default()))
     }
 }
 
@@ -432,8 +432,11 @@ pub enum Compute<'a> {
     WaitFence(&'a events::Fence),
 }
 
+/// A command buffer, what was encoded into it (a diagnostic), and the
+/// fence that orders its encoders when [`CommandBuffer::serialize_encoders`]
+/// set one.
 #[derive(Clone)]
-pub struct CommandBuffer(Object, std::sync::Arc<std::sync::Mutex<EncodedWork>>);
+pub struct CommandBuffer(Object, std::sync::Arc<std::sync::Mutex<EncodedWork>>, std::sync::Arc<std::sync::Mutex<Option<events::Fence>>>);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncodedWork {
@@ -455,6 +458,25 @@ impl CommandBuffer {
     }
     pub fn handle(&self) -> obj_handle_t {
         self.0.handle()
+    }
+
+    /// Orders every later encoder of this command buffer (compute passes,
+    /// render passes, blits, resolves made through this crate) after the one
+    /// before it: each waits for `fence` first and updates it last. Metal
+    /// does not order encoders of one command buffer over memory it does not
+    /// track (memory reached by GPU address, untracked buffers): a render
+    /// pass then a compute pass, a compute pass then a render pass, and two
+    /// render passes ran out of order every time in
+    /// `exec::tests::render_then_compute_in_one_command_buffer` and
+    /// `compute_then_render_and_render_then_render` (compute then compute
+    /// ran in order).
+    pub fn serialize_encoders(&self, fence: events::Fence) {
+        *self.2.lock().unwrap_or_else(|e| e.into_inner()) = Some(fence);
+    }
+
+    /// The fence [`CommandBuffer::serialize_encoders`] set.
+    pub(crate) fn serial_fence(&self) -> Option<events::Fence> {
+        self.2.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Encodes a compute pass: the steps become winemetal's command chain
@@ -575,6 +597,11 @@ impl CommandBuffer {
                     indirect_args_offset: offset,
                 }),
             });
+        }
+        if let Some(fence) = self.serial_fence() {
+            let op = |type_| sys::wmtcmd_compute_fence_op { type_, reserved: [0; 3], next: null_next(), fence: fence.handle() };
+            chain.insert(0, Box::new(op(sys::WMTComputeCommandType::WMTComputeCommandWaitForFence)));
+            chain.push(Box::new(op(sys::WMTComputeCommandType::WMTComputeCommandUpdateFence)));
         }
         for i in 1..chain.len() {
             let next = chain[i].as_base();

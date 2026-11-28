@@ -247,8 +247,12 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
         if steps.is_empty() { Ok(()) } else { e.cb.compute(&steps) }
     });
     let groups = u64::from(max).saturating_mul(u64::from(victory_metal::indirect::GROUPS_PER_RECORD)).saturating_mul(segments_of(&op));
-    Segment::new("title indirect compute", Work::Encode { ring_bytes: tables * 24, groups, encode })
-        .estimate(estimate)
+    // Its command buffer holds it alone: its time is its own (learned as a
+    // solo time with `VICTORY_METAL_INDIRECT_LEARN=1`, which only changes
+    // its in-flight reservation; logged when long, so a fuse names it).
+    let mut seg = Segment::new("title indirect compute", Work::Encode { ring_bytes: tables * 24, groups, encode });
+    seg.observe = Some(observer(vec![op.clone()]));
+    seg.estimate(estimate)
         .write(None, move || {
             if let Some(c) = for_report.get() {
                 // SAFETY: the write runs after the command buffer completed.
@@ -430,24 +434,33 @@ pub(crate) fn general_segments(m: &'static super::MetalBackend, ops: &[Arc<Metal
     general_segments_capped(m, ops, before, chunk_ops())
 }
 
+/// How many of `ops` (at least one) the next chunk of
+/// [`general_segments_capped`] takes: the estimate budget (`work::prefix`,
+/// the packing guard's included), at most `max_ops` ops and
+/// `VICTORY_METAL_PASS_DISPATCHES` dispatches.
+pub(crate) fn chunk_len(ops: &[Arc<MetalOp>], max_ops: usize) -> usize {
+    let cap = pass_cap();
+    let fit = work::prefix(ops, if cap == 1 { 1 } else { max_ops.max(1) }).max(1).min(ops.len());
+    let mut end = 0;
+    let mut dispatches = 0usize;
+    while end < fit {
+        let dispatch = matches!(&*ops[end], MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_));
+        if dispatch && dispatches >= cap && end > 0 {
+            break;
+        }
+        dispatches += usize::from(dispatch);
+        end += 1;
+    }
+    end
+}
+
 /// [`general_segments`] with `max_ops` ops per chunk at most.
 pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Arc<MetalOp>], before: Option<Box<dyn FnOnce() + Send>>, max_ops: usize) -> Vec<Segment> {
-    let cap = pass_cap();
     let mut before = before;
     let mut out = Vec::new();
     let mut i = 0;
     while i < ops.len() {
-        let fit = work::prefix(&ops[i..], if cap == 1 { 1 } else { max_ops.max(1) }).max(1);
-        let mut end = i;
-        let mut dispatches = 0usize;
-        while end < i + fit {
-            let dispatch = matches!(&*ops[end], MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_));
-            if dispatch && dispatches >= cap && end > i {
-                break;
-            }
-            dispatches += usize::from(dispatch);
-            end += 1;
-        }
+        let end = i + chunk_len(&ops[i..], max_ops);
         let chunk: Vec<Arc<MetalOp>> = ops[i..end].to_vec();
         i = end;
         GENERAL[0].fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -470,6 +483,10 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
                 f();
             }
             let ops = &encoded_ops.0;
+            if work::encoder_fence() {
+                e.cb.serialize_encoders(victory_metal::events::Fence::new(e.device)?);
+                work::FENCED_BUFFERS.fetch_add(1, Ordering::Relaxed);
+            }
             let (cpu, offset) = e.ring.reserve(ring_bytes).ok_or_else(|| Error("ring slice too small for a chunk".into()))?;
             let mut ext = super::External {
                 cb: e.cb.clone(),
@@ -505,3 +522,7 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
 #[cfg(test)]
 #[path = "metal_exec_compute_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "metal_pack_tests.rs"]
+mod pack_tests;
