@@ -1143,3 +1143,17 @@ fn synthetic_rect_draw_package_replays_pixel_identical() {
     assert_eq!((cmp.pages, cmp.identical), (1, 1), "{:?}", cmp.differing);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The frame to record: fixed, or by time (two frames past the first
+/// present after `seconds`, then fixed).
+#[test]
+fn the_frame_is_chosen_by_number_or_by_time() {
+    let fixed = Settings { frame: 1100, seconds: None, dir: ".".into(), cap: 1 };
+    assert_eq!(target_frame(&fixed, 5), Some(1100));
+    let _ = START.get_or_init(std::time::Instant::now);
+    let later = Settings { frame: 0, seconds: Some(3600), dir: ".".into(), cap: 1 };
+    assert_eq!(target_frame(&later, 10), None, "not yet");
+    let now = Settings { frame: 0, seconds: Some(0), dir: ".".into(), cap: 1 };
+    assert_eq!(target_frame(&now, 10), Some(12));
+    assert_eq!(target_frame(&now, 11), Some(12), "chosen once");
+}

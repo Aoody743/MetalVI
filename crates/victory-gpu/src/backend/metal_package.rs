@@ -789,7 +789,13 @@ pub(crate) fn get_samplers(r: &mut Reader<'_>) -> Option<Vec<StaticSampler>> {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct Settings {
+    /// The frame to record (0: chosen by time, `seconds`).
     pub(crate) frame: u64,
+    /// `VICTORY_METAL_PACKAGE_SECONDS`: record a frame once this long has
+    /// passed since the backend's first submission (frame numbers drift
+    /// between runs: frame 1100 was 3D in t3f5-r1 and a loading screen in
+    /// t3f5-r4).
+    pub(crate) seconds: Option<u64>,
     pub(crate) dir: PathBuf,
     pub(crate) cap: u64,
 }
@@ -798,23 +804,49 @@ pub(crate) struct Settings {
 pub(crate) fn settings() -> Option<&'static Settings> {
     static S: OnceLock<Option<Settings>> = OnceLock::new();
     S.get_or_init(|| {
-        let frame: u64 = std::env::var("VICTORY_METAL_PACKAGE_FRAME").ok()?.parse().ok()?;
-        if frame < 2 {
+        let _ = START.get_or_init(std::time::Instant::now);
+        let seconds: Option<u64> = std::env::var("VICTORY_METAL_PACKAGE_SECONDS").ok().and_then(|v| v.parse().ok());
+        let frame: u64 = match std::env::var("VICTORY_METAL_PACKAGE_FRAME").ok().and_then(|v| v.parse().ok()) {
+            Some(f) => f,
+            None if seconds.is_some() => 0,
+            None => return None,
+        };
+        if frame < 2 && seconds.is_none() {
             tracing::warn!(frame, "VICTORY_METAL_PACKAGE_FRAME must be 2 or more: no frame package");
             return None;
         }
         let dir = std::env::var_os("VICTORY_METAL_PACKAGE_DIR").filter(|v| !v.is_empty()).map_or_else(|| PathBuf::from("."), PathBuf::from);
         let cap = std::env::var("VICTORY_METAL_PACKAGE_CAP_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4096) << 20;
-        tracing::warn!(frame, dir = %dir.display(), cap_mb = cap >> 20, "VICTORY_METAL_PACKAGE_FRAME: this frame's Metal compute work is recorded (slow frame)");
+        tracing::warn!(frame, ?seconds, dir = %dir.display(), cap_mb = cap >> 20, "VICTORY_METAL_PACKAGE_FRAME/SECONDS: one frame's Metal work is recorded (slow frame)");
         // The variable only: asking the timeline here could start it early.
         if std::env::var("VICTORY_METAL_EXEC").as_deref() == Ok("1") {
             // Its timeline encodes compute (and with timeline draws, the
             // rest) without `queue::run_metal_checked`: those ops are missed.
             tracing::warn!("VICTORY_METAL_PACKAGE_FRAME with VICTORY_METAL_EXEC=1: timeline-encoded ops are not recorded; record with EXEC=0");
         }
-        Some(Settings { frame, dir, cap })
+        Some(Settings { frame, seconds, dir, cap })
     })
     .as_ref()
+}
+
+/// When [`settings`] was first read (the time base of `seconds`).
+static START: OnceLock<std::time::Instant> = OnceLock::new();
+/// The frame chosen by time (0: not yet).
+static TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The frame to record, as known at the present of `frame`: the fixed one,
+/// or (by time) two frames on from the first present past `seconds`.
+fn target_frame(s: &Settings, frame: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if s.frame != 0 {
+        return Some(s.frame);
+    }
+    let seconds = s.seconds?;
+    if TARGET.load(Relaxed) == 0 && START.get().is_some_and(|t| t.elapsed().as_secs() >= seconds) {
+        TARGET.store(frame + 2, Relaxed);
+        tracing::warn!(frame = frame + 2, seconds, "frame package: frame chosen by time");
+    }
+    Some(TARGET.load(Relaxed)).filter(|&n| n != 0)
 }
 
 /// The recording in progress (between the presents of frames n-1 and n).
@@ -879,10 +911,11 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
 /// recording after frame n-1 and writes it out at frame n.
 pub(crate) fn frame_presented(frame: u64) {
     let Some(s) = settings() else { return };
-    if frame + 2 == s.frame {
+    let Some(n) = target_frame(s, frame) else { return };
+    if frame + 2 == n {
         collect_used(true);
     }
-    if frame + 1 == s.frame {
+    if frame + 1 == n {
         // A package must fit with room to spare: refused below cap + 5 GiB free.
         let need = s.cap + (5 << 30);
         let _ = crate::make_dir(&s.dir);
@@ -895,8 +928,8 @@ pub(crate) fn frame_presented(frame: u64) {
                 return;
             }
         }
-        let dir = s.dir.join(format!("framepkg-f{:06}-{}", s.frame, std::process::id()));
-        match Recorder::new(&dir, s.frame, s.cap) {
+        let dir = s.dir.join(format!("framepkg-f{:06}-{}", n, std::process::id()));
+        match Recorder::new(&dir, n, s.cap) {
             Ok(mut r) => {
                 r.heap_filter = true;
                 tracing::warn!(dir = %dir.display(), "frame package: recording");
@@ -904,7 +937,7 @@ pub(crate) fn frame_presented(frame: u64) {
             }
             Err(e) => tracing::error!(dir = %dir.display(), error = %e, "frame package: could not start"),
         }
-    } else if frame == s.frame {
+    } else if frame == n {
         let Some(r) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         collect_used(false);
         let backend = super::BACKEND.get().and_then(Option::as_ref);
