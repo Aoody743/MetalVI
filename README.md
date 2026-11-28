@@ -104,7 +104,7 @@ flowchart LR
 | Later | Native ARM64 Wine + FEX, off Rosetta | ⏳ |
 
 Recent milestones:
-- **2026-11-29** — independent preparation for compute and draws merged; mirror eviction and batched residency wiring (opt-in); frame packages replay recorded game frames.
+- **2026-11-29** — independent preparation for compute and draws merged; mirror eviction and batched residency wiring (opt-in); the hang watch publishes its phases soundly (community PR #1); the frame-package recorder records only the descriptor slots a frame uses and guards disk space — a recorded loading-screen frame replays offline, a 3D frame is next.
 - **2026-11-28** — execution timeline merged; every shader of the corpus translates; all over-limit mesh pipelines fit; stale title-memory spans eliminated; Series S multi-plane present fixed; switched to one console profile (Series X).
 - **2026-11-27** — GPU safety gate after machine freezes; plan v3: validation-first.
 - **2026-11-26** — native Metal draws and present; Rosetta 2 masked-store race found and fixed.
@@ -199,6 +199,9 @@ Most efforts run the game through D3D12 → D3DMetal and pay for emulating unifi
 
 **Why the Series X profile?**
 Series S and Series X differ in many ways (display planes, the FSR upscaler, render-target sizes). Supporting both doubled the debugging, so the project uses one profile and will lower GPU load through resolution and quality settings instead.
+
+**Why are there no screenshots here?**
+Screenshots are derived from the game, and the repository's [asset policy](docs/asset-policy.md) keeps everything derived from the game out of it. Rockstar's policy on posting its material also lists footage that promotes ports among what it takes down, and a takedown against this repository would hit all of it. The current state is described in words instead.
 
 **Where do I get the game files?**
 From a copy you own, dumped by you. We can't help with obtaining game files, and issues or PRs that share or link them will be closed.
