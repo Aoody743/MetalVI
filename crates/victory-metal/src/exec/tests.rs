@@ -1311,12 +1311,22 @@ fn small_command_buffer_beside_a_full_gpu() {
         .unwrap();
         cb
     };
-    // Calibrate: 64 groups, then scale to ~40 ms (at most 64x).
-    let cb = big(64);
-    cb.commit();
-    cb.wait().unwrap();
-    let ns64 = cb.gpu_time_ns().max(1);
-    let groups = ((64.0 * 40_000_000.0 / ns64 as f64) as u64).clamp(64, 4096);
+    // Calibrate upward from 64 groups (4x a step while under 10 ms), then
+    // scale to ~40 ms (at most 4x, at most 65,535 groups).
+    let mut groups = 64u64;
+    let mut ns64;
+    loop {
+        let cb = big(groups);
+        cb.commit();
+        cb.wait().unwrap();
+        ns64 = cb.gpu_time_ns().max(1);
+        assert!(ns64 < 60_000_000, "{groups} groups: {ns64} ns");
+        if ns64 >= 10_000_000 || groups * 4 > 65_535 {
+            break;
+        }
+        groups *= 4;
+    }
+    let groups = ((groups as f64 * 40_000_000.0 / ns64 as f64) as u64).clamp(groups / 4, (groups * 4).min(65_535));
     let mut lines = Vec::new();
     for round in 0..3 {
         let cb = big(groups);
@@ -1331,7 +1341,7 @@ fn small_command_buffer_beside_a_full_gpu() {
             ])
             .unwrap();
         cb.commit();
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(2));
         small.commit();
         cb.wait().unwrap();
         small.wait().unwrap();
@@ -1341,4 +1351,172 @@ fn small_command_buffer_beside_a_full_gpu() {
             be - bs, se - ss, ss as i64 - bs as i64, se as i64 - be as i64));
     }
     println!("BESIDE full GPU: 64 groups {ns64} ns, {groups} groups: {lines:?}");
+}
+
+/// Measurement (PACK-C): a render pass whose fragments add to an untracked
+/// buffer (after a short spin), then a compute encoder of the same command
+/// buffer that copies the sum, with no fence between them (as `run_batch`
+/// encodes a draw followed by a dispatch). Prints how often the copy saw
+/// an unfinished sum, and in a later command buffer for reference.
+#[test]
+#[ignore = "requires Metal"]
+fn render_then_compute_in_one_command_buffer() {
+    use crate::render::{PassColor, Render, RenderPass};
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let src = "#include <metal_stdlib>
+using namespace metal;
+struct V { float4 p [[position]]; };
+vertex V vs(uint id [[vertex_id]]) { V v; float2 uv = float2((id << 1) & 2, id & 2); v.p = float4(uv * 2.0 - 1.0, 0, 1); return v; }
+fragment float4 fs(V in [[stage_in]], device atomic_uint *p [[buffer(0)]], constant uint &iters [[buffer(1)]]) {
+  uint v = uint(in.p.x) * 7u + uint(in.p.y);
+  for (uint i = 0; i < iters; ++i) { v = v * 1664525u + 1013904223u; }
+  atomic_fetch_add_explicit(&p[0], 1u, memory_order_relaxed);
+  return float4(float(v & 255u) / 255.0, 0, 0, 1);
+}
+kernel void copy0(device uint *o [[buffer(0)]]) { o[1] = o[0]; }";
+    let lib = g.device.library_msl(src).unwrap();
+    let pso = g.device.render_pipeline(&lib, "vs", &lib, "fs", crate::sys::WMTPixelFormat::WMTPixelFormatRGBA8Unorm, 1).unwrap();
+    let copy = g.device.compute_pipeline_from_library(&lib, "copy0").unwrap();
+    const SIDE: u32 = 128;
+    let target = g.device.new_texture(&crate::texture::TextureDescriptor {
+        pixel_format: crate::sys::WMTPixelFormat::WMTPixelFormatRGBA8Unorm,
+        width: SIDE,
+        height: SIDE,
+        usage: crate::sys::WMTTextureUsage(4 | 1),
+        options: crate::sys::WMTResourceOptions(0x20),
+        ..Default::default()
+    })
+    .unwrap();
+    let queue = g.device.new_queue(4).unwrap();
+    let iters = 20_000u32.to_le_bytes();
+    let mut stale = [0u32; 2];
+    let mut seen = Vec::new();
+    let mut gpu = 0u64;
+    for fenced in [false, true] {
+        for _ in 0..30 {
+            g.set(0, 0);
+            g.set(1, 0);
+            let cb = queue.command_buffer().unwrap();
+            let pass = RenderPass {
+                colors: [Some(PassColor { texture: &target, level: 0, slice: 0, load: crate::sys::WMTLoadAction::WMTLoadActionClear, store: crate::sys::WMTStoreAction::WMTStoreActionStore, clear: [0.0; 4] }), None, None, None, None, None, None, None],
+                width: SIDE,
+                height: SIDE,
+                samples: 1,
+                array_length: 1,
+                ..Default::default()
+            };
+            cb.render_pass_with(&pass, &[
+                Render::Pipeline { pipeline: &pso },
+                Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 },
+                Render::FragmentBytes { bytes: &iters, index: 1 },
+                Render::Draw { primitive_type: crate::sys::WMTPrimitiveType::WMTPrimitiveTypeTriangle, vertex_start: 0, vertex_count: 3, instance_count: 1, base_instance: 0 },
+            ])
+            .unwrap();
+            let steps = [
+                crate::Compute::Pipeline { pipeline: &copy, threads_per_group: [1, 1, 1] },
+                crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+                crate::Compute::Dispatch { groups: [1, 1, 1] },
+            ];
+            if fenced {
+                // Reference: the copy in a command buffer after the first completed.
+                cb.commit();
+                cb.wait().unwrap();
+                let cb2 = queue.command_buffer().unwrap();
+                cb2.compute(&steps).unwrap();
+                cb2.commit();
+                cb2.wait().unwrap();
+            } else {
+                cb.compute(&steps).unwrap();
+                cb.commit();
+                cb.wait().unwrap();
+                gpu = gpu.max(cb.gpu_time_ns());
+            }
+            assert_eq!(g.get(0), SIDE * SIDE);
+            if g.get(1) != SIDE * SIDE {
+                stale[usize::from(fenced)] += 1;
+                if !fenced {
+                    seen.push(g.get(1));
+                }
+            }
+        }
+    }
+    println!("RENDER->COMPUTE one command buffer: stale {}/30 (values {seen:?}), next command buffer {}/30; longest buffer {gpu} ns", stale[0], stale[1]);
+}
+
+/// Measurement (PACK-C): the other orders of one command buffer's encoders
+/// over an untracked buffer, without a fence: compute then render (the
+/// render pass's one fragment copies what a spinning dispatch wrote last),
+/// and render then render (the second pass copies the first pass's sum).
+/// Prints the stale counts; asserts only that the work ran.
+#[test]
+#[ignore = "requires Metal"]
+fn compute_then_render_and_render_then_render() {
+    use crate::render::{PassColor, Render, RenderPass};
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let src = format!("#include <metal_stdlib>
+using namespace metal;
+struct V {{ float4 p [[position]]; }};
+vertex V vs(uint id [[vertex_id]]) {{ V v; float2 uv = float2((id << 1) & 2, id & 2); v.p = float4(uv * 2.0 - 1.0, 0, 1); return v; }}
+fragment float4 sum(V in [[stage_in]], device atomic_uint *p [[buffer(0)]]) {{
+  uint v = uint(in.p.x) * 7u + uint(in.p.y);
+  for (uint i = 0; i < 20000u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  atomic_fetch_add_explicit(&p[0], 1u, memory_order_relaxed);
+  return float4(float(v & 255u) / 255.0, 0, 0, 1);
+}}
+fragment float4 copy(V in [[stage_in]], device uint *p [[buffer(0)]]) {{ p[1] = p[0]; return float4(1); }}
+kernel void late(device uint *o [[buffer(0)]], constant uint &r [[buffer(1)]], uint t [[thread_position_in_grid]]) {{
+  uint v = r + t;
+  for (uint i = 0; i < {}u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  o[64 + t] = v;
+  if (t == 0) {{ o[0] = r; }}
+}}", spin.iterations);
+    let lib = g.device.library_msl(&src).unwrap();
+    let fmt = crate::sys::WMTPixelFormat::WMTPixelFormatRGBA8Unorm;
+    let sum = g.device.render_pipeline(&lib, "vs", &lib, "sum", fmt, 1).unwrap();
+    let copy = g.device.render_pipeline(&lib, "vs", &lib, "copy", fmt, 1).unwrap();
+    let late = g.device.compute_pipeline_from_library(&lib, "late").unwrap();
+    let texture = |side: u32| g.device.new_texture(&crate::texture::TextureDescriptor {
+        pixel_format: fmt, width: side, height: side, usage: crate::sys::WMTTextureUsage(4 | 1), options: crate::sys::WMTResourceOptions(0x20), ..Default::default()
+    }).unwrap();
+    let (big, one) = (texture(128), texture(1));
+    fn pass(t: &crate::texture::Texture, side: u32) -> RenderPass<'_> {
+        let mut p = RenderPass { width: side, height: side, samples: 1, array_length: 1, ..Default::default() };
+        p.colors[0] = Some(PassColor { texture: t, level: 0, slice: 0, load: crate::sys::WMTLoadAction::WMTLoadActionClear, store: crate::sys::WMTStoreAction::WMTStoreActionStore, clear: [0.0; 4] });
+        p
+    }
+    let draw = || Render::Draw { primitive_type: crate::sys::WMTPrimitiveType::WMTPrimitiveTypeTriangle, vertex_start: 0, vertex_count: 3, instance_count: 1, base_instance: 0 };
+    let queue = g.device.new_queue(4).unwrap();
+    let mut stale = [0u32; 2];
+    for round in 1..=30u32 {
+        // Compute, then render.
+        g.set(0, 0);
+        g.set(1, 0);
+        let r = round.to_le_bytes();
+        let cb = queue.command_buffer().unwrap();
+        cb.compute(&[
+            crate::Compute::Pipeline { pipeline: &late, threads_per_group: [SPIN_THREADS, 1, 1] },
+            crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+            crate::Compute::Bytes { bytes: &r, index: 1 },
+            crate::Compute::Dispatch { groups: [1, 1, 1] },
+        ]).unwrap();
+        cb.render_pass_with(&pass(&one, 1), &[Render::Pipeline { pipeline: &copy }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+        cb.commit();
+        cb.wait().unwrap();
+        assert_eq!(g.get(0), round);
+        stale[0] += u32::from(g.get(1) != round);
+        // Render, then render.
+        g.set(0, 0);
+        g.set(1, 0);
+        let cb = queue.command_buffer().unwrap();
+        cb.render_pass_with(&pass(&big, 128), &[Render::Pipeline { pipeline: &sum }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+        cb.render_pass_with(&pass(&one, 1), &[Render::Pipeline { pipeline: &copy }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+        cb.commit();
+        cb.wait().unwrap();
+        assert_eq!(g.get(0), 128 * 128);
+        stale[1] += u32::from(g.get(1) != 128 * 128);
+    }
+    println!("ENCODER ORDER one command buffer: compute->render stale {}/30, render->render stale {}/30", stale[0], stale[1]);
 }
