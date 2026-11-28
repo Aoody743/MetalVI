@@ -82,13 +82,13 @@ The plan is staged; each stage is merged behind a switch first and turned on onc
 
 ```mermaid
 flowchart LR
-    A["0–1 Safety<br/>✅"] --> B["R Root causes<br/>🟡 60%"] --> C["3 Timeline<br/>🟡 merged"] --> D["P Independent prep<br/>✅ in game"] --> E["O Old machinery off<br/>⏳"] --> F["Perf<br/>🟠"]
+    A["0–1 Safety<br/>✅"] --> B["R Root causes<br/>🟡 60%"] --> C["3 Timeline<br/>✅ default"] --> D["P Independent prep<br/>✅ in game"] --> E["O Old machinery off<br/>⏳"] --> F["Perf<br/>🟠"]
     B -.-> G["C Picture<br/>🟡 70%"]
     classDef done fill:#2e7d32,color:#fff,stroke:#1b5e20
     classDef wip fill:#f9a825,color:#000,stroke:#f57f17
     classDef todo fill:#9e9e9e,color:#fff,stroke:#616161
-    class A,D done
-    class B,C,G wip
+    class A,C,D done
+    class B,G wip
     class E,F todo
 ```
 
@@ -96,8 +96,8 @@ flowchart LR
 | --- | --- | --- |
 | 0–1 | Baseline, GPU safety gate | ✅ done |
 | R | Controlled game runs, root causes of hangs and black frames | 🟡 ~60% — span explosion, half-wave sync, loop skips, a host deadlock, depth/stencil views, stale spans fixed |
-| 3 | Execution timeline | 🟡 merged, opt-in; async compute queue not used yet |
-| P | Independent preparation (compute, memory directory, draws) | ✅ validated in game; opt-in until stage O |
+| 3 | Execution timeline | ✅ on by default; in-flight budget tuned (200 ms) |
+| P | Independent preparation (compute, memory directory, draws) | ✅ validated in game, on by default |
 | O | Switch off descriptor mirroring → write watch → hashing → shadow copies | ⏳ next |
 | C | Picture correctness (lighting, exposure, bloom) | 🟡 ~75% — all shaders translate, all mesh pipelines fit, light volumes no longer cut by the indirect clamp; exposure/bloom under investigation with 3D frame packages |
 | Perf | Bounds-check allow-list (measured 15.6% on memory-heavy loops), pass merging, parallel encoding | 🟠 ~15% |
