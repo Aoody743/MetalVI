@@ -1223,10 +1223,10 @@ pub(crate) mod compile_timing {
         {
             let mut s = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
             s.push((ns, kind, name.chars().take(60).collect()));
-            s.sort_by(|a, b| b.0.cmp(&a.0));
+            s.sort_by_key(|e| std::cmp::Reverse(e.0));
             s.truncate(6);
         }
-        if total % 64 == 0 {
+        if total.is_multiple_of(64) {
             let by: Vec<String> = (0..4).map(|k| format!("{}={}/{}ms", KINDS[k], N[k].load(Relaxed), NS[k].load(Relaxed) / 1_000_000)).collect();
             let slow: Vec<String> = SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(ns, k, n)| format!("{}ms {} {n}", ns / 1_000_000, KINDS[*k])).collect();
             let parts = format!("rect_convert={}ms rect_libraries={}ms", PART_NS[0].load(Relaxed) / 1_000_000, PART_NS[1].load(Relaxed) / 1_000_000);
