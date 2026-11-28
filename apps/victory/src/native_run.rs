@@ -1,6 +1,8 @@
 //! Native x86-64 macOS launch through the PE loader and POSIX HLE.
 
+use std::ffi::c_void;
 use std::path::Path;
+use std::ptr::NonNull;
 
 use anyhow::{Context, Result};
 use victory_hle::{HleResolver, HostPolicy, posix, runtime};
@@ -79,10 +81,74 @@ pub fn run(
 
     // TLS templates and callbacks refer to the image for the process lifetime.
     let image = Box::leak(Box::new(image));
-    // SAFETY: every image is bound and finalized, with TLS registered by the loader.
-    let code = unsafe { native::run_entry_with(image, &dlls) }?;
+    let window = Window::open()?;
+    let _activity = Activity::begin();
+    let runner = std::thread::Builder::new()
+        .name("title-launch".into())
+        // SAFETY: each image is bound and finalized, with TLS registered by the loader.
+        .spawn(move || unsafe { native::run_entry_with(image, &dlls) })
+        .context("starting the title")?;
+    while !runner.is_finished() {
+        if !window.poll() {
+            drop(window);
+            drop(_activity);
+            std::process::exit(0);
+        }
+    }
+    let code = runner
+        .join()
+        .map_err(|_| anyhow::anyhow!("title launcher panicked"))??;
     anyhow::ensure!(code == 0, "title exited with {code:#010x}");
     Ok(())
+}
+
+unsafe extern "C" {
+    fn victory_window_open() -> *mut c_void;
+    fn victory_window_poll(window: *mut c_void) -> bool;
+    fn victory_window_close(window: *mut c_void);
+    fn victory_activity_begin() -> *mut c_void;
+    fn victory_activity_end(token: *mut c_void);
+}
+
+struct Window(NonNull<c_void>);
+
+impl Window {
+    fn open() -> Result<Self> {
+        // SAFETY: the native entry calls this on the process main thread.
+        NonNull::new(unsafe { victory_window_open() })
+            .map(Self)
+            .context("opening AppKit window")
+    }
+
+    fn poll(&self) -> bool {
+        // SAFETY: the window is alive on its owning thread.
+        unsafe { victory_window_poll(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique owning handle on the main thread.
+        unsafe { victory_window_close(self.0.as_ptr()) }
+    }
+}
+
+struct Activity(Option<NonNull<c_void>>);
+
+impl Activity {
+    fn begin() -> Self {
+        // SAFETY: the process activity needs no external inputs.
+        Self(NonNull::new(unsafe { victory_activity_begin() }))
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        if let Some(token) = self.0 {
+            // SAFETY: the token is owned here and ended exactly once.
+            unsafe { victory_activity_end(token.as_ptr()) };
+        }
+    }
 }
 
 fn bind(
