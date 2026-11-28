@@ -295,7 +295,8 @@ pub struct Segment {
     /// Estimated GPU time (budgeting only; never a reason to refuse).
     pub estimate_ns: u64,
     /// Told the measured GPU time of the segment's command buffer once it
-    /// completed (the whole buffer's: exact when it holds one segment).
+    /// completed (the whole buffer's: exact when it holds one segment);
+    /// also after a stop when the time was measured (a fused buffer).
     pub observe: Option<Box<dyn FnOnce(u64) + Send>>,
     /// Run on the encoder thread once the segment's waits are met (or on the
     /// GPU), before its command buffer's `prepare` hook (host work: before
@@ -733,10 +734,14 @@ impl Inner {
         if let Err(reason) = ok {
             self.fault(reason);
         }
-        if !self.is_stopped() {
+        // Observers learn from (and log) measured times: also after a stop,
+        // so a fused command buffer and those beside it are named.
+        if measured != 0 || !self.is_stopped() {
             for observe in flight.observers {
                 observe(measured);
             }
+        }
+        if !self.is_stopped() {
             for (signals, cpu, writes) in flight.done {
                 for w in writes {
                     (w.action)();

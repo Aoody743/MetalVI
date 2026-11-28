@@ -73,7 +73,8 @@ pub(super) fn kind(op: &MetalOp) -> &'static str {
 }
 
 /// Operations whose cost is not a per-unit time: indirect ones (their count
-/// comes from the GPU) by pipeline (its `cost_ns` cell's address), and
+/// comes from the GPU) by pipeline (its `cost_ns` cell's address) and
+/// record-count bucket ([`records_bucket`]), and
 /// clears, texture copies, resolves and readbacks by kind (small keys no
 /// address takes). Their longest GPU time seen alone in a command buffer.
 ///
@@ -81,13 +82,24 @@ pub(super) fn kind(op: &MetalOp) -> &'static str {
 /// and each ran alone in a command buffer, waited for: ~250,000 one-operation
 /// command buffers at ~0.6 ms each made the 150 s loading stalls before 3D
 /// (stage-r-m4-trace1200-20261128-042456: 76 slow batches, 75 s encoding and
-/// waiting, 0.26 s GPU). The estimate is twice the longest time seen; the
-/// clamp bounds indirect records and the fuse every measured time.
+/// waiting, 0.26 s GPU). The estimate is twice the longest time seen (four
+/// times for indirect operations under the [`Guard`]); the clamp bounds
+/// indirect records and the fuse every measured time.
 /// Off by default since 2026-11-28 (`VICTORY_METAL_INDIRECT_LEARN=1` turns
 /// it on): with it, command buffers held many operations and ran for tens
 /// of ms, and four runs ended with the game stuck in a residency-set commit
 /// in the kernel (see `IN_FLIGHT` in metal.rs); ~20 runs before had none.
-static SOLO_MAX_NS: std::sync::Mutex<Option<HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+static SOLO_MAX_NS: std::sync::Mutex<Option<HashMap<usize, Solo>>> = std::sync::Mutex::new(None);
+
+/// What is known of one solo key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Solo {
+    /// The longest GPU time seen alone in a command buffer.
+    max_ns: u64,
+    /// Was in a packed command buffer that ran far over its estimate
+    /// ([`Guard::overran`]): alone from then on.
+    heavy: bool,
+}
 
 /// Which solo operations learn their estimate: `VICTORY_METAL_INDIRECT_LEARN=1`
 /// all of them; unset or `fixed` (default since 2026-11-29) only the
@@ -96,6 +108,7 @@ static SOLO_MAX_NS: std::sync::Mutex<Option<HashMap<usize, u64>>> = std::sync::M
 /// operations learned too packed command buffers that ran 491-495 ms on the
 /// GPU (fuse, then a title assert: 11-29 runs learn3, learnclean-a), while
 /// the fixed kinds alone made ~1,400 one-operation command buffers a second.
+/// Learned indirect operations are packed only under the [`Guard`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Learn {
     Off,
@@ -103,7 +116,15 @@ enum Learn {
     All,
 }
 
+/// Tests: 1 learns every solo kind (as `VICTORY_METAL_INDIRECT_LEARN=1`).
+#[cfg(test)]
+pub(super) static LEARN_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 fn learn_mode() -> Learn {
+    #[cfg(test)]
+    if LEARN_FOR_TEST.load(Ordering::Relaxed) == 1 {
+        return Learn::All;
+    }
     static MODE: std::sync::OnceLock<Learn> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_METAL_INDIRECT_LEARN").as_deref() {
         Ok("1") => Learn::All,
@@ -116,9 +137,98 @@ fn solo_learn() -> bool {
     learn_mode() != Learn::Off
 }
 
+/// How learned indirect operations may share a command buffer (PACK-C,
+/// 2026-11-29). An indirect operation's cost depends on GPU-written
+/// arguments, so a time seen alone is no bound on its next one; these rules
+/// bound what packing can add, without dropping or reordering anything (a
+/// command buffer is only cut earlier):
+///
+/// * **estimate**: `safety` x the longest solo time, at least `min_ns`;
+/// * **heavy**: an operation seen alone at `heavy_ns` or more runs alone
+///   (it gains little from sharing: a command buffer costs ~0.25 ms);
+/// * **packed budget**: a command buffer holding a learned (packed)
+///   indirect operation is cut at `pack_ns` of estimates, not the 50 ms
+///   window. Its measured time can reach the 250 ms fuse only if it ran
+///   over 30x its estimate: over 120x the longest solo times of its
+///   indirect operations;
+/// * **overrun**: a packed command buffer measured over `overrun` x its
+///   estimate (and over `floor_ns`) makes every indirect operation in it
+///   heavy: alone from then on.
+///
+/// `VICTORY_METAL_PACK_GUARD=0` packs as before (the 11-29 learn runs);
+/// `VICTORY_METAL_PACK_MS` (default 8, 1..=50) and
+/// `VICTORY_METAL_PACK_HEAVY_US` (default 2000, 100..=50000) tune it. The
+/// clamp, the loop budget and the fuse do not change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Guard {
+    pub on: bool,
+    pub safety: u64,
+    pub min_ns: u64,
+    pub heavy_ns: u64,
+    pub pack_ns: u64,
+    pub overrun: u64,
+    pub floor_ns: u64,
+}
+
+impl Guard {
+    pub const DEFAULT: Self = Self { on: true, safety: 4, min_ns: 200_000, heavy_ns: 2_000_000, pack_ns: 8_000_000, overrun: 2, floor_ns: 2_000_000 };
+
+    pub fn parse(get: impl Fn(&str) -> Option<String>) -> Self {
+        let num = |name: &str, default: u64, lo: u64, hi: u64| {
+            get(name).and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, |v| v.clamp(lo, hi))
+        };
+        let d = Self::DEFAULT;
+        Self {
+            on: get("VICTORY_METAL_PACK_GUARD").as_deref().map(str::trim) != Some("0"),
+            pack_ns: num("VICTORY_METAL_PACK_MS", d.pack_ns / 1_000_000, 1, 50) * 1_000_000,
+            heavy_ns: num("VICTORY_METAL_PACK_HEAVY_US", d.heavy_ns / 1000, 100, 50_000) * 1000,
+            ..d
+        }
+    }
+
+    /// Whether a packed command buffer estimated at `estimate_ns` that ran
+    /// `ns` overran.
+    pub fn overran(&self, estimate_ns: u64, ns: u64) -> bool {
+        ns > estimate_ns.saturating_mul(self.overrun).max(self.floor_ns)
+    }
+
+    /// The estimate of a learned solo key.
+    fn estimate(&self, solo: Solo, indirect: bool) -> u64 {
+        if solo.heavy {
+            WINDOW_NS
+        } else if indirect && self.on {
+            if solo.max_ns >= self.heavy_ns { WINDOW_NS } else { solo.max_ns.saturating_mul(self.safety).max(self.min_ns) }
+        } else {
+            solo.max_ns.saturating_mul(2).max(100_000)
+        }
+    }
+}
+
+pub(super) fn guard() -> Guard {
+    static GUARD: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
+    *GUARD.get_or_init(|| Guard::parse(|k| std::env::var(k).ok()))
+}
+
+/// The record-count bucket of an indirect operation's CPU maximum (0: one
+/// record, then one per doubling, 7: 256 or more).
+fn records_bucket(max: u32) -> usize {
+    (u32::BITS - max.max(1).leading_zeros() - 1).min(7) as usize
+}
+
 fn solo_key(op: &MetalOp) -> Option<usize> {
     if indirect(op) {
-        return profile(op).map(|(cost, _)| std::ptr::from_ref(cost) as usize);
+        // By pipeline and record-count bucket (the cell is 8-byte aligned:
+        // its low three bits are free): a pipeline drawn with one record
+        // and with 64 is learned apart.
+        let max = match op {
+            MetalOp::DispatchIndirect(c) => c.max,
+            MetalOp::Draw(d) => match &d.kind {
+                DrawKind::Indirect { max, .. } => *max,
+                _ => 1,
+            },
+            _ => 1,
+        };
+        return profile(op).map(|(cost, _)| std::ptr::from_ref(cost) as usize | records_bucket(max));
     }
     match op {
         MetalOp::Clear(_) => Some(1),
@@ -130,35 +240,68 @@ fn solo_key(op: &MetalOp) -> Option<usize> {
     }
 }
 
-fn solo_estimate(op: &MetalOp) -> Option<u64> {
+/// An operation's solo estimate, and whether it is a learned indirect
+/// operation that may share a command buffer (the packed budget applies).
+fn solo_estimate(op: &MetalOp) -> Option<(u64, bool)> {
     let key = solo_key(op)?;
+    let ind = indirect(op);
     let learns = match learn_mode() {
         Learn::All => true,
-        Learn::Fixed => !indirect(op),
+        Learn::Fixed => !ind,
         Learn::Off => false,
     };
-    Some(if learns { solo_estimate_of(key) } else { WINDOW_NS })
+    if !learns {
+        return Some((WINDOW_NS, false));
+    }
+    let ns = solo_estimate_with(key, ind, guard());
+    Some((ns, ind && ns < WINDOW_NS))
 }
 
+fn solo_of(key: usize) -> Option<Solo> {
+    SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied())
+}
+
+#[cfg(test)]
 fn solo_estimate_of(key: usize) -> u64 {
-    let seen = SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied());
-    seen.map_or(WINDOW_NS, |ns| ns.saturating_mul(2).max(100_000))
+    solo_estimate_with(key, false, guard())
+}
+
+fn solo_estimate_with(key: usize, indirect: bool, g: Guard) -> u64 {
+    solo_of(key).filter(|s| s.max_ns != 0 || s.heavy).map_or(WINDOW_NS, |s| g.estimate(s, indirect))
 }
 
 fn solo_learn_time(key: usize, ns: u64) {
     let mut map = SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map.get_or_insert_with(HashMap::new).entry(key).or_insert(0);
-    *e = (*e).max(ns);
+    let e = map.get_or_insert_with(HashMap::new).entry(key).or_default();
+    e.max_ns = e.max_ns.max(ns);
+}
+
+/// Tests: makes `op` heavy as an overrun would.
+#[cfg(test)]
+pub(super) fn make_heavy_op(op: &MetalOp) -> bool {
+    solo_key(op).is_some_and(make_heavy)
+}
+
+/// Makes `key` heavy (alone from now on); whether it was not already.
+fn make_heavy(key: usize) -> bool {
+    let mut map = SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = map.get_or_insert_with(HashMap::new).entry(key).or_default();
+    !std::mem::replace(&mut e.heavy, true)
+}
+
+/// An operation's estimate, and whether it is packed (see [`solo_estimate`]).
+pub(super) fn cost(op: &MetalOp) -> (u64, bool) {
+    if let Some(c) = solo_estimate(op) {
+        return c;
+    }
+    let Some((cost, units)) = profile(op) else { return (WINDOW_NS, false) };
+    let measured = cost.load(Ordering::Relaxed);
+    // Bootstrap only. Neither an estimate nor an observed time is a WCET.
+    (if measured == 0 { WINDOW_NS } else { units.saturating_mul(measured).max(100_000) }, false)
 }
 
 fn estimate(op: &MetalOp) -> Option<u64> {
-    if let Some(ns) = solo_estimate(op) {
-        return Some(ns);
-    }
-    let (cost, units) = profile(op)?;
-    let measured = cost.load(Ordering::Relaxed);
-    // Bootstrap only. Neither an estimate nor an observed time is a WCET.
-    Some(if measured == 0 { WINDOW_NS } else { units.saturating_mul(measured).max(100_000) })
+    Some(cost(op).0)
 }
 
 pub(super) fn reservation(ops: &[Arc<MetalOp>]) -> u64 {
@@ -166,7 +309,21 @@ pub(super) fn reservation(ops: &[Arc<MetalOp>]) -> u64 {
     ops.iter().fold(0u64, |n, op| n.saturating_add(estimate(op).unwrap_or(WINDOW_NS)))
 }
 
+/// Command buffers measured over [`LOG_NS`] (or packed ones over their
+/// estimate, see [`Guard`]) with their operations: the first lines, so a
+/// fuse names what ran (the fused command buffer, and those running beside
+/// it on other queues, whose times include the sharing).
+const LOG_NS: u64 = 100_000_000;
+pub(super) static OVERRUNS: AtomicU64 = AtomicU64::new(0);
+
 pub(super) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
+    if ns >= LOG_NS {
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        if LINES.fetch_add(1, Ordering::Relaxed) < 100 {
+            tracing::warn!(gpu_ns = ns, estimate_ns = reservation(ops), ops = ops.len(), what = %super::inflight::describe(ops),
+                "Metal: long command buffer");
+        }
+    }
     // An operation without a per-unit cost alone in its command buffer: its whole time.
     if let [op] = ops
         && ns != 0
@@ -175,6 +332,23 @@ pub(super) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
     {
         solo_learn_time(key, ns);
         return;
+    }
+    let g = guard();
+    if g.on && ns != 0 && ops.len() > 1 && ops.iter().any(|op| cost(op).1) {
+        let estimate_ns = reservation(ops);
+        if g.overran(estimate_ns, ns) {
+            let mut newly = 0;
+            for op in ops.iter().filter(|op| indirect(op)) {
+                if let Some(key) = solo_key(op) {
+                    newly += usize::from(make_heavy(key));
+                }
+            }
+            let total = OVERRUNS.fetch_add(1, Ordering::Relaxed) + 1;
+            if total <= 200 {
+                tracing::warn!(gpu_ns = ns, estimate_ns, ops = ops.len(), newly_heavy = newly, total, what = %super::inflight::describe(ops),
+                    "Metal: packed command buffer over its estimate; its indirect operations run alone from now on");
+            }
+        }
     }
     let Some((cost, _)) = ops.first().and_then(|op| profile(op)) else { return };
     // Do not attribute a mixed command buffer's time to a particular pipeline,
@@ -242,8 +416,10 @@ pub(super) fn cut_every_pass() -> bool {
 
 /// An over-window operation runs alone. Replan after each completion so
 /// observed costs can inform the next boundary.
+/// A learned (packed) indirect operation lowers the budget to the guard's
+/// `pack_ns` for the command buffer it joins ([`Guard`]).
 pub(super) fn prefix(ops: &[Arc<MetalOp>], max_ops: usize) -> usize {
-    fit(ops.iter().take(max_ops).map(|op| estimate(op).unwrap_or(WINDOW_NS)))
+    fit_packed(ops.iter().take(max_ops).map(|op| cost(op)), guard().pack_ns)
 }
 
 pub(super) fn trace_ops(batch: u64, ops: &[Arc<MetalOp>]) {
@@ -290,11 +466,23 @@ pub(super) fn trace_ops(batch: u64, ops: &[Arc<MetalOp>]) {
     }
 }
 
+#[cfg(test)]
 fn fit(costs: impl Iterator<Item = u64>) -> usize {
+    fit_packed(costs.map(|c| (c, false)), WINDOW_NS)
+}
+
+/// How many of `costs` (estimate, packed) one command buffer takes: at
+/// least one; then while the estimates fit the window, or `pack_ns` once a
+/// packed operation is among them.
+fn fit_packed(costs: impl Iterator<Item = (u64, bool)>, pack_ns: u64) -> usize {
     let mut used = 0u64;
-    costs.enumerate().take_while(|&(i, cost)| {
+    let mut budget = WINDOW_NS;
+    costs.enumerate().take_while(|&(i, (cost, packed))| {
         used = used.saturating_add(cost);
-        i == 0 || used <= WINDOW_NS
+        if packed {
+            budget = budget.min(pack_ns);
+        }
+        i == 0 || used <= budget
     }).count()
 }
 
@@ -450,3 +638,118 @@ fn budget_prefix_never_rejects_oversized_first_operation() {
 
 #[cfg(test)]
 pub(crate) use crate::backend::metal_phase::profile;
+
+#[test]
+fn pack_guard_switches_parse_with_bounds() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+    assert_eq!(Guard::parse(env(&[])), Guard::DEFAULT);
+    assert!(Guard::DEFAULT.on);
+    assert!(!Guard::parse(env(&[("VICTORY_METAL_PACK_GUARD", "0")])).on);
+    assert!(Guard::parse(env(&[("VICTORY_METAL_PACK_GUARD", "1")])).on);
+    let g = Guard::parse(env(&[("VICTORY_METAL_PACK_MS", "999"), ("VICTORY_METAL_PACK_HEAVY_US", "5")]));
+    assert_eq!((g.pack_ns, g.heavy_ns), (WINDOW_NS, 100_000));
+    let g = Guard::parse(env(&[("VICTORY_METAL_PACK_MS", "0"), ("VICTORY_METAL_PACK_HEAVY_US", "junk")]));
+    assert_eq!((g.pack_ns, g.heavy_ns), (1_000_000, Guard::DEFAULT.heavy_ns));
+    // The packed budget stays far under the fuse (250 ms) and the window.
+    assert!(Guard::DEFAULT.pack_ns * 30 < 250_000_000 && Guard::DEFAULT.pack_ns < WINDOW_NS);
+}
+
+#[test]
+fn guarded_indirect_estimates_and_heavy_operations() {
+    let g = Guard::DEFAULT;
+    let solo = |max_ns| Solo { max_ns, heavy: false };
+    // Four times the longest solo time, at least 200 us.
+    assert_eq!(g.estimate(solo(30_000), true), 200_000);
+    assert_eq!(g.estimate(solo(300_000), true), 1_200_000);
+    // Seen alone at 2 ms or more: heavy, alone (the whole window).
+    assert_eq!(g.estimate(solo(1_999_999), true), 7_999_996);
+    assert_eq!(g.estimate(solo(2_000_000), true), WINDOW_NS);
+    assert_eq!(g.estimate(Solo { max_ns: 10_000, heavy: true }, true), WINDOW_NS);
+    // Fixed-cost kinds keep twice the longest, at least 100 us, and no heavy rule.
+    assert_eq!(g.estimate(solo(30_000), false), 100_000);
+    assert_eq!(g.estimate(solo(5_000_000), false), 10_000_000);
+    // Guard off: as before.
+    let off = Guard { on: false, ..g };
+    assert_eq!(off.estimate(solo(30_000), true), 100_000);
+    assert_eq!(off.estimate(solo(5_000_000), true), 10_000_000);
+    assert_eq!(off.estimate(Solo { max_ns: 10_000, heavy: true }, true), WINDOW_NS);
+    // Learned keys and heavy marks.
+    const KEY: usize = 0x5_0000_0000_0008;
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "unseen: alone");
+    solo_learn_time(KEY, 50_000);
+    assert_eq!(solo_estimate_with(KEY, true, g), 200_000);
+    assert!(make_heavy(KEY));
+    assert!(!make_heavy(KEY), "already heavy");
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS);
+    solo_learn_time(KEY, 10_000);
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "heavy for good");
+}
+
+#[test]
+fn overrun_needs_twice_the_estimate_and_two_ms() {
+    let g = Guard::DEFAULT;
+    assert!(!g.overran(1_000_000, 1_900_000), "under the 2 ms floor");
+    assert!(g.overran(1_000_000, 2_100_000));
+    assert!(!g.overran(5_000_000, 9_000_000));
+    assert!(g.overran(5_000_000, 10_000_001));
+    assert!(g.overran(200_000, 491_512_250), "the 11-29 fuse would have overrun");
+}
+
+#[test]
+fn records_buckets_by_doubling() {
+    let b: Vec<usize> = [0u32, 1, 2, 3, 4, 63, 64, 255, 256, u32::MAX].iter().map(|&m| records_bucket(m)).collect();
+    assert_eq!(b, [0, 0, 1, 1, 2, 5, 6, 7, 7, 7]);
+}
+
+/// The packing rules over random cost sequences, cut the way command
+/// buffers are cut (`fit_packed` from each boundary): every op lands in
+/// exactly one chunk, in order; a chunk of more than one op that holds a
+/// packed op is within the packed budget, any other within the window; a
+/// heavy op (window estimate) is alone.
+#[test]
+fn packed_chunks_keep_order_and_bound_estimates() {
+    let pack = Guard::DEFAULT.pack_ns;
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..200 {
+        let n = 1 + (next() % 300) as usize;
+        // (id, estimate, packed): packed 200 us - 8 ms; heavy (window);
+        // per-unit ops 0.1 - 30 ms; fixed kinds 0.1 - 2 ms.
+        let ops: Vec<(usize, u64, bool)> = (0..n)
+            .map(|id| match next() % 10 {
+                0..=4 => (id, 200_000 + next() % 7_800_000, true),
+                5 => (id, WINDOW_NS, false),
+                6 | 7 => (id, 100_000 + next() % 29_900_000, false),
+                _ => (id, 100_000 + next() % 1_900_000, false),
+            })
+            .collect();
+        let mut chunks: Vec<&[(usize, u64, bool)]> = Vec::new();
+        let mut i = 0;
+        while i < ops.len() {
+            let k = fit_packed(ops[i..].iter().map(|&(_, c, p)| (c, p)), pack);
+            assert!(k >= 1);
+            chunks.push(&ops[i..i + k]);
+            i += k;
+        }
+        let ids: Vec<usize> = chunks.iter().flat_map(|c| c.iter().map(|o| o.0)).collect();
+        assert_eq!(ids, (0..n).collect::<Vec<_>>(), "nothing dropped or reordered");
+        for c in &chunks {
+            let sum: u64 = c.iter().map(|o| o.1).sum();
+            if c.len() > 1 {
+                let budget = if c.iter().any(|o| o.2) { pack } else { WINDOW_NS };
+                assert!(sum <= budget, "chunk of {} ops: {sum} ns over {budget}", c.len());
+                assert!(c.iter().all(|o| o.1 < WINDOW_NS), "a heavy op shares a command buffer");
+            }
+        }
+    }
+    // Small packed ops share up to the packed budget; unpacked ones the window.
+    assert_eq!(fit_packed(std::iter::repeat_n((200_000, true), 100), pack), 40);
+    assert_eq!(fit_packed(std::iter::repeat_n((200_000, false), 300), pack), 250);
+    // 30 ms of draws, then a packed op: cut before it.
+    assert_eq!(fit_packed([(30_000_000, false), (200_000, true)].into_iter(), pack), 1);
+}

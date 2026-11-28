@@ -1153,3 +1153,192 @@ fn fault_drain_backstop() {
     assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(1100), "{took:?}");
     drop(t);
 }
+
+/// Measurement (PACK-C): whether a command buffer's measured GPU time
+/// (`GPUEndTime - GPUStartTime`, what the fuse checks) includes the time it
+/// sat at an event wait at its start. Once with a CPU signal 100 ms after
+/// commit, once with the other queue signalling after ~30 one-group spin
+/// dispatches. Prints both; asserts only that the work ran.
+#[test]
+#[ignore = "requires Metal"]
+fn event_wait_time_in_gpu_time() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let q0 = g.device.new_queue(4).unwrap();
+    let q1 = g.device.new_queue(4).unwrap();
+    let encode_add = |cb: &crate::CommandBuffer, dst: u32| {
+        let a = args(dst, 0, 1);
+        cb.compute(&[
+            crate::Compute::Pipeline { pipeline: &g.add, threads_per_group: [1, 1, 1] },
+            crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+            crate::Compute::Bytes { bytes: &a, index: 1 },
+            crate::Compute::Dispatch { groups: [1, 1, 1] },
+        ])
+        .unwrap();
+    };
+    g.set(0, 40);
+    // CPU signal.
+    let ev = SharedEvent::new(&g.device).unwrap();
+    let cb = q1.command_buffer().unwrap();
+    cb.encode_wait(&ev, 1);
+    encode_add(&cb, 1);
+    cb.commit();
+    std::thread::sleep(Duration::from_millis(100));
+    ev.signal(1);
+    cb.wait().unwrap();
+    let cpu_wait_gpu = cb.gpu_time_ns();
+    assert_eq!(g.get(1), 41);
+    // GPU signal from the other queue after ~30 ms of spin.
+    let ev2 = SharedEvent::new(&g.device).unwrap();
+    let producer = q0.command_buffer().unwrap();
+    let a = args(512, 9, MUL);
+    let mut steps = vec![
+        crate::Compute::Pipeline { pipeline: &spin.pso, threads_per_group: [SPIN_THREADS, 1, 1] },
+        crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+        crate::Compute::Bytes { bytes: &a, index: 1 },
+    ];
+    for k in 0..30 {
+        if k > 0 {
+            steps.push(crate::Compute::Barrier);
+        }
+        steps.push(crate::Compute::Dispatch { groups: [1, 1, 1] });
+    }
+    producer.compute(&steps).unwrap();
+    producer.encode_signal(&ev2, 1);
+    let consumer = q1.command_buffer().unwrap();
+    consumer.encode_wait(&ev2, 1);
+    encode_add(&consumer, 2);
+    producer.commit();
+    consumer.commit();
+    producer.wait().unwrap();
+    consumer.wait().unwrap();
+    assert_eq!(g.get(2), 41);
+    let (ps, pe) = producer.gpu_interval_ns();
+    let (cs, ce) = consumer.gpu_interval_ns();
+    println!(
+        "EVENTWAIT cpu-signalled after 100 ms: consumer GPU time {cpu_wait_gpu} ns; gpu-signalled: producer {} ns [{ps}..{pe}], consumer {} ns [{cs}..{ce}] (consumer start - producer start {} ns)",
+        producer.gpu_time_ns(), consumer.gpu_time_ns(), cs as i64 - ps as i64
+    );
+}
+
+/// Measurement (PACK-C): whether two compute encoders of one command buffer
+/// that share an untracked buffer, with no fence between them, run in
+/// order. The first spins (~1 ms) and then writes the round number; the
+/// second copies it. Prints the stale count without and with a fence;
+/// asserts only that the fenced order holds.
+#[test]
+#[ignore = "requires Metal"]
+fn untracked_encoders_in_one_command_buffer() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let src = format!(
+        "#include <metal_stdlib>
+using namespace metal;
+kernel void late_write(device uint *o [[buffer(0)]], constant uint &round [[buffer(1)]], uint t [[thread_position_in_grid]]) {{
+  uint v = round + t;
+  for (uint i = 0; i < {}u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  o[64 + t] = v;
+  if (t == 0) {{ o[0] = round; }}
+}}
+kernel void copy0(device uint *o [[buffer(0)]]) {{ o[1] = o[0]; }}",
+        spin.iterations
+    );
+    let lib = g.device.library_msl(&src).unwrap();
+    let late = g.device.compute_pipeline_from_library(&lib, "late_write").unwrap();
+    let copy = g.device.compute_pipeline_from_library(&lib, "copy0").unwrap();
+    let queue = g.device.new_queue(4).unwrap();
+    let fence = crate::events::Fence::new(&g.device).unwrap();
+    let mut stale = [0u32; 2];
+    for fenced in [false, true] {
+        for round in 1..=40u32 {
+            g.set(0, 0);
+            g.set(1, 0);
+            let r = round.to_le_bytes();
+            let cb = queue.command_buffer().unwrap();
+            let mut a = vec![
+                crate::Compute::Pipeline { pipeline: &late, threads_per_group: [SPIN_THREADS, 1, 1] },
+                crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+                crate::Compute::Bytes { bytes: &r, index: 1 },
+                crate::Compute::Dispatch { groups: [1, 1, 1] },
+            ];
+            let mut b = vec![
+                crate::Compute::Pipeline { pipeline: &copy, threads_per_group: [1, 1, 1] },
+                crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+                crate::Compute::Dispatch { groups: [1, 1, 1] },
+            ];
+            if fenced {
+                a.push(crate::Compute::UpdateFence(&fence));
+                b.insert(0, crate::Compute::WaitFence(&fence));
+            }
+            cb.compute(&a).unwrap();
+            cb.compute(&b).unwrap();
+            cb.commit();
+            cb.wait().unwrap();
+            assert_eq!(g.get(0), round);
+            if g.get(1) != round {
+                stale[usize::from(fenced)] += 1;
+            }
+        }
+    }
+    println!("UNTRACKED encoders: stale copies without fence {}/40, with fence {}/40 (spin {} ns)", stale[0], stale[1], spin.ns);
+    assert_eq!(stale[1], 0);
+}
+
+/// Measurement (PACK-C): a tiny command buffer on one queue committed while
+/// another queue's command buffer fills the GPU (many groups of the ~1 ms
+/// spin, scaled to ~40 ms): how long the tiny one's measured GPU time is
+/// (the fuse checks that time). Prints; asserts only that both ran.
+#[test]
+#[ignore = "requires Metal"]
+fn small_command_buffer_beside_a_full_gpu() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let q0 = g.device.new_queue(4).unwrap();
+    let q1 = g.device.new_queue(4).unwrap();
+    let big = |groups: u64| {
+        let cb = q0.command_buffer().unwrap();
+        let a = args(256, 3, MUL);
+        cb.compute(&[
+            crate::Compute::Pipeline { pipeline: &spin.pso, threads_per_group: [SPIN_THREADS, 1, 1] },
+            crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+            crate::Compute::Bytes { bytes: &a, index: 1 },
+            // All groups write the same 32 words (the value does not matter).
+            crate::Compute::Dispatch { groups: [groups, 1, 1] },
+        ])
+        .unwrap();
+        cb
+    };
+    // Calibrate: 64 groups, then scale to ~40 ms (at most 64x).
+    let cb = big(64);
+    cb.commit();
+    cb.wait().unwrap();
+    let ns64 = cb.gpu_time_ns().max(1);
+    let groups = ((64.0 * 40_000_000.0 / ns64 as f64) as u64).clamp(64, 4096);
+    let mut lines = Vec::new();
+    for round in 0..3 {
+        let cb = big(groups);
+        let small = q1.command_buffer().unwrap();
+        let a = args(10 + round, 0, 1);
+        small
+            .compute(&[
+                crate::Compute::Pipeline { pipeline: &g.add, threads_per_group: [1, 1, 1] },
+                crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+                crate::Compute::Bytes { bytes: &a, index: 1 },
+                crate::Compute::Dispatch { groups: [1, 1, 1] },
+            ])
+            .unwrap();
+        cb.commit();
+        std::thread::sleep(Duration::from_millis(5));
+        small.commit();
+        cb.wait().unwrap();
+        small.wait().unwrap();
+        let (bs, be) = cb.gpu_interval_ns();
+        let (ss, se) = small.gpu_interval_ns();
+        lines.push(format!("big {} ns, small {} ns (small starts {} ns after big, ends {} ns after big ends)",
+            be - bs, se - ss, ss as i64 - bs as i64, se as i64 - be as i64));
+    }
+    println!("BESIDE full GPU: 64 groups {ns64} ns, {groups} groups: {lines:?}");
+}

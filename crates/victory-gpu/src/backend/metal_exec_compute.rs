@@ -430,24 +430,33 @@ pub(crate) fn general_segments(m: &'static super::MetalBackend, ops: &[Arc<Metal
     general_segments_capped(m, ops, before, chunk_ops())
 }
 
+/// How many of `ops` (at least one) the next chunk of
+/// [`general_segments_capped`] takes: the estimate budget (`work::prefix`,
+/// the packing guard's included), at most `max_ops` ops and
+/// `VICTORY_METAL_PASS_DISPATCHES` dispatches.
+pub(crate) fn chunk_len(ops: &[Arc<MetalOp>], max_ops: usize) -> usize {
+    let cap = pass_cap();
+    let fit = work::prefix(ops, if cap == 1 { 1 } else { max_ops.max(1) }).max(1).min(ops.len());
+    let mut end = 0;
+    let mut dispatches = 0usize;
+    while end < fit {
+        let dispatch = matches!(&*ops[end], MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_));
+        if dispatch && dispatches >= cap && end > 0 {
+            break;
+        }
+        dispatches += usize::from(dispatch);
+        end += 1;
+    }
+    end
+}
+
 /// [`general_segments`] with `max_ops` ops per chunk at most.
 pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Arc<MetalOp>], before: Option<Box<dyn FnOnce() + Send>>, max_ops: usize) -> Vec<Segment> {
-    let cap = pass_cap();
     let mut before = before;
     let mut out = Vec::new();
     let mut i = 0;
     while i < ops.len() {
-        let fit = work::prefix(&ops[i..], if cap == 1 { 1 } else { max_ops.max(1) }).max(1);
-        let mut end = i;
-        let mut dispatches = 0usize;
-        while end < i + fit {
-            let dispatch = matches!(&*ops[end], MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_));
-            if dispatch && dispatches >= cap && end > i {
-                break;
-            }
-            dispatches += usize::from(dispatch);
-            end += 1;
-        }
+        let end = i + chunk_len(&ops[i..], max_ops);
         let chunk: Vec<Arc<MetalOp>> = ops[i..end].to_vec();
         i = end;
         GENERAL[0].fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -505,3 +514,7 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
 #[cfg(test)]
 #[path = "metal_exec_compute_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "metal_pack_tests.rs"]
+mod pack_tests;
