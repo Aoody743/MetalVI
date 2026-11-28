@@ -11,8 +11,27 @@ const TRACE_BYTES: usize = 48;
 const DRAW_PARAMS_BYTES: u64 = 20;
 const THREADS: u64 = 64;
 pub const RECORD_LIMIT: u32 = 64;
+/// Work groups a bounded indirect dispatch record keeps when it is not cut
+/// in segments (multi-row records, programs without a group base).
 pub const GROUPS_PER_RECORD: u32 = 32;
+/// Vertex inputs (count x instances) one indirect draw record is charged in
+/// the encoded-work estimate (`EncodedWork`, a diagnostic); the clamp's
+/// budget is [`DRAW_INPUTS_PER_RECORD`].
 pub const INPUTS_PER_RECORD: u32 = 512;
+/// The clamp's vertex-input budget (count x instances) per indirect draw
+/// record. It was [`INPUTS_PER_RECORD`] (512): the title's light volumes
+/// (168 indices x one instance per light) were cut to 512 / lights indices
+/// each, part of every light's volume, and in frame 941 of
+/// framepkg-f000941-32 to 51 of 168 indices for 10 lights (LIGHT-C).
+/// 2^20 keeps a bound well under the ABI's (2^26) and the fuse bounds the
+/// measured time; the clamp now drops whole instances (see indirect.metal).
+pub const DRAW_INPUTS_PER_RECORD: u32 = 1 << 20;
+/// The clamp's object/mesh group budget per indirect mesh draw record and
+/// per rectangle segment. It was [`GROUPS_PER_RECORD`] (32): the title's
+/// GPU-driven mesh draws ask for 34-81 meshlet groups (shadow casters in
+/// framepkg-f000941-32) and its tile rectangles for 3,600 instances (80x45
+/// tiles of 32 pixels at 2560x1440), cut to 32 groups / 32 tiles.
+pub const MESH_GROUPS_PER_RECORD: u32 = 4096;
 /// Draws a bounded rectangle record is cut into, each of at most the group
 /// budget (`record_budget().0` object groups): with 32 groups of 255
 /// vertices, 16 draws cover 130,560 vertices (43,520 rectangles, a 4K
@@ -40,24 +59,48 @@ impl DispatchSegments {
     pub const DEFAULT: Self = Self { segments: 16, groups: 8192 };
 }
 
-/// The per-record budget the clamp applies: `GROUPS_PER_RECORD` and
-/// `INPUTS_PER_RECORD` unless `VICTORY_METAL_INDIRECT_GROUPS` /
-/// `VICTORY_METAL_INDIRECT_INPUTS` give larger finite values (at most 2^20
-/// groups and 2^26 inputs, the ABI bounds the kernel applies anyway). The
-/// clamp stays on either way; the fuse bounds the measured GPU time.
+/// The per-record budget the clamp applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordBudget {
+    /// Work groups of a dispatch record that is not cut in segments.
+    pub groups: u32,
+    /// Object/mesh groups of a mesh draw record or a rectangle segment.
+    pub mesh_groups: u32,
+    /// Vertex inputs (count x instances) of a draw record.
+    pub inputs: u32,
+}
+
+impl RecordBudget {
+    pub const DEFAULT: Self = Self { groups: GROUPS_PER_RECORD, mesh_groups: MESH_GROUPS_PER_RECORD, inputs: DRAW_INPUTS_PER_RECORD };
+
+    /// `DEFAULT` unless `VICTORY_METAL_INDIRECT_GROUPS` /
+    /// `_MESH_GROUPS` / `_INPUTS` give other values: at least 1 and at most
+    /// the ABI bounds the kernel applies anyway (2^20 groups, 65,535 mesh
+    /// groups, 2^26 inputs). The clamp stays on either way.
+    pub fn parse(get: impl Fn(&str) -> Option<String>) -> Self {
+        let var = |name: &str, default: u32, max: u32| {
+            get(name).and_then(|v| v.trim().parse::<u32>().ok()).map_or(default, |v| v.clamp(1, max))
+        };
+        Self {
+            groups: var("VICTORY_METAL_INDIRECT_GROUPS", GROUPS_PER_RECORD, 1 << 20),
+            mesh_groups: var("VICTORY_METAL_INDIRECT_MESH_GROUPS", MESH_GROUPS_PER_RECORD, 65_535),
+            inputs: var("VICTORY_METAL_INDIRECT_INPUTS", DRAW_INPUTS_PER_RECORD, 1 << 26),
+        }
+    }
+}
+
+/// The per-record budget the clamp applies ([`RecordBudget::parse`] of the
+/// environment, read once). The fuse bounds the measured GPU time.
 ///
 /// At 32 groups every indirect dispatch and rectangle draw of the 3D frames
 /// was cut short (~15,000 clamp lines a run from frame ~1040): tiles of
 /// the lighting and post passes left undrawn, the blue blocks of the window.
-pub fn record_budget() -> (u32, u32) {
-    static BUDGET: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let var = |name: &str, default: u32, max: u32| {
-            std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok()).map_or(default, |v| v.clamp(default, max))
-        };
-        (var("VICTORY_METAL_INDIRECT_GROUPS", GROUPS_PER_RECORD, 1 << 20),
-         var("VICTORY_METAL_INDIRECT_INPUTS", INPUTS_PER_RECORD, 1 << 26))
-    })
+/// Dispatches and rectangles were then cut in segments; mesh draws, tile
+/// rectangles of many instances and draws (512 inputs) stayed cut short
+/// until the separate mesh and input budgets (LIGHT-C, 2026-11-29).
+pub fn record_budget() -> RecordBudget {
+    static BUDGET: std::sync::OnceLock<RecordBudget> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| RecordBudget::parse(|k| std::env::var(k).ok()))
 }
 
 pub struct ClampCounter(Buffer, *mut u8);
@@ -131,13 +174,20 @@ pub struct IndirectSource<'a> {
     pub count: Option<(&'a Buffer, u64)>,
 }
 
-pub struct IndirectTranslator(ComputePipeline);
+/// The translate kernel, and the budget it clamps to (None: [`record_budget`]).
+pub struct IndirectTranslator(ComputePipeline, Option<RecordBudget>);
 
 impl IndirectTranslator {
     pub fn new(device: &Device) -> Result<Self> {
         Ok(Self(
             device.compute_pipeline_msl(SOURCE, "translate_indirect")?,
+            None,
         ))
+    }
+
+    /// The same, clamping to `budget` instead of [`record_budget`] (tests).
+    pub fn with_budget(device: &Device, budget: RecordBudget) -> Result<Self> {
+        Ok(Self(device.compute_pipeline_msl(SOURCE, "translate_indirect")?, Some(budget)))
     }
 
     /// Encodes the translation immediately before the consuming encoder.
@@ -219,7 +269,8 @@ impl IndirectTranslator {
         let rect = if let IndirectKind::Rectangles(cfg) = source.kind {
             Some((cfg.object_vertex_stride().ok_or_else(|| Error("invalid MSC geometry stride".into()))?, cfg.max_input_primitives))
         } else { None };
-        // `Options` in indirect.metal, field by field (13 words, 52 bytes).
+        // `Options` in indirect.metal, field by field (14 words, 56 bytes).
+        let budget = self.1.unwrap_or_else(record_budget);
         let values: [u32; OPTION_WORDS] = [
             kind,
             source.stride / 4,
@@ -228,12 +279,13 @@ impl IndirectTranslator {
             index_limit,
             rect.map_or(0, |r| r.0),
             rect.map_or(0, |r| r.1),
-            if counter.is_some() { record_budget().0 } else { 0 },
-            record_budget().1,
+            if counter.is_some() { budget.groups } else { 0 },
+            budget.inputs,
             u32::from(trace),
             segments,
             segment_groups,
             first,
+            budget.mesh_groups,
         ];
         let mut options = [0; OPTION_WORDS * 4];
         for (dst, value) in options.chunks_exact_mut(4).zip(values) {
@@ -294,7 +346,7 @@ impl IndirectTranslator {
 }
 
 /// Words of the translate kernel's `Options` (indirect.metal).
-const OPTION_WORDS: usize = 13;
+const OPTION_WORDS: usize = 14;
 
 #[cfg(test)]
 mod tests;

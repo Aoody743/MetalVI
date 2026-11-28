@@ -34,7 +34,8 @@ pub(super) fn reject(reason: &'static str) -> bool {
 }
 
 fn profile(op: &MetalOp) -> Option<(&AtomicU64, u64)> {
-    let (groups_per_record, inputs_per_record) = victory_metal::indirect::record_budget();
+    let budget = victory_metal::indirect::record_budget();
+    let (groups_per_record, mesh_groups_per_record, inputs_per_record) = (budget.groups, budget.mesh_groups, budget.inputs);
     let product = |g: &[u64; 3]| g.iter().copied().fold(1u64, u64::saturating_mul);
     let (cost, units) = match op {
         MetalOp::Dispatch(c) => (&c.pso.cost_ns, product(&c.groups)),
@@ -42,7 +43,7 @@ fn profile(op: &MetalOp) -> Option<(&AtomicU64, u64)> {
         MetalOp::Draw(d) => (&d.pso.cost_ns, match &d.kind {
             DrawKind::Mesh { groups } => product(groups),
             DrawKind::Geometry { draw, .. } => product(&draw.groups),
-            DrawKind::Indirect { max, .. } => u64::from(*max) * u64::from(if d.pso.mesh || d.pso.geometry.is_some() { groups_per_record } else { inputs_per_record }),
+            DrawKind::Indirect { max, .. } => u64::from(*max) * u64::from(if d.pso.mesh || d.pso.geometry.is_some() { mesh_groups_per_record } else { inputs_per_record }),
             DrawKind::Vertices { count, instances, .. } | DrawKind::Indexed { count, instances, .. } => u64::from(*count) * u64::from(*instances),
             DrawKind::Generated { indices, instances, .. } => (indices.len() as u64).saturating_mul(u64::from(*instances)),
         }),
