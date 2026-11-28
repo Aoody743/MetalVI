@@ -23,9 +23,9 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 ## Where it stands (2026-11-29)
 
-The game boots, runs its menus, loads into the 3D world and plays the opening cutscene. **The 3D scene now draws**: the G-buffer is complete (streets, people, cars), and part of the lighting shows (city lights, headlights), but exposure and bloom are still wrong and the frame is far from correct. It is **very slow: about 0.25–0.3 fps in 3D on an M1 Max** (Series X profile, stalls included), one frame every 3–4 seconds, so the audio runs ahead of the picture. **It is not playable.**
+The game boots, runs its menus, loads into the 3D world and plays the opening cutscene. **The 3D scene now draws and is lit**: the G-buffer is complete (streets, people, cars), and since 2026-11-29 the light volumes draw in full, so characters, grass, trees and buildings are lit. Exposure and bloom are still wrong: night street scenes drown in glow. It is **very slow: about 0.35 fps in 3D on an M1 Max** (Series X profile, new execution timeline and preparation path, stalls included), one frame every ~3 seconds, so the audio runs ahead of the picture. **It is not playable.**
 
-Why it is still slow: the native Metal backend still depends on the old D3D12 preparation path (descriptor mirroring, 2.4 GB of shadow copies, per-frame hashing). The current stage replaces that path with an independent one and then switches the old machinery off, item by item. That is where most of the per-frame time goes.
+Why it is still slow: a per-frame time split (2026-11-29) shows the title's threads spend about 30% of the frame recording, much of it still for the old D3D12-era machinery (descriptor mirroring, 2.4 GB of shadow copies, per-frame hashing), and the execution timeline waits on a conservative in-flight budget while the GPU is only ~37% busy. The new preparation path is validated in game, so the old machinery can now be switched off, item by item; raising the in-flight budget first needs a residency-commit stall at 3D entry fixed.
 
 > ⚠️ **Safety:** experimental Metal paths have frozen whole Macs before (GPU work that ran for seconds; once a kernel panic). Runs now go through a supervisor with a GPU-time fuse, clamped indirect arguments, loop budgets and a hang watch, and none of the recent runs froze the machine. Still, **don't run the full game on a Mac that holds work you care about.**
 
@@ -37,14 +37,14 @@ Measured on an M1 Max (64 GB, macOS 15.7.9), Series X profile.
 | --- | --- |
 | Boot, menus, loading | ✅ first picture after ~20–25 s |
 | Into the 3D world, opening cutscene | ✅ reached after ~85–95 s |
-| 3D picture | 🚧 G-buffer complete; lighting partial; exposure/bloom wrong |
-| Real 3D frame rate, stalls included | ⚠️ 0.23 fps (old execution path) · 0.29 fps (new execution timeline) |
+| 3D picture | 🚧 G-buffer complete; light volumes fixed (lit characters and scenery); exposure/bloom wrong |
+| Real 3D frame rate, stalls included | ⚠️ ~0.25 fps (old paths) · ~0.35 fps (new execution timeline + new preparation path) |
 | Stability | ✅ recent runs: no crash, no GPU hang, no machine freeze |
 | Shader translation | ✅ all 25,758 programs of our corpus translate; 2 that crash Apple's converter are refused instead of killing the process |
 | Mesh pipelines over Metal's 32 KiB output limit | ✅ 24 / 24 fit (output reordering, unread components trimmed, clip distances done in the pixel shader for the last one) |
 | Execution timeline (async queues, events, completion threads) | 🚧 merged, opt-in (`VICTORY_METAL_EXEC=1`), ~18% faster per frame |
-| Independent preparation path (compute + draws) | 🚧 merged, opt-in (`VICTORY_METAL_PREP=shadow\|on`); offline tests pixel-identical; first in-game validation in progress |
-| Turning off the old D3D12-era machinery | ⏳ next |
+| Independent preparation path (compute + draws) | ✅ validated in game (`VICTORY_METAL_PREP=on`, still opt-in): shadow mode finds 5 differences in 57,000 draws (timing races), the picture matches, the old preparation calls drop to zero |
+| Turning off the old D3D12-era machinery | 🚧 next; first attempt blocked by the residency-commit stall below |
 | Playable | ❌ not yet |
 
 ## Architecture
@@ -82,13 +82,13 @@ The plan is staged; each stage is merged behind a switch first and turned on onc
 
 ```mermaid
 flowchart LR
-    A["0–1 Safety<br/>✅"] --> B["R Root causes<br/>🟡 60%"] --> C["3 Timeline<br/>🟡 merged"] --> D["P Independent prep<br/>🟡 merged"] --> E["O Old machinery off<br/>⏳"] --> F["Perf<br/>🟠"]
+    A["0–1 Safety<br/>✅"] --> B["R Root causes<br/>🟡 60%"] --> C["3 Timeline<br/>🟡 merged"] --> D["P Independent prep<br/>✅ in game"] --> E["O Old machinery off<br/>⏳"] --> F["Perf<br/>🟠"]
     B -.-> G["C Picture<br/>🟡 70%"]
     classDef done fill:#2e7d32,color:#fff,stroke:#1b5e20
     classDef wip fill:#f9a825,color:#000,stroke:#f57f17
     classDef todo fill:#9e9e9e,color:#fff,stroke:#616161
-    class A done
-    class B,C,D,G wip
+    class A,D done
+    class B,C,G wip
     class E,F todo
 ```
 
@@ -97,13 +97,14 @@ flowchart LR
 | 0–1 | Baseline, GPU safety gate | ✅ done |
 | R | Controlled game runs, root causes of hangs and black frames | 🟡 ~60% — span explosion, half-wave sync, loop skips, a host deadlock, depth/stencil views, stale spans fixed |
 | 3 | Execution timeline | 🟡 merged, opt-in; async compute queue not used yet |
-| P | Independent preparation (compute, memory directory, draws) | 🟡 merged, opt-in; in-game shadow/on runs in progress |
+| P | Independent preparation (compute, memory directory, draws) | ✅ validated in game; opt-in until stage O |
 | O | Switch off descriptor mirroring → write watch → hashing → shadow copies | ⏳ next |
-| C | Picture correctness (lighting, exposure, bloom) | 🟡 ~70% — all shaders translate, all mesh pipelines fit; debugging continues frame by frame with frame packages |
+| C | Picture correctness (lighting, exposure, bloom) | 🟡 ~75% — all shaders translate, all mesh pipelines fit, light volumes no longer cut by the indirect clamp; exposure/bloom under investigation with 3D frame packages |
 | Perf | Bounds-check allow-list (measured 15.6% on memory-heavy loops), pass merging, parallel encoding | 🟠 ~15% |
 | Later | Native ARM64 Wine + FEX, off Rosetta | ⏳ |
 
 Recent milestones:
+- **2026-11-29 (night)** — the independent preparation path passes in game (two of its bugs found by shadow mode and fixed: descriptors the title copies itself, and a per-remap walk that tripled frame time); first 3D frame package recorded and replayed; replaying it showed the indirect clamp cutting every light volume to a sliver — fixed, and scenes are now lit; a per-frame time split shows where the time goes.
 - **2026-11-29** — independent preparation for compute and draws merged; mirror eviction and batched residency wiring (opt-in); the hang watch publishes its phases soundly (community PR #1); the frame-package recorder records only the descriptor slots a frame uses and guards disk space — a recorded loading-screen frame replays offline, a 3D frame is next.
 - **2026-11-28** — execution timeline merged; every shader of the corpus translates; all over-limit mesh pipelines fit; stale title-memory spans eliminated; Series S multi-plane present fixed; switched to one console profile (Series X).
 - **2026-11-27** — GPU safety gate after machine freezes; plan v3: validation-first.
