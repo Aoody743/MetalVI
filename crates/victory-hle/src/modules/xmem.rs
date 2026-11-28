@@ -489,7 +489,10 @@ fn alias_insert(base: usize, len: usize, slice: &Slice) {
 }
 
 fn alias_remove(base: usize) {
-    ALIASES.write().unwrap_or_else(|e| e.into_inner()).remove(&base);
+    let removed = ALIASES.write().unwrap_or_else(|e| e.into_inner()).remove(&base);
+    if removed.is_some() {
+        mirror_title_changed(base);
+    }
 }
 
 /// Where the bytes of title range `[va, va+len)` lie in their section's
@@ -523,18 +526,159 @@ pub fn physical_alias(va: u64, len: u64) -> Option<u64> {
 const MIRROR_MAX_BYTES: usize = 64 << 20;
 const MIRROR_MAX_PIECES: usize = 1024;
 
-/// Mirrors made, by what they show: runs of consecutive slices as (section
-/// address, first slice, slices), in title order. Each keeps the sections
-/// it was made of (weakly: a section address can be reused once freed) and
-/// its address. Mirrors are never unmapped: the GPU side keeps no-copy
-/// buffers over them for the process's life.
+/// Runs of consecutive slices as (section address, first slice, slices),
+/// in title order: what a mirror shows.
+type Runs = Vec<(usize, usize, usize)>;
+
+/// A mirror: its address and length, the sections it was made of (weakly:
+/// a section address can be reused once freed), and the lengths of the
+/// pieces it maps (to unmap it).
 struct Mirror {
     at: usize,
     len: usize,
     owners: Vec<std::sync::Weak<Section>>,
 }
 
-static MIRRORS: LazyLock<Mutex<HashMap<Vec<(usize, usize, usize)>, Mirror>>> = LazyLock::new(Default::default);
+/// Every mirror mapped, and which title ranges show what it shows. A
+/// mirror stays mapped until the GPU side, having retired every buffer
+/// over it, releases it ([`release_mirror`]); never before (a no-copy
+/// buffer over unmapped memory, or over memory mapped again there, is the
+/// class of mistake that panicked macOS on 2026-11-26).
+#[derive(Default)]
+struct Mirrors {
+    /// Mirrors new lookups get, by what they show.
+    by_runs: HashMap<Runs, Mirror>,
+    /// Every mapped mirror (in `by_runs` or not any more): what it shows
+    /// and its pieces' lengths.
+    mapped: HashMap<usize, (Runs, Vec<usize>)>,
+    /// Title ranges a mirror was given for: (first byte, mirror) → end.
+    titles: BTreeMap<(usize, usize), usize>,
+    /// How many title ranges in `titles` each mirror has.
+    title_count: HashMap<usize, usize>,
+    /// Mirrors whose last title range changed, for the GPU side (bounded:
+    /// nobody drains it while mirror eviction is off).
+    outdated: Vec<usize>,
+}
+
+/// The most outdated mirrors kept for the GPU side to drain.
+const OUTDATED_MOST: usize = 1 << 14;
+
+static MIRRORS: LazyLock<Mutex<Mirrors>> = LazyLock::new(Default::default);
+
+fn mirrors() -> MutexGuard<'static, Mirrors> {
+    MIRRORS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Mirrors {
+    fn outdate(&mut self, at: usize) {
+        if self.outdated.len() >= OUTDATED_MOST {
+            self.outdated.drain(..OUTDATED_MOST / 2);
+        }
+        self.outdated.push(at);
+    }
+
+    /// Notes that title range `[start, end)` resolved to mirror `at`.
+    fn shown_at(&mut self, start: usize, end: usize, at: usize) {
+        if self.titles.insert((start, at), end).is_none() {
+            *self.title_count.entry(at).or_default() += 1;
+        }
+    }
+
+    fn forget_titles(&mut self, at: usize) {
+        if self.title_count.remove(&at).is_some() {
+            self.titles.retain(|&(_, a), _| a != at);
+        }
+    }
+}
+
+/// A view at title address `base` went away (remapped or freed): the title
+/// ranges through it no longer show what their mirrors show. A mirror left
+/// with no title range is reported as outdated ([`outdated_mirrors`]).
+/// Takes [`MIRRORS`] only (called with the page table's lock held; the
+/// lock is never held while waiting for anything).
+fn mirror_title_changed(base: usize) {
+    let mut m = mirrors();
+    if m.titles.is_empty() {
+        return;
+    }
+    let hit: Vec<(usize, usize)> = m
+        .titles
+        .range((base.saturating_sub(MIRROR_MAX_BYTES), 0)..=(base, usize::MAX))
+        .filter(|&(_, &end)| end > base)
+        .map(|(&k, _)| k)
+        .collect();
+    for k in hit {
+        m.titles.remove(&k);
+        let at = k.1;
+        let left = m.title_count.get_mut(&at).map(|n| {
+            *n -= 1;
+            *n
+        });
+        if left == Some(0) {
+            m.title_count.remove(&at);
+            m.outdate(at);
+            MIRROR_COUNTS[5].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The mirrors no title range shows any more (since the last call), by
+/// address: the GPU side retires their buffers first and then releases them.
+pub fn outdated_mirrors(out: &mut Vec<u64>) {
+    let mut m = mirrors();
+    let outdated = std::mem::take(&mut m.outdated);
+    // Shown again since (the same pages, in the same order): not outdated.
+    out.extend(outdated.into_iter().filter(|at| !m.title_count.contains_key(at) && m.mapped.contains_key(at)).map(|at| at as u64));
+}
+
+/// Unmaps the mirror at `at` (its first byte): the GPU side has retired
+/// every buffer over it (out of its residency set, committed, released,
+/// with no GPU work in flight). False if no mirror starts there. Lookups
+/// for the same pages afterwards get a new mirror.
+pub fn release_mirror(at: u64) -> bool {
+    let Ok(at) = usize::try_from(at) else { return false };
+    let mut m = mirrors();
+    let Some((runs, pieces)) = m.mapped.remove(&at) else {
+        return false;
+    };
+    if m.by_runs.get(&runs).is_some_and(|x| x.at == at) {
+        m.by_runs.remove(&runs);
+    }
+    m.forget_titles(at);
+    drop(m);
+    unmap_mirror(at, &pieces);
+    let n = MIRROR_COUNTS[4].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::info!(n, at = format_args!("{at:#x}"), kb = pieces.iter().sum::<usize>() >> 10, live = mirrors().mapped.len(), "xmem: a mirror released");
+    }
+    true
+}
+
+/// Unmaps a mirror's pieces back to placeholders, then frees every
+/// placeholder of its reservation.
+fn unmap_mirror(base: usize, pieces: &[usize]) {
+    // SAFETY: our own mirror's views and placeholders, which nothing uses
+    // any more (the caller's contract).
+    unsafe {
+        let mut o = 0;
+        for &len in pieces {
+            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: (base + o) as *mut c_void }, MEM_PRESERVE_PLACEHOLDER);
+            o += len;
+        }
+        let mut o = 0;
+        for &len in pieces {
+            VirtualFree((base + o) as *mut c_void, 0, MEM_RELEASE);
+            o += len;
+        }
+    }
+}
+
+/// Mirror counters: made, refused at the cap, failed to map, reused (a
+/// lookup got an existing mirror), released, outdated; and how many are
+/// mapped now.
+pub fn mirror_counts() -> ([usize; 6], usize) {
+    (std::array::from_fn(|k| MIRROR_COUNTS[k].load(Ordering::Relaxed)), mirrors().mapped.len())
+}
 
 /// Mirrors at most (`VICTORY_XMEM_MIRRORS`, default 8192; 0: none, ranges
 /// across discontiguous views then get spans at title addresses as before).
@@ -545,8 +689,9 @@ fn mirror_cap() -> usize {
     *CAP
 }
 
-/// Mirrors made, refused at the cap, and failed to map (for the log).
-static MIRROR_COUNTS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// Mirrors made, refused at the cap, failed to map, reused, released and
+/// outdated (for the log; [`mirror_counts`]).
+static MIRROR_COUNTS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
 
 /// Where the bytes of title range `[va, va+len)` lie in a contiguous view
 /// of our own of the same physical pages, when the range runs through
@@ -610,18 +755,29 @@ pub fn physical_mirror(va: u64, len: u64) -> Option<(u64, u64, u64)> {
     if total > MIRROR_MAX_BYTES {
         return None;
     }
-    let mut mirrors = MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = mirrors.get(&runs) {
+    let covered_end = start + total;
+    let mut mirrors = mirrors();
+    if let Some(m) = mirrors.by_runs.get(&runs) {
         // The same sections still (an address can be a new section's).
         if m.owners.len() == owners.len()
             && m.owners.iter().zip(&owners).all(|(a, b)| a.ptr_eq(b) && a.strong_count() > 0)
         {
-            return Some(((m.at + (va - start)) as u64, m.at as u64, m.len as u64));
+            let (at, len) = (m.at, m.len);
+            mirrors.shown_at(start, covered_end, at);
+            MIRROR_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            return Some(((at + (va - start)) as u64, at as u64, len as u64));
         }
-        // Left mapped: a buffer may still be over it.
-        mirrors.remove(&runs);
+        // Left mapped (in `mapped`) until the GPU side releases it: a
+        // buffer may still be over it.
+        let stale = mirrors.by_runs.remove(&runs).map(|m| m.at);
+        if let Some(at) = stale
+            && mirrors.title_count.contains_key(&at)
+        {
+            mirrors.forget_titles(at);
+            mirrors.outdate(at);
+        }
     }
-    if mirrors.len() >= mirror_cap() {
+    if mirrors.by_runs.len() >= mirror_cap() {
         let n = MIRROR_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::warn!(n, cap = mirror_cap(), "xmem: a range across discontiguous views left at title addresses (mirror cap)");
@@ -640,7 +796,10 @@ pub fn physical_mirror(va: u64, len: u64) -> Option<(u64, u64, u64)> {
     if n <= 16 || n.is_power_of_two() {
         tracing::info!(n, at = format_args!("{at:#x}"), kb = total >> 10, pieces = runs.len(), "xmem: a mirror of discontiguous physical views");
     }
-    mirrors.insert(runs, Mirror { at, len: total, owners });
+    let pieces = runs.iter().map(|r| r.2 * PAGE).collect();
+    mirrors.mapped.insert(at, (runs.clone(), pieces));
+    mirrors.shown_at(start, covered_end, at);
+    mirrors.by_runs.insert(runs, Mirror { at, len: total, owners });
     Some(((at + (va - start)) as u64, at as u64, total as u64))
 }
 
@@ -728,6 +887,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     victory_gpu::set_physical_alias(physical_alias);
     victory_gpu::set_physical_mirror(physical_mirror);
+    victory_gpu::set_mirror_lifecycle(release_mirror, outdated_mirrors, mirror_counts);
     // SAFETY: checked non-null.
     let n = unsafe { *count };
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
@@ -1965,6 +2125,64 @@ mod tests {
         }, "the old mirror keeps the old pages");
         // A hole (title page 3 is not mapped): no mirror.
         assert_eq!(physical_mirror(at(2), 2 * PAGE as u64), None);
+        assert_eq!(XMemMapPhysicalPages(title, 3, std::ptr::null()), title);
+        assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
+    }
+
+    /// Mirrors have a life (mem-mirrors): a lookup of the same pages reuses
+    /// the mirror (counted); when the title remaps a page under the range,
+    /// the mirror is reported outdated once, and the GPU side, having
+    /// retired its buffers, releases it: unmapped, and the same pages later
+    /// get a new mirror. Releasing twice, or an unknown address, does
+    /// nothing.
+    #[test]
+    fn mirrors_are_reused_reported_outdated_and_released() {
+        let pages = allocate(6);
+        let title = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!title.is_null());
+        let at = |page: usize| title.wrapping_byte_add(page * PAGE) as u64;
+        assert_eq!(XMemMapPhysicalPages(title, 3, [pages[4], pages[1], pages[2]].as_ptr()), title);
+        for (k, fill) in [(0usize, 0x44u8), (1, 0x11), (2, 0x22)] {
+            // SAFETY: mapped read-write.
+            unsafe { std::ptr::write_bytes(at(k) as *mut u8, fill, PAGE) };
+        }
+        let (va, len) = (at(0) + 0x100, 2 * PAGE as u64);
+        let (before, _) = mirror_counts();
+        let (_, mirror, _) = physical_mirror(va, len).expect("a mirror");
+        assert_eq!(physical_mirror(va + 0x10, 0x100 + PAGE as u64).map(|m| m.1), Some(mirror));
+        let (after, _) = mirror_counts();
+        assert_eq!((after[0] - before[0], after[3] - before[3]), (1, 1), "made once, reused once");
+        let mut out = Vec::new();
+        outdated_mirrors(&mut out);
+        assert!(!out.contains(&mirror), "still shown");
+        // The title remaps its second page: the range no longer shows it.
+        assert_eq!(XMemMapPhysicalPages(at(1) as *mut c_void, 1, [pages[5]].as_ptr()), at(1) as *mut c_void);
+        let mut out = Vec::new();
+        outdated_mirrors(&mut out);
+        assert!(out.contains(&mirror), "outdated: {out:x?} {mirror:#x}");
+        let mut again = Vec::new();
+        outdated_mirrors(&mut again);
+        assert!(!again.contains(&mirror), "reported once");
+        let (now, _, _) = physical_mirror(va, len).expect("a new mirror");
+        assert_ne!(now - 0x100, mirror);
+        // Released by the GPU side: unmapped.
+        assert!(release_mirror(mirror));
+        assert!(!release_mirror(mirror), "once");
+        assert!(!release_mirror(0x1234_0000), "not a mirror");
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a plain query of our own process.
+        unsafe { VirtualQueryEx(GetCurrentProcess(), mirror as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        assert_ne!(info.State, MEM_COMMIT, "the mirror is unmapped");
+        // The old pages again: a new mirror (not the released one's entry).
+        assert_eq!(XMemMapPhysicalPages(at(1) as *mut c_void, 1, [pages[1]].as_ptr()), at(1) as *mut c_void);
+        let (third, _, _) = physical_mirror(va, len).expect("a mirror of the old pages again");
+        // SAFETY: a live mirror of mapped pages.
+        assert_eq!(unsafe { ((third - 0x100) as *const u8).add(PAGE).read() }, 0x11);
+        let (released, _) = mirror_counts();
+        assert_eq!(released[4] - before[4], 1);
+        let current = physical_mirror(va, len).unwrap().1;
+        assert!(release_mirror(current));
+        assert!(release_mirror(now - 0x100));
         assert_eq!(XMemMapPhysicalPages(title, 3, std::ptr::null()), title);
         assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
