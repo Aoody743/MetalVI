@@ -188,12 +188,16 @@ fn learned_indirect_dispatches_pack_within_the_guard() {
     let (planned, committed) = s.run(&ops);
     assert_eq!(planned, first);
     s.check(ops.len(), "learning round");
-    println!("learning round: {} chunks {planned:?}, {committed} command buffers", planned.len());
+    let times: Vec<u64> = s.timeline.stats().intervals.iter().rev().take(48).map(|i| (i.gpu_end - i.gpu_start) / 1000).collect();
+    println!("learning round: {} chunks {planned:?}, {committed} command buffers, GPU us {times:?}", planned.len());
     // Learned alone: estimates of at least 200 us, packed.
     let (est, packed) = work::cost(&ops[0]);
     assert!(packed && (g.min_ns..work::WINDOW_NS).contains(&est), "{est} {packed}");
+    let fenced = work::FENCED_BUFFERS.load(Ordering::Relaxed);
     let (planned, committed) = s.run(&ops);
     s.check(ops.len(), "packed round");
+    assert!(work::encoder_fence(), "on when every solo kind learns");
+    assert_eq!(work::FENCED_BUFFERS.load(Ordering::Relaxed) - fenced, planned.len() as u64, "every chunk's encoders fenced");
     println!("packed round: {} chunks {planned:?}, {committed} command buffers, estimate {est} ns", planned.len());
     assert!(planned.len() < first.len(), "learned ops share command buffers");
     assert_eq!(planned.iter().sum::<usize>(), ops.len());

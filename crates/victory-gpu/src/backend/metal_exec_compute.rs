@@ -479,6 +479,10 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
                 f();
             }
             let ops = &encoded_ops.0;
+            if work::encoder_fence() {
+                e.cb.serialize_encoders(victory_metal::events::Fence::new(e.device)?);
+                work::FENCED_BUFFERS.fetch_add(1, Ordering::Relaxed);
+            }
             let (cpu, offset) = e.ring.reserve(ring_bytes).ok_or_else(|| Error("ring slice too small for a chunk".into()))?;
             let mut ext = super::External {
                 cb: e.cb.clone(),

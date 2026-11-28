@@ -96,6 +96,11 @@ static SOLO_MAX_NS: std::sync::Mutex<Option<HashMap<usize, Solo>>> = std::sync::
 struct Solo {
     /// The longest GPU time seen alone in a command buffer.
     max_ns: u64,
+    /// The same without the first time (a first run carries one-time
+    /// costs: 6.3 ms for a 50 us dispatch in `pack_tests`), and how many
+    /// were seen. The guard learns from these.
+    warm_max_ns: u64,
+    samples: u32,
     /// Was in a packed command buffer that ran far over its estimate
     /// ([`Guard::overran`]): alone from then on.
     heavy: bool,
@@ -143,7 +148,9 @@ fn solo_learn() -> bool {
 /// bound what packing can add, without dropping or reordering anything (a
 /// command buffer is only cut earlier):
 ///
-/// * **estimate**: `safety` x the longest solo time, at least `min_ns`;
+/// * **estimate**: `safety` x the longest solo time (after the first: a
+///   first run carries one-time costs; alone until seen twice), at least
+///   `min_ns`;
 /// * **heavy**: an operation seen alone at `heavy_ns` or more runs alone
 ///   (it gains little from sharing: a command buffer costs ~0.25 ms);
 /// * **packed budget**: a command buffer holding a learned (packed)
@@ -197,12 +204,37 @@ impl Guard {
         if solo.heavy {
             WINDOW_NS
         } else if indirect && self.on {
-            if solo.max_ns >= self.heavy_ns { WINDOW_NS } else { solo.max_ns.saturating_mul(self.safety).max(self.min_ns) }
+            // Alone until seen twice; then from the times after the first.
+            let ns = solo.warm_max_ns;
+            if solo.samples < 2 || ns >= self.heavy_ns { WINDOW_NS } else { ns.saturating_mul(self.safety).max(self.min_ns) }
         } else {
             solo.max_ns.saturating_mul(2).max(100_000)
         }
     }
 }
+
+/// Whether the timeline's `run_batch` command buffers order their encoders
+/// by a fence (`victory_metal::CommandBuffer::serialize_encoders`):
+/// `VICTORY_METAL_ENCODER_FENCE=1` on, `0` off; unset: on when every solo
+/// kind learns (`VICTORY_METAL_INDIRECT_LEARN=1`). Metal does not order a
+/// command buffer's encoders over untracked memory unless both are compute
+/// passes (PACK-C measurements: render then compute, compute then render
+/// and render then render all ran out of order). Packed command buffers mix
+/// draws, clears, copies and dispatches; an indirect operation packed after
+/// a draw could read arguments not yet written. Before learning, every
+/// indirect operation began a command buffer of its own, after all earlier
+/// work completed.
+pub(super) fn encoder_fence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_METAL_ENCODER_FENCE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => learn_mode() == Learn::All,
+    })
+}
+
+/// Command buffers whose encoders were ordered by a fence.
+pub(super) static FENCED_BUFFERS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn guard() -> Guard {
     static GUARD: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
@@ -274,6 +306,10 @@ fn solo_learn_time(key: usize, ns: u64) {
     let mut map = SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry(key).or_default();
     e.max_ns = e.max_ns.max(ns);
+    if e.samples > 0 {
+        e.warm_max_ns = e.warm_max_ns.max(ns);
+    }
+    e.samples = e.samples.saturating_add(1);
 }
 
 /// Tests: makes `op` heavy as an overrun would.
@@ -657,14 +693,14 @@ fn pack_guard_switches_parse_with_bounds() {
 #[test]
 fn guarded_indirect_estimates_and_heavy_operations() {
     let g = Guard::DEFAULT;
-    let solo = |max_ns| Solo { max_ns, heavy: false };
+    let solo = |max_ns| Solo { max_ns, warm_max_ns: max_ns, samples: 2, heavy: false };
     // Four times the longest solo time, at least 200 us.
     assert_eq!(g.estimate(solo(30_000), true), 200_000);
     assert_eq!(g.estimate(solo(300_000), true), 1_200_000);
     // Seen alone at 2 ms or more: heavy, alone (the whole window).
     assert_eq!(g.estimate(solo(1_999_999), true), 7_999_996);
     assert_eq!(g.estimate(solo(2_000_000), true), WINDOW_NS);
-    assert_eq!(g.estimate(Solo { max_ns: 10_000, heavy: true }, true), WINDOW_NS);
+    assert_eq!(g.estimate(Solo { heavy: true, ..solo(10_000) }, true), WINDOW_NS);
     // Fixed-cost kinds keep twice the longest, at least 100 us, and no heavy rule.
     assert_eq!(g.estimate(solo(30_000), false), 100_000);
     assert_eq!(g.estimate(solo(5_000_000), false), 10_000_000);
@@ -672,10 +708,14 @@ fn guarded_indirect_estimates_and_heavy_operations() {
     let off = Guard { on: false, ..g };
     assert_eq!(off.estimate(solo(30_000), true), 100_000);
     assert_eq!(off.estimate(solo(5_000_000), true), 10_000_000);
-    assert_eq!(off.estimate(Solo { max_ns: 10_000, heavy: true }, true), WINDOW_NS);
+    assert_eq!(off.estimate(Solo { heavy: true, ..solo(10_000) }, true), WINDOW_NS);
     // Learned keys and heavy marks.
     const KEY: usize = 0x5_0000_0000_0008;
     assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "unseen: alone");
+    // The first time (one-time costs) is not learned from: alone until seen twice.
+    solo_learn_time(KEY, 6_300_000);
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "seen once");
+    assert_eq!(solo_estimate_with(KEY, false, g), 12_600_000, "unguarded kinds learn from the first");
     solo_learn_time(KEY, 50_000);
     assert_eq!(solo_estimate_with(KEY, true, g), 200_000);
     assert!(make_heavy(KEY));

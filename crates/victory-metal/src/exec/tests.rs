@@ -1520,3 +1520,107 @@ kernel void late(device uint *o [[buffer(0)]], constant uint &r [[buffer(1)]], u
     }
     println!("ENCODER ORDER one command buffer: compute->render stale {}/30, render->render stale {}/30", stale[0], stale[1]);
 }
+
+/// `CommandBuffer::serialize_encoders`: with the serial fence the same
+/// encoder orders run in order (render then compute, compute then render,
+/// render then render), and a blit fill then a compute copy.
+#[test]
+#[ignore = "requires Metal"]
+fn serialized_encoders_run_in_order() {
+    use crate::render::{PassColor, Render, RenderPass};
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let src = format!("#include <metal_stdlib>
+using namespace metal;
+struct V {{ float4 p [[position]]; }};
+vertex V vs(uint id [[vertex_id]]) {{ V v; float2 uv = float2((id << 1) & 2, id & 2); v.p = float4(uv * 2.0 - 1.0, 0, 1); return v; }}
+fragment float4 sum(V in [[stage_in]], device atomic_uint *p [[buffer(0)]]) {{
+  uint v = uint(in.p.x) * 7u + uint(in.p.y);
+  for (uint i = 0; i < 20000u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  atomic_fetch_add_explicit(&p[0], 1u, memory_order_relaxed);
+  return float4(float(v & 255u) / 255.0, 0, 0, 1);
+}}
+fragment float4 copy(V in [[stage_in]], device uint *p [[buffer(0)]]) {{ p[1] = p[0]; return float4(1); }}
+kernel void copy0(device uint *o [[buffer(0)]]) {{ o[1] = o[0]; }}
+kernel void late(device uint *o [[buffer(0)]], constant uint &r [[buffer(1)]], uint t [[thread_position_in_grid]]) {{
+  uint v = r + t;
+  for (uint i = 0; i < {}u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  o[64 + t] = v;
+  if (t == 0) {{ o[0] = r; }}
+}}", spin.iterations);
+    let lib = g.device.library_msl(&src).unwrap();
+    let fmt = crate::sys::WMTPixelFormat::WMTPixelFormatRGBA8Unorm;
+    let sum = g.device.render_pipeline(&lib, "vs", &lib, "sum", fmt, 1).unwrap();
+    let rcopy = g.device.render_pipeline(&lib, "vs", &lib, "copy", fmt, 1).unwrap();
+    let ccopy = g.device.compute_pipeline_from_library(&lib, "copy0").unwrap();
+    let late = g.device.compute_pipeline_from_library(&lib, "late").unwrap();
+    let texture = |side: u32| g.device.new_texture(&crate::texture::TextureDescriptor {
+        pixel_format: fmt, width: side, height: side, usage: crate::sys::WMTTextureUsage(4 | 1), options: crate::sys::WMTResourceOptions(0x20), ..Default::default()
+    }).unwrap();
+    let (big, one) = (texture(128), texture(1));
+    fn pass(t: &crate::texture::Texture, side: u32) -> RenderPass<'_> {
+        let mut p = RenderPass { width: side, height: side, samples: 1, array_length: 1, ..Default::default() };
+        p.colors[0] = Some(PassColor { texture: t, level: 0, slice: 0, load: crate::sys::WMTLoadAction::WMTLoadActionClear, store: crate::sys::WMTStoreAction::WMTStoreActionStore, clear: [0.0; 4] });
+        p
+    }
+    let draw = || Render::Draw { primitive_type: crate::sys::WMTPrimitiveType::WMTPrimitiveTypeTriangle, vertex_start: 0, vertex_count: 3, instance_count: 1, base_instance: 0 };
+    let render_sum = |cb: &CommandBuffer| cb.render_pass_with(&pass(&big, 128), &[Render::Pipeline { pipeline: &sum }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+    let render_copy = |cb: &CommandBuffer| cb.render_pass_with(&pass(&one, 1), &[Render::Pipeline { pipeline: &rcopy }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+    let compute_copy = |cb: &CommandBuffer| cb.compute(&[
+        crate::Compute::Pipeline { pipeline: &ccopy, threads_per_group: [1, 1, 1] },
+        crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+        crate::Compute::Dispatch { groups: [1, 1, 1] },
+    ]).unwrap();
+    let queue = g.device.new_queue(4).unwrap();
+    let mut stale = [0u32; 4];
+    for round in 1..=20u32 {
+        let fresh = || {
+            let cb = queue.command_buffer().unwrap();
+            cb.serialize_encoders(crate::events::Fence::new(&g.device).unwrap());
+            g.set(0, 0);
+            g.set(1, 0);
+            cb
+        };
+        let finish = |cb: CommandBuffer, want: u32, k: usize, stale: &mut [u32; 4]| {
+            cb.commit();
+            cb.wait().unwrap();
+            assert_eq!(g.get(0), want, "order {k}");
+            stale[k] += u32::from(g.get(1) != want);
+        };
+        // Render, then compute.
+        let cb = fresh();
+        render_sum(&cb);
+        compute_copy(&cb);
+        finish(cb, 128 * 128, 0, &mut stale);
+        // Compute, then render.
+        let cb = fresh();
+        let r = round.to_le_bytes();
+        cb.compute(&[
+            crate::Compute::Pipeline { pipeline: &late, threads_per_group: [SPIN_THREADS, 1, 1] },
+            crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+            crate::Compute::Bytes { bytes: &r, index: 1 },
+            crate::Compute::Dispatch { groups: [1, 1, 1] },
+        ]).unwrap();
+        render_copy(&cb);
+        finish(cb, round, 1, &mut stale);
+        // Render, then render.
+        let cb = fresh();
+        render_sum(&cb);
+        render_copy(&cb);
+        finish(cb, 128 * 128, 2, &mut stale);
+        // Render (spinning, on word 2), blit fill of word 0, compute copy.
+        let cb = fresh();
+        render_sum(&cb);
+        {
+            let mut blit = cb.blit_encoder().unwrap();
+            blit.fill_buffer(&g.buf, 0, 4, (round & 0x7f) as u8);
+            blit.finish();
+        }
+        compute_copy(&cb);
+        let want = u32::from_le_bytes([(round & 0x7f) as u8; 4]);
+        finish(cb, want, 3, &mut stale);
+    }
+    println!("SERIALIZED encoders: stale render->compute {}, compute->render {}, render->render {}, render->blit->compute {} (of 20 each)", stale[0], stale[1], stale[2], stale[3]);
+    assert_eq!(stale, [0; 4]);
+}
