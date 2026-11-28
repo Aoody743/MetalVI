@@ -613,6 +613,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             crate::backend::metal_exec::execute(this as usize, queue(this).kind, lists);
             return;
         }
+        // The frame split's per-queue counts (Metal ops are counted on the
+        // timeline path only: here they are gathered later, per part).
+        if !this.is_null() {
+            crate::backend::metal_split::executed(this as usize, queue(this).kind, lists.len(), 0);
+        }
         if cuts() && !this.is_null() {
             submit_cut(this, lists);
             return;
@@ -638,9 +643,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             }
         }
         let ops = metal_ops(lists);
-        if !this.is_null() {
-            crate::backend::metal_split::executed(this as usize, queue(this).kind, lists.len(), ops.commands.len());
-        }
         let mut pending = Some(ops);
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
