@@ -385,6 +385,10 @@ struct Slot {
     /// The title's descriptor words the entry was resolved from: a slot
     /// whose words differ at use was written without the hook.
     words: Words,
+    /// A texture view's entry: stale once any title memory is remapped
+    /// after `epoch` (see [`Prep::tex_epoch`]).
+    texture: bool,
+    epoch: u32,
 }
 
 /// The first 16 bytes of a title descriptor slot (the record words, see
@@ -447,6 +451,12 @@ struct Prep {
     huge: HashSet<Key>,
     resources: HashMap<usize, HashSet<Key>>,
     textures: HashSet<Key>,
+    /// Bumped by every remap: texture slots resolved before it are stale
+    /// (any remap, conservatively). Checked at use instead of walking
+    /// every texture slot at every remap (in game, hundreds of thousands
+    /// of remaps against tens of thousands of texture slots: seconds a
+    /// frame).
+    tex_epoch: u32,
 }
 
 static PREP: Mutex<Option<Prep>> = Mutex::new(None);
@@ -558,11 +568,18 @@ impl Prep {
         }
     }
 
+    /// A slot's state, counting a texture slot resolved before the last
+    /// remap as stale.
+    fn state_of(&self, key: Key) -> Option<State> {
+        let s = self.heaps.get(&key.0)?.slots.get(key.1 as usize)?;
+        Some(if s.state == State::Clean && s.texture && s.epoch != self.tex_epoch { State::Stale } else { s.state })
+    }
+
     fn remapped(&mut self, at: u64, len: u64) {
         let end = at.saturating_add(len);
         let Some(range) = granules(at, end) else { return };
-        let mut hit: Vec<Key> = self.textures.iter().copied().collect();
-        hit.extend(self.huge.iter().copied());
+        self.tex_epoch = self.tex_epoch.wrapping_add(1);
+        let mut hit: Vec<Key> = self.huge.iter().copied().collect();
         for g in range {
             if let Some(set) = self.granules.get(&g) {
                 hit.extend(set.iter().copied());
@@ -573,8 +590,8 @@ impl Prep {
         for key in hit {
             let overlaps = match self.heaps.get(&key.0).and_then(|h| h.deps.get(&key.1)) {
                 Some(Dep::Range { start, end: e, .. }) => *start < end && at < *e,
-                Some(Dep::Texture { .. }) => true,
-                None => false,
+                // (Through `tex_epoch`.)
+                Some(Dep::Texture { .. }) | None => false,
             };
             if overlaps {
                 self.invalidate(key);
@@ -600,7 +617,8 @@ impl Prep {
 
     /// Takes a resolve done at `seq` into slot `key`: written into our heap
     /// and marked, unless the slot was written or invalidated meanwhile.
-    fn commit(&mut self, key: Key, seq: u32, r: &Resolved) -> bool {
+    /// `epoch`: [`Prep::tex_epoch`] when `seq` was read.
+    fn commit(&mut self, key: Key, (seq, epoch): (u32, u32), r: &Resolved) -> bool {
         let Some(h) = self.heaps.get_mut(&key.0) else { return false };
         let Some(gpu) = h.gpu.as_ref() else { return false };
         let Some(slot) = h.slots.get_mut(key.1 as usize) else { return false };
@@ -615,6 +633,8 @@ impl Prep {
         }
         slot.state = if r.missing.is_none() { State::Clean } else { State::Missing };
         slot.words = r.words;
+        slot.texture = matches!(r.dep, Some(Dep::Texture { .. }));
+        slot.epoch = epoch;
         h.pending.remove(&key.1);
         self.set_dep(key, r.dep);
         true
@@ -634,7 +654,7 @@ pub(crate) fn written(heap: usize, index: u32, handle: u64) {
         let slot = h.slots.get_mut(index as usize)?;
         slot.seq = slot.seq.wrapping_add(1);
         slot.state = State::Pending;
-        let seq = slot.seq;
+        let seq = (slot.seq, p.tex_epoch);
         h.pending.insert(index);
         Some((seq, ready))
     });
@@ -840,20 +860,21 @@ fn flush(m: &MetalBackend, key: usize) {
     const BATCH: usize = 4096;
     let title = crate::descriptor::heap(key as This);
     loop {
-        let batch: Vec<(u32, u32)> = with(|p| {
+        let batch: Vec<(u32, (u32, u32))> = with(|p| {
+            let epoch = p.tex_epoch;
             let Some(h) = p.heaps.get_mut(&key) else { return Vec::new() };
             let take: Vec<u32> = h.pending.iter().copied().take(BATCH).collect();
             take.into_iter()
                 .filter_map(|i| {
                     h.pending.remove(&i);
-                    h.slots.get(i as usize).map(|s| (i, s.seq))
+                    h.slots.get(i as usize).map(|s| (i, (s.seq, epoch)))
                 })
                 .collect()
         });
         if batch.is_empty() {
             return;
         }
-        let resolved: Vec<(u32, u32, Resolved)> = batch
+        let resolved: Vec<(u32, (u32, u32), Resolved)> = batch
             .into_iter()
             .filter_map(|(i, seq)| Some((i, seq, resolve(m, title.handle(i)?))))
             .collect();
@@ -874,12 +895,17 @@ fn use_slot(m: &MetalBackend, key: Key, handle: u64) -> Option<Missing> {
     for _ in 0..2 {
         let now = words_at(handle);
         let seq = with(|p| {
+            let state = p.state_of(key)?;
             let s = p.heaps.get(&key.0)?.slots.get(key.1 as usize)?;
-            if s.state == State::Clean && s.words != now {
+            let seq = Some((s.seq, p.tex_epoch));
+            if state == State::Clean && s.words != now {
                 bump(Stat::Unhooked);
-                return Some(s.seq);
+                return seq;
             }
-            (s.state != State::Clean).then_some(s.seq)
+            if state == State::Stale && s.state == State::Clean {
+                bump(Stat::Invalidated);
+            }
+            (state != State::Clean).then_some(seq).flatten()
         });
         let Some(seq) = seq else {
             bump(Stat::Hits);
@@ -1216,7 +1242,7 @@ fn our_slot(key: Key) -> Option<(DescriptorEntry, Option<[u32; 3]>, State)> {
     with(|p| {
         let h = p.heaps.get(&key.0)?;
         let (e, s) = read_entry(h.gpu.as_ref()?, key.1)?;
-        Some((e, s, h.slots.get(key.1 as usize)?.state))
+        Some((e, s, p.state_of(key)?))
     })
 }
 

@@ -25,13 +25,17 @@ fn bare_heap(count: u32) -> HeapState {
 }
 
 fn clean(p: &mut Prep, key: Key, dep: Dep) {
+    let epoch = p.tex_epoch;
     let h = p.heaps.get_mut(&key.0).unwrap();
-    h.slots[key.1 as usize].state = State::Clean;
+    let s = &mut h.slots[key.1 as usize];
+    s.state = State::Clean;
+    s.texture = matches!(dep, Dep::Texture { .. });
+    s.epoch = epoch;
     p.set_dep(key, Some(dep));
 }
 
 fn state(p: &Prep, key: Key) -> State {
-    p.heaps[&key.0].slots[key.1 as usize].state
+    p.state_of(key).unwrap()
 }
 
 #[test]
