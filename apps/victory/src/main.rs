@@ -5,6 +5,9 @@
 
 mod census;
 mod inspect;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+mod native_run;
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 mod run;
 mod shader;
 // The host D3D12/DXIL shader tools; the native macOS host has none yet.
@@ -198,8 +201,16 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
-            title_args: _,
-        } => run::run(&exe, unimplemented, strict, execute, console),
+            title_args,
+        } => {
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            return native_run::run(&exe, unimplemented, strict, execute, console, &title_args);
+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+            {
+                let _ = title_args;
+                run::run(&exe, unimplemented, strict, execute, console)
+            }
+        }
         Command::Config => show_config(),
     }
 }
