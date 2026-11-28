@@ -359,6 +359,8 @@ fn write_epoch(pkg: &Package, file: &mut std::fs::File, epoch: u32) -> Result<us
 pub(crate) struct Options {
     /// Only runs `a..b` go to the GPU (memory and heaps still follow every run).
     pub(crate) runs: Option<(u32, u32)>,
+    /// F7: stop, step and watch ([`super::inspect`]).
+    pub(crate) inspect: super::inspect::Inspect,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -378,6 +380,8 @@ pub(crate) struct Report {
     pub(crate) heap_capacity_mismatches: u32,
     pub(crate) pages_written: u64,
     pub(crate) failed_run: Option<u32>,
+    /// The op (package numbering) the replay stopped after (`Inspect::stop_after`).
+    pub(crate) stopped_after: Option<u64>,
     pub(crate) graphics_built: u32,
     pub(crate) graphics_errors: Vec<String>,
     pub(crate) textures_made: u32,
@@ -995,7 +999,15 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
         m.heaps.lock().unwrap_or_else(|e| e.into_inner()).insert(HEAP_KEY + def.id as usize, h);
     }
     let mut file = std::fs::File::open(pkg.dir.join("memory.bin")).map_err(|e| format!("memory.bin: {e}"))?;
-    for (run, ops) in &pkg.runs {
+    let inspect = &opts.inspect;
+    let mut watcher = Watcher::new(pkg, inspect);
+    let mut number = 0u64;
+    'runs: for (run, ops) in &pkg.runs {
+        let first = number;
+        number += ops.len() as u64;
+        if inspect.stop_after.is_some_and(|s| s < first) {
+            break;
+        }
         r.report.pages_written += write_epoch(pkg, &mut file, *run)? as u64;
         for v in pkg.texture_versions.iter().filter(|v| v.epoch == *run) {
             let (Some(f), Some(def), Some(t)) = (texture_file.as_mut(), pkg.texture_defs.get(v.id as usize), r.textures.get(&v.id)) else { continue };
@@ -1010,15 +1022,105 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
         if opts.runs.is_some_and(|(a, b)| *run < a || *run >= b) {
             continue;
         }
-        let ops: Vec<Arc<MetalOp>> = ops.iter().filter_map(|op| r.op(op, &pipelines, &graphics)).map(Arc::new).collect();
-        r.report.ops_run += ops.len() as u64;
+        // The run's uploads are not an op's doing.
+        watcher.refresh(m, &r);
+        let numbered: Vec<(u64, &POp)> = ops.iter().enumerate().map(|(i, op)| (first + i as u64, op)).collect();
+        let (steps, stopped) = super::inspect::steps(numbered, inspect);
         r.report.runs += 1;
-        if !m.run(&ops) {
-            r.report.failed_run = Some(*run);
+        for step in steps {
+            if let [(n, _)] = step.as_slice() && inspect.alone(*n) {
+                // Before the GPU sees it: a validation abort names its op.
+                println!("step: op #{n} (run {run} op {})", n - first);
+            }
+            let ops: Vec<Arc<MetalOp>> = step.iter().filter_map(|(_, op)| r.op(op, &pipelines, &graphics)).map(Arc::new).collect();
+            r.report.ops_run += ops.len() as u64;
+            if !ops.is_empty() && !m.run(&ops) {
+                r.report.failed_run = Some(*run);
+                break 'runs;
+            }
+            if let (Some(a), Some(b)) = (step.first(), step.last()) {
+                watcher.check(m, &r, *run, (a.0, b.0), first);
+            }
+        }
+        if stopped {
+            r.report.stopped_after = inspect.stop_after;
             break;
         }
     }
     Ok(r.report)
+}
+
+/// `VICTORY_FRAMEPKG_WATCH` / `_WATCH_MEM` ([`super::inspect`]): the last
+/// seen hash of each watched texture and memory range.
+struct Watcher {
+    textures: Vec<u32>,
+    memory: Vec<(u64, u64)>,
+    seen: HashMap<(bool, u64), [u8; 32]>,
+}
+
+impl Watcher {
+    fn new(pkg: &Package, inspect: &super::inspect::Inspect) -> Self {
+        use super::inspect::Watch;
+        let mut textures = match &inspect.watch {
+            Watch::None => Vec::new(),
+            Watch::Ids(ids) => ids.clone(),
+            Watch::Written => pkg.texture_reference.iter().map(|v| v.id).collect(),
+        };
+        textures.sort_unstable();
+        textures.dedup();
+        Self { textures, memory: inspect.watch_mem.clone(), seen: HashMap::new() }
+    }
+
+    /// The watched contents now: (key, bytes) per texture and range.
+    fn read(&self, m: &MetalBackend, r: &Replayer<'_>) -> Vec<((bool, u64), Vec<u8>)> {
+        let mut out = Vec::new();
+        for &id in &self.textures {
+            let (Some(def), Some(t)) = (r.pkg.texture_defs.get(id as usize), r.textures.get(&id)) else { continue };
+            if let Some(bytes) = draw::read_texture(m, &t.texture, def) {
+                out.push(((true, u64::from(id)), bytes));
+            }
+        }
+        for &(va, n) in &self.memory {
+            if r.placed(va) && r.placed(va + n - 1) {
+                // SAFETY: placed by `place`; every run was waited for.
+                out.push(((false, va), unsafe { std::slice::from_raw_parts(va as *const u8, n as usize) }.to_vec()));
+            }
+        }
+        out
+    }
+
+    fn refresh(&mut self, m: &MetalBackend, r: &Replayer<'_>) {
+        if self.textures.is_empty() && self.memory.is_empty() {
+            return;
+        }
+        for (key, bytes) in self.read(m, r) {
+            self.seen.insert(key, *blake3::hash(&bytes).as_bytes());
+        }
+    }
+
+    /// Prints what changed in the step of ops `a..=b` of `run` (the run's
+    /// first op is `first`).
+    fn check(&mut self, m: &MetalBackend, r: &Replayer<'_>, run: u32, (a, b): (u64, u64), first: u64) {
+        if self.textures.is_empty() && self.memory.is_empty() {
+            return;
+        }
+        for (key, bytes) in self.read(m, r) {
+            let hash = *blake3::hash(&bytes).as_bytes();
+            if self.seen.insert(key, hash) == Some(hash) {
+                continue;
+            }
+            let at = if a == b { format!("op #{a} (run {run} op {})", a - first) } else { format!("ops #{a}..=#{b} (run {run})") };
+            match key {
+                (true, id) => {
+                    let def = &r.pkg.texture_defs[id as usize];
+                    let stats = super::inspect::stats(def.pixel, def.width, def.height, &bytes)
+                        .map_or_else(|| "(format not decoded)".to_owned(), |s| s.to_string());
+                    println!("watch: {at} changed texture {id} (format {} {}x{}): {stats}", def.pixel, def.width, def.height);
+                }
+                (false, va) => println!("watch: {at} changed memory {va:#x}: {}", super::inspect::words(&bytes, 16)),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1084,9 +1186,9 @@ pub(crate) fn compare_textures(m: &MetalBackend, pkg: &Package) -> Result<Compar
 /// Writes the replayed contents of every reference texture into
 /// `<package>/replay/textures.{idx,bin}` (the reference's record format and
 /// layout). Returns how many were written.
-pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package) -> Result<usize, String> {
+pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package, out: Option<&Path>) -> Result<usize, String> {
     use std::io::Write;
-    let dir = pkg.dir.join("replay");
+    let dir = out.map_or_else(|| pkg.dir.join("replay"), Path::to_path_buf);
     crate::make_dir(&dir).map_err(|e| e.to_string())?;
     let mut bin = std::io::BufWriter::new(std::fs::File::create(dir.join("textures.bin")).map_err(|e| e.to_string())?);
     let mut idx = Vec::new();
@@ -1106,5 +1208,23 @@ pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package) -> Result<usize, St
     }
     bin.flush().map_err(|e| e.to_string())?;
     std::fs::write(dir.join("textures.idx"), idx).map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Writes the reference pages as the replay left them into
+/// `<dir>/memory.bin`, one after the other in `reference/memory.idx` order
+/// (that index gives each page's address and length). Returns the bytes.
+pub(crate) fn dump_reference_memory(pkg: &Package, dir: &Path) -> Result<u64, String> {
+    use std::io::Write;
+    crate::make_dir(dir).map_err(|e| e.to_string())?;
+    let mut bin = std::io::BufWriter::new(std::fs::File::create(dir.join("memory.bin")).map_err(|e| e.to_string())?);
+    let mut n = 0u64;
+    for m in &pkg.reference {
+        // SAFETY: placed by `place`; the GPU is done (every run was waited for).
+        let got = unsafe { std::slice::from_raw_parts(m.va as *const u8, m.len as usize) };
+        bin.write_all(got).map_err(|e| e.to_string())?;
+        n += u64::from(m.len);
+    }
+    bin.flush().map_err(|e| e.to_string())?;
     Ok(n)
 }

@@ -470,21 +470,41 @@ fn replay_package() {
         let (a, b) = v.split_once("..")?;
         Some((a.parse().ok()?, b.parse().ok()?))
     });
+    super::inspect::install_log();
+    let inspect = super::inspect::Inspect::from_env();
+    println!("inspect: {inspect:?}");
     let _pool = victory_metal::Pool::new();
     let pkg = Package::open(std::path::Path::new(&dir)).unwrap();
     println!("package: {} runs, {} pipelines, {} memory pages, {} reference pages", pkg.runs.len(), pkg.pipelines.len(), pkg.memory.len(), pkg.reference.len());
-    // The ops, with the textures each reads and writes.
+    // The ops (`#n`: the numbering of `VICTORY_FRAMEPKG_STOP_AFTER` and
+    // `_STEP`), with the textures each reads and writes.
+    let compute: std::collections::HashMap<u32, &str> = pkg.pipelines.iter().map(|p| (p.id, p.name.as_str())).collect();
+    let graphics: std::collections::HashMap<u32, &str> = pkg.graphics.iter().map(|g| (g.id, g.name.as_str())).collect();
+    let mut number = 0u64;
     for (run, ops) in &pkg.runs {
         for (i, op) in ops.iter().enumerate() {
             let (mut reads, mut writes) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
             draw::op_textures(op, &mut reads, &mut writes);
             let what = match op {
-                POp::Draw(d) => format!("draw pipeline {} {:?}", d.pipeline, std::mem::discriminant(&d.kind)),
-                POp::Dispatch { c, groups, .. } => format!("dispatch pipeline {} groups {groups:?}", c.pipeline),
+                POp::Draw(d) => {
+                    let kind = match &d.kind {
+                        draw::PDrawKind::Indirect { max, stride, .. } => format!("indirect max {max} stride {stride}"),
+                        draw::PDrawKind::Mesh { groups } => format!("mesh {groups:?}"),
+                        draw::PDrawKind::Vertices { count, instances, .. } => format!("vertices {count}x{instances}"),
+                        draw::PDrawKind::Indexed { count, instances, .. } => format!("indexed {count}x{instances}"),
+                        k => format!("{:?}", std::mem::discriminant(k)),
+                    };
+                    format!("draw {} {} {kind} {}x{}", d.pipeline, graphics.get(&d.pipeline).unwrap_or(&"?"), d.targets.width, d.targets.height)
+                }
+                POp::Dispatch { c, groups, .. } => format!("dispatch {} {} groups {groups:?}", c.pipeline, compute.get(&c.pipeline).unwrap_or(&"?")),
+                POp::DispatchIndirect { c, max, stride, records_va, count_va, group_base_at, .. } => format!(
+                    "dispatch indirect {} {} max {max} stride {stride} records {records_va:#x} count {count_va:x?} base {group_base_at:x?}",
+                    c.pipeline, compute.get(&c.pipeline).unwrap_or(&"?")),
                 POp::Unsupported { kind } => format!("unsupported kind {kind}"),
                 op => format!("kind {}", op.kind()),
             };
-            println!("  run {run} op {i}: {what} textures {reads:?} written {writes:?}");
+            println!("  #{number} run {run} op {i}: {what} textures {reads:?} written {writes:?}");
+            number += 1;
         }
     }
     // The memory goes in before the backend exists: its own allocations
@@ -493,7 +513,8 @@ fn replay_package() {
         panic!("{e}");
     }
     let backend = MetalBackend::new().unwrap();
-    let report = replay::replay(&backend, &pkg, &Options { runs }).unwrap();
+    let out = inspect.out.clone();
+    let report = replay::replay(&backend, &pkg, &Options { runs, inspect }).unwrap();
     println!("replay: {report:#?}");
     let cmp = replay::compare_reference(&pkg).unwrap();
     println!("compare: {} pages, {} identical, {} differ", cmp.pages, cmp.identical, cmp.differing.len());
@@ -508,9 +529,15 @@ fn replay_package() {
             def.map(|d| d.key), def.map(|d| d.pixel), def.map_or(0, |d| d.width), def.map_or(0, |d| d.height));
     }
     // The replayed textures, laid out as the reference, for offline comparison.
-    match replay::dump_textures(&backend, &pkg) {
-        Ok(n) => println!("replayed textures written: {n} (replay/textures.*)"),
+    match replay::dump_textures(&backend, &pkg, out.as_deref()) {
+        Ok(n) => println!("replayed textures written: {n} ({})", out.as_ref().map_or_else(|| "replay/textures.*".into(), |o| o.display().to_string())),
         Err(e) => println!("replayed textures not written: {e}"),
+    }
+    if let Some(out) = &out {
+        match replay::dump_reference_memory(&pkg, out) {
+            Ok(n) => println!("reference pages as replayed: {n} bytes (memory.bin, in reference/memory.idx order)"),
+            Err(e) => println!("reference pages not written: {e}"),
+        }
     }
     assert_eq!(report.failed_run, None);
 }

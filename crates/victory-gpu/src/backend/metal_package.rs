@@ -43,6 +43,9 @@ pub(crate) mod replay;
 #[path = "metal_package_draw.rs"]
 pub(crate) mod draw;
 
+#[path = "metal_package_inspect.rs"]
+pub(crate) mod inspect;
+
 #[cfg(test)]
 #[path = "metal_package_tests.rs"]
 mod tests;
