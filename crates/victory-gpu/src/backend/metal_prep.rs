@@ -667,7 +667,9 @@ fn dep_of(view: &View) -> Option<Dep> {
 }
 
 fn resolve(m: &MetalBackend, handle: u64) -> Resolved {
-    let (entry, stride, missing, view) = m.resolve_view(handle);
+    // This layer's heap keeps the entry beyond any one op (mem-mirrors:
+    // a mirror span handed out here is held for good).
+    let (entry, stride, missing, view) = crate::backend::metal_mirrors::forever(|| m.resolve_view(handle));
     Resolved { entry, stride, missing, dep: view.as_ref().and_then(dep_of) }
 }
 
@@ -687,7 +689,8 @@ fn resolve_resident(handle: u64) -> Option<Resolved> {
         DescriptorEntry::NULL
     } else {
         let chunks = m.chunks.try_lock().ok()?;
-        let (buffer, offset) = chunks.resident_window(va, window.bytes)?;
+        // Kept in this layer's heap (mem-mirrors: held for good).
+        let (buffer, offset) = crate::backend::metal_mirrors::forever(|| chunks.resident_window(va, window.bytes))?;
         DescriptorEntry::buffer(buffer.gpu_address + offset, window.bytes)
     };
     let stride = (crate::descriptor::host::view_stride_word(&view), crate::descriptor::host::view_address_word(&view));
