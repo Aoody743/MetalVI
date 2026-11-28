@@ -96,6 +96,7 @@ fn backend_with_hooks() -> &'static MetalBackend {
     // SAFETY: set before any thread of this test reads the environment.
     unsafe {
         std::env::set_var("VICTORY_METAL_MIRROR_EVICT", "1");
+        std::env::set_var("VICTORY_METAL_BATCH_WIRING", "1");
         std::env::set_var("VICTORY_METAL_SLOW_COMMIT_MS", "0");
         std::env::set_var("VICTORY_METAL_MIRROR_IDLE_FRAMES", "1");
     }

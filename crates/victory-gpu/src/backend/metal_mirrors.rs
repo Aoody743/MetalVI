@@ -10,7 +10,8 @@
 //!   heap slot it was resolved into (until the slot is written again), and
 //!   anything else for good. `VICTORY_METAL_MIRROR_BUDGET_MB` (default
 //!   1024), `VICTORY_METAL_MIRROR_IDLE_FRAMES` (default 32).
-//! - **Batched wiring** (`VICTORY_METAL_BATCH_WIRING=0` turns it off): spans
+//! - **Batched wiring** (`VICTORY_METAL_BATCH_WIRING=1`, off by default:
+//!   nothing new in residency/wiring is on before a game run confirms it): spans
 //!   at a home nobody remaps (alias or mirror) made while recording are
 //!   committed once at the next batch's residency commit, not one commit
 //!   per span. Spans made while a batch encodes commit at once, as before.
@@ -38,7 +39,7 @@ pub(crate) fn evict_on() -> bool {
 
 pub(crate) fn batch_wiring_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_BATCH_WIRING").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_BATCH_WIRING").as_deref() == Ok("1"))
 }
 
 pub(crate) fn policy() -> Policy {

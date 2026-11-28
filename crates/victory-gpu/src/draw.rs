@@ -39,17 +39,17 @@ pub(crate) enum Root {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct VertexView {
-    address: u64,
-    size: u32,
-    stride: u32,
+    pub(crate) address: u64,
+    pub(crate) size: u32,
+    pub(crate) stride: u32,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct IndexView {
-    address: u64,
-    size: u32,
-    format: u32,
+    pub(crate) address: u64,
+    pub(crate) size: u32,
+    pub(crate) format: u32,
 }
 
 /// Host states of a depth target, and of a texture shaders read.
@@ -2210,7 +2210,7 @@ impl State {
     }
 
     fn metal_draw(&mut self, kind: crate::backend::metal_draw::DrawKindIn) {
-        use crate::backend::metal_draw::{DrawDrop, DrawKind, DrawKindIn, MetalDraw, StageBind, count_draw};
+        use crate::backend::metal_draw::{DrawDrop, DrawKindIn, count_draw};
         let scope = crate::backend::metal_mirrors::record_scope();
         let Some(m) = crate::backend::metal::backend() else { return };
         self.note_asked(6);
@@ -2232,276 +2232,30 @@ impl State {
             return;
         };
         let _pool = victory_metal::Pool::new();
-        use crate::backend::metal_draw::ConsoleTopology;
-        let console = match self.topology {
-            TRIANGLE_FAN => Some(ConsoleTopology::TriangleFan),
-            LINE_LOOP => Some(ConsoleTopology::LineLoop),
-            QUADS => Some(ConsoleTopology::Quads),
-            QUAD_STRIP => Some(ConsoleTopology::QuadStrip),
-            _ => None,
-        }
-        .filter(|_| !g.mesh && g.geometry.is_none());
-        let primitive = if g.mesh || g.geometry.is_some() {
-            3
-        } else if let Some(c) = console {
-            c.primitive()
-        } else if as_triangles && self.topology == RECTANGLES {
-            3 // MTLPrimitiveTypeTriangle
-        } else {
-            match crate::backend::metal_map::map_topology(self.topology as i32) {
-                Some(t) => t.primitive_type as u64 as u8,
-                None => {
-                    crate::backend::metal_draw::note_once(format!("topology unmapped: topology {} mesh {} geometry {}", self.topology, g.mesh, g.geometry.is_some()));
-                    count_draw(DrawDrop::Topology);
-                    return;
-                }
-            }
-        };
-        let targets = match &self.metal_targets {
-            Some(t) => t.clone(),
-            None => {
-                let t = std::sync::Arc::new(self.make_metal_targets(m));
-                self.metal_targets = Some(t.clone());
-                t
-            }
-        };
-        if targets.width == 0 || !targets.fit(&g) {
-            if targets.width != 0 {
-                crate::backend::metal_draw::note_mismatch(&targets, &g);
-            } else {
-                crate::backend::metal_draw::note_once(format!(
-                    "no attachments: {} target handles, depth handle {}, {}",
-                    self.target_handles.len(),
-                    self.depth_handle != 0,
-                    self.target_reasons(m)
-                ));
-            }
-            count_draw(DrawDrop::Targets);
-            return;
-        }
-        let vertex = if g.vertex_slots == 0 {
-            None
-        } else {
-            use victory_metal::msc::{VERTEX_TABLE_SLOTS, VertexBufferEntry, vertex_table_bytes};
-            let mut entries = [VertexBufferEntry::default(); VERTEX_TABLE_SLOTS];
-            let mut buffers = Vec::new();
-            let mut chunks = m.chunks();
-            for (i, entry) in entries.iter_mut().enumerate() {
-                if g.vertex_slots & (1u32 << i) == 0 {
-                    continue;
-                }
-                let view = self.vertex[i];
-                // An unbound slot reads zeros on D3D12: an empty entry. A
-                // stride of 0 (every vertex the same element) is legal.
-                if view.address == 0 || view.size == 0 {
-                    continue;
-                }
-                // Wrapped on first use, as index buffers are (a resident
-                // window alone refused every buffer not wrapped yet).
-                let Some((buffer, offset)) = chunks.window_buffer(view.address, u64::from(view.size)) else {
-                    crate::backend::metal_draw::note_once(format!(
-                        "vertex fetch: slot {i} {:#x}+{:#x} stride {} not wrappable",
-                        view.address, view.size, view.stride
-                    ));
-                    count_draw(DrawDrop::VertexFetch);
-                    return;
-                };
-                *entry = VertexBufferEntry { address: buffer.gpu_address + offset, length: view.size, stride: view.stride };
-                buffers.push(buffer);
-            }
-            Some(Box::new(crate::backend::metal_draw::VertexFetch { table: vertex_table_bytes(&entries), _buffers: buffers }))
-        };
+        let stages: Vec<&crate::pipeline::Translated> = p.stages.iter().map(|s| s.translated()).collect();
         SLOTS.with(|s| s.borrow_mut().clear());
-        let mut stages = Vec::with_capacity(p.stages.len());
-        for (stage, (top, bind)) in p.stages.iter().zip(&g.stages) {
-            match self.metal_stage(m, p, stage, false, top.clone(), 0, [1, 1]) {
-                Ok(b) => stages.push(StageBind { bind: *bind, top: b.top, tables: b.tables, heap: b.heap, sampler_heap: b.sampler_heap }),
-                Err(_) => {
-                    count_draw(DrawDrop::Bind);
-                    return;
-                }
+        let draw = match self.metal_draw_bind(m, &p.name, p.mesh, &stages, g, as_triangles, kind) {
+            Ok(d) => d,
+            Err(d) => {
+                count_draw(d);
+                return;
             }
-        }
-        // Console topologies: list indices made here, from the draw's
-        // vertex ids or from the title's index buffer (read in place).
-        let kind = if let Some(c) = console {
-            match self.console_draw(c, kind) {
-                Some(k) => k,
-                None => {
-                    count_draw(DrawDrop::IndexBuffer);
-                    return;
-                }
-            }
-        } else if let Some(config) = g.geometry
-            && !(matches!(kind, DrawKindIn::Indirect { indexed: false, .. }) && {
-                static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *ENABLE.get_or_init(|| std::env::var("VICTORY_METAL_INDIRECT_RECTS").as_deref() == Ok("1"))
-            })
-        {
-            match kind {
-                DrawKindIn::Vertices { count, instances, first, first_instance } => {
-                    let Some(draw) = config.draw(count, instances, first, first_instance, None) else {
-                        if count >= 3 && instances != 0 {
-                            crate::backend::metal_draw::note_once(format!("rectangle configuration refused: {}", p.name));
-                        }
-                        count_draw(DrawDrop::Topology);
-                        return;
-                    };
-                    DrawKind::Geometry { draw, _index: None }
-                }
-                DrawKindIn::Indexed { count, instances, first, base, first_instance } => {
-                    let v = self.index;
-                    let (index_type, index_width) = match v.format {
-                        57 => (0u8, 2u64), // R16_UINT
-                        42 => (1, 4),      // R32_UINT
-                        _ => {
-                            count_draw(DrawDrop::IndexBuffer);
-                            return;
-                        }
-                    };
-                    let first_byte = u64::from(first) * index_width;
-                    if v.address == 0 || v.address % index_width != 0 || first_byte + u64::from(count) * index_width > u64::from(v.size) {
-                        count_draw(DrawDrop::IndexBuffer);
-                        return;
-                    }
-                    let Some((buffer, view_offset)) = m.chunks().resident_window(v.address, u64::from(v.size)) else {
-                        crate::backend::metal_draw::note_once(format!("index buffer (rectangles) not resident: {:#x}+{:#x}", v.address, v.size));
-                        count_draw(DrawDrop::IndexBuffer);
-                        return;
-                    };
-                    let address = buffer.gpu_address + view_offset;
-                    let Some(draw) = config.draw(count, instances, first, first_instance, Some((index_type, address, base))) else {
-                        if count >= 3 && instances != 0 {
-                            crate::backend::metal_draw::note_once(format!("indexed rectangle configuration refused: {}", p.name));
-                        }
-                        count_draw(DrawDrop::Topology);
-                        return;
-                    };
-                    DrawKind::Geometry { draw, _index: Some(buffer) }
-                }
-                DrawKindIn::Mesh { .. } | DrawKindIn::Indirect { .. } => {
-                    crate::backend::metal_draw::note_once(format!("unsupported mesh/indirect rectangle: {}", p.name));
-                    count_draw(DrawDrop::Topology);
-                    return;
-                }
-            }
-        } else {
-            match kind {
-                DrawKindIn::Vertices { count, instances, first, first_instance } => DrawKind::Vertices { count, instances, first, first_instance },
-                DrawKindIn::Indexed { count, instances, first, base, first_instance } => {
-                    let v = self.index;
-                    let (index_type, index_width) = match v.format {
-                        57 => (0, 2u64), // R16_UINT
-                        42 => (1, 4),    // R32_UINT
-                        _ => {
-                            count_draw(DrawDrop::IndexBuffer);
-                            return;
-                        }
-                    };
-                    let first_byte = u64::from(first) * index_width;
-                    if v.address == 0 || v.address % index_width != 0 || first_byte + u64::from(count) * index_width > u64::from(v.size) {
-                        count_draw(DrawDrop::IndexBuffer);
-                        return;
-                    }
-                    let Some((buffer, view_offset)) = m.chunks().window_buffer(v.address, u64::from(v.size)) else {
-                        crate::backend::metal_draw::note_once(format!("index buffer not wrapped: {:#x}+{:#x}", v.address, v.size));
-                        count_draw(DrawDrop::IndexBuffer);
-                        return;
-                    };
-                    let Ok(offset) = u32::try_from(view_offset + first_byte) else {
-                        crate::backend::metal_draw::note_once(format!("index buffer offset past 4 GiB: {view_offset:#x}+{first_byte:#x} in a span of {:#x}", buffer.len));
-                        count_draw(DrawDrop::IndexBuffer);
-                        return;
-                    };
-                    DrawKind::Indexed { count, instances, base, first_instance, buffer, offset, index_type }
-                }
-                DrawKindIn::Mesh { groups } => DrawKind::Mesh { groups: [u64::from(groups), 1, 1] },
-                DrawKindIn::Indirect { indexed, records, stride, max, count } => {
-                    // The records and count read in place by the GPU (zero
-                    // copy), translated at replay (F42).
-                    let words: u64 = if indexed { 5 } else if p.mesh { 3 } else { 4 };
-                    let bytes = u64::from(max.saturating_sub(1)) * u64::from(stride) + words * 4;
-                    let mut chunks = m.chunks();
-                    let Some((rb, ro)) = chunks.window_buffer(records, bytes) else {
-                        count_draw(DrawDrop::IndexBuffer);
-                        return;
-                    };
-                    let count_buf = match count {
-                        Some(at) => match chunks.window_buffer(at, 4) {
-                            Some(c) => Some(c),
-                            None => {
-                                count_draw(DrawDrop::IndexBuffer);
-                                return;
-                            }
-                        },
-                        None => None,
-                    };
-                    let index = if indexed {
-                        let v = self.index;
-                        let (ty, width) = match v.format {
-                            57 => (0u8, 2u32),
-                            42 => (1, 4),
-                            _ => {
-                                count_draw(DrawDrop::IndexBuffer);
-                                return;
-                            }
-                        };
-                        let Some((ib, io)) = (v.address != 0 && v.size != 0).then(|| chunks.window_buffer(v.address, u64::from(v.size))).flatten() else {
-                            count_draw(DrawDrop::IndexBuffer);
-                            return;
-                        };
-                        Some((ib, io, ty, v.size / width))
-                    } else {
-                        None
-                    };
-                    DrawKind::Indirect { records: rb, records_offset: ro, records_va: records, stride, max, count: count_buf, count_va: count, index }
-                }
-            }
-        };
-        let full = victory_metal::sys::WMTViewport {
-            originX: 0.0,
-            originY: 0.0,
-            width: f64::from(targets.width),
-            height: f64::from(targets.height),
-            znear: 0.0,
-            zfar: 1.0,
-        };
-        let viewport = self.viewports.first().map_or(full, crate::backend::metal_draw::viewport);
-        let scissor = match self.scissors.first() {
-            Some(r) => match crate::backend::metal_draw::scissor(r, targets.width, targets.height) {
-                Some(s) => s,
-                None => {
-                    count_draw(DrawDrop::Scissor);
-                    return;
-                }
-            },
-            None => victory_metal::sys::WMTScissorRect { x: 0, y: 0, width: u64::from(targets.width), height: u64::from(targets.height) },
         };
         count_draw(DrawDrop::Ran);
-        crate::backend::metal_draw::note_targets(&targets);
-        let op = std::sync::Arc::new(crate::backend::metal::MetalOp::Draw(MetalDraw {
-            trace_inputs: if crate::backend::metal_draw::filtered_trace() && crate::backend::metal_draw::trace_pipeline(&g.name) {
-                // Recording can precede the selected replay frame. Resolve the explicit SRVs now.
-                p.stages.iter().flat_map(|stage| &stage.translated().used).filter_map(|u| {
-                    if u.root != RootType::Table { return None; }
-                    let Root::Table(base) = self.roots_ref(false).get(usize::from(u.slot))? else { return None };
-                    match crate::descriptor::view(base.checked_add(u64::from(u.table_offset_dwords) * 4)?) {
-                        Some(crate::descriptor::View::Shader(r, _)) if crate::resource::texture_memory(r as This).is_some() => Some(r),
-                        _ => None,
-                    }
-                }).collect()
-            } else { Vec::new() },
-            pso: g,
-            targets,
-            stages,
-            vertex,
-            viewport,
-            scissor,
-            blend: self.blend.unwrap_or([1.0; 4]),
-            stencil_ref: self.stencil.unwrap_or(0) as u8,
-            primitive,
-            kind,
-        }));
+        crate::backend::metal_draw::note_targets(&draw.targets);
+        let mut draw = draw;
+        if crate::backend::metal_draw::filtered_trace() && crate::backend::metal_draw::trace_pipeline(&draw.pso.name) {
+            // Recording can precede the selected replay frame. Resolve the explicit SRVs now.
+            draw.trace_inputs = p.stages.iter().flat_map(|stage| &stage.translated().used).filter_map(|u| {
+                if u.root != RootType::Table { return None; }
+                let Root::Table(base) = self.roots_ref(false).get(usize::from(u.slot))? else { return None };
+                match crate::descriptor::view(base.checked_add(u64::from(u.table_offset_dwords) * 4)?) {
+                    Some(crate::descriptor::View::Shader(r, _)) if crate::resource::texture_memory(r as This).is_some() => Some(r),
+                    _ => None,
+                }
+            }).collect();
+        }
+        let op = std::sync::Arc::new(crate::backend::metal::MetalOp::Draw(draw));
         if let crate::backend::metal::MetalOp::Draw(d) = &*op
             && crate::backend::metal_draw::final_draw_dossier(d)
         {
@@ -2535,6 +2289,324 @@ impl State {
             tracing::info!(reads = ?reads, "Metal final-draw dossier: what the draw reads from the heap");
         }
         self.metal.push(crate::backend::metal_mirrors::attach(scope, op));
+    }
+
+    /// A draw's Metal form by `VICTORY_METAL_PREP` (P3): `off` the record
+    /// step ([`State::metal_draw_old`]); `on` the independent binding layer
+    /// (`backend::metal::prep::draws`), the record step only for what it
+    /// does not support; `shadow` the record step's, with the layer's built
+    /// beside it and compared field by field.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn metal_draw_bind(
+        &mut self,
+        m: &crate::backend::metal::MetalBackend,
+        name: &str,
+        mesh: bool,
+        stages: &[&crate::pipeline::Translated],
+        g: std::sync::Arc<crate::backend::metal_draw::MetalGraphics>,
+        as_triangles: bool,
+        kind: crate::backend::metal_draw::DrawKindIn,
+    ) -> Result<crate::backend::metal_draw::MetalDraw, crate::backend::metal_draw::DrawDrop> {
+        use crate::backend::metal::prep;
+        let mode = prep::mode();
+        if mode == prep::Mode::Off {
+            return self.metal_draw_old(m, name, mesh, stages, g, as_triangles, kind);
+        }
+        if mode == prep::Mode::On
+            && let Some(built) = prep::draws::build_on(m, &self.draw_input(name, mesh, stages, as_triangles), g.clone(), kind)
+        {
+            return built;
+        }
+        let new = (mode == prep::Mode::Shadow).then(|| prep::draws::build(m, &self.draw_input(name, mesh, stages, as_triangles), g.clone(), kind));
+        let old = self.metal_draw_old(m, name, mesh, stages, g, as_triangles, kind);
+        if let Some(new) = new {
+            prep::draws::compare(m, &self.draw_input(name, mesh, stages, as_triangles), &old, &new);
+        }
+        old
+    }
+
+    /// The title's state a draw reads, for the P3 binding layer.
+    #[cfg(windows)]
+    fn draw_input<'a>(
+        &'a self,
+        name: &'a str,
+        mesh: bool,
+        stages: &'a [&'a crate::pipeline::Translated],
+        as_triangles: bool,
+    ) -> crate::backend::metal::prep::draws::DrawInput<'a> {
+        crate::backend::metal::prep::draws::DrawInput {
+            name,
+            mesh,
+            stages,
+            roots: &self.graphics,
+            heaps: self.heaps,
+            topology: self.topology,
+            vertex: &self.vertex,
+            index: self.index,
+            target_handles: &self.target_handles,
+            depth_handle: self.depth_handle,
+            viewports: &self.viewports,
+            scissors: &self.scissors,
+            blend: self.blend,
+            stencil: self.stencil,
+            as_triangles,
+        }
+    }
+
+    /// The record step of a draw (D3D12 era, `VICTORY_METAL_PREP=off`): its
+    /// stages bound by [`State::metal_stage_of`], the rest from the title's
+    /// state; the reason it cannot run if it cannot.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn metal_draw_old(
+        &mut self,
+        m: &crate::backend::metal::MetalBackend,
+        name: &str,
+        mesh: bool,
+        stages_in: &[&crate::pipeline::Translated],
+        g: std::sync::Arc<crate::backend::metal_draw::MetalGraphics>,
+        as_triangles: bool,
+        kind: crate::backend::metal_draw::DrawKindIn,
+    ) -> Result<crate::backend::metal_draw::MetalDraw, crate::backend::metal_draw::DrawDrop> {
+        use crate::backend::metal_draw::{DrawDrop, DrawKind, DrawKindIn, MetalDraw, StageBind};
+        use crate::backend::metal_draw::ConsoleTopology;
+        let console = match self.topology {
+            TRIANGLE_FAN => Some(ConsoleTopology::TriangleFan),
+            LINE_LOOP => Some(ConsoleTopology::LineLoop),
+            QUADS => Some(ConsoleTopology::Quads),
+            QUAD_STRIP => Some(ConsoleTopology::QuadStrip),
+            _ => None,
+        }
+        .filter(|_| !g.mesh && g.geometry.is_none());
+        let primitive = if g.mesh || g.geometry.is_some() {
+            3
+        } else if let Some(c) = console {
+            c.primitive()
+        } else if as_triangles && self.topology == RECTANGLES {
+            3 // MTLPrimitiveTypeTriangle
+        } else {
+            match crate::backend::metal_map::map_topology(self.topology as i32) {
+                Some(t) => t.primitive_type as u64 as u8,
+                None => {
+                    crate::backend::metal_draw::note_once(format!("topology unmapped: topology {} mesh {} geometry {}", self.topology, g.mesh, g.geometry.is_some()));
+                    return Err(DrawDrop::Topology);
+                }
+            }
+        };
+        let targets = match &self.metal_targets {
+            Some(t) => t.clone(),
+            None => {
+                let t = std::sync::Arc::new(self.make_metal_targets(m));
+                self.metal_targets = Some(t.clone());
+                t
+            }
+        };
+        if targets.width == 0 || !targets.fit(&g) {
+            if targets.width != 0 {
+                crate::backend::metal_draw::note_mismatch(&targets, &g);
+            } else {
+                crate::backend::metal_draw::note_once(format!(
+                    "no attachments: {} target handles, depth handle {}, {}",
+                    self.target_handles.len(),
+                    self.depth_handle != 0,
+                    self.target_reasons(m)
+                ));
+            }
+            return Err(DrawDrop::Targets);
+        }
+        let vertex = if g.vertex_slots == 0 {
+            None
+        } else {
+            use victory_metal::msc::{VERTEX_TABLE_SLOTS, VertexBufferEntry, vertex_table_bytes};
+            let mut entries = [VertexBufferEntry::default(); VERTEX_TABLE_SLOTS];
+            let mut buffers = Vec::new();
+            let mut chunks = m.chunks();
+            for (i, entry) in entries.iter_mut().enumerate() {
+                if g.vertex_slots & (1u32 << i) == 0 {
+                    continue;
+                }
+                let view = self.vertex[i];
+                // An unbound slot reads zeros on D3D12: an empty entry. A
+                // stride of 0 (every vertex the same element) is legal.
+                if view.address == 0 || view.size == 0 {
+                    continue;
+                }
+                // Wrapped on first use, as index buffers are (a resident
+                // window alone refused every buffer not wrapped yet).
+                let Some((buffer, offset)) = chunks.window_buffer(view.address, u64::from(view.size)) else {
+                    crate::backend::metal_draw::note_once(format!(
+                        "vertex fetch: slot {i} {:#x}+{:#x} stride {} not wrappable",
+                        view.address, view.size, view.stride
+                    ));
+                    return Err(DrawDrop::VertexFetch);
+                };
+                *entry = VertexBufferEntry { address: buffer.gpu_address + offset, length: view.size, stride: view.stride };
+                buffers.push(buffer);
+            }
+            Some(Box::new(crate::backend::metal_draw::VertexFetch { table: vertex_table_bytes(&entries), _buffers: buffers }))
+        };
+        let mut stages = Vec::with_capacity(stages_in.len());
+        for (t, (top, bind)) in stages_in.iter().zip(&g.stages) {
+            match self.metal_stage_of(m, name, t, false, top.clone(), 0, [1, 1]) {
+                Ok(b) => stages.push(StageBind { bind: *bind, top: b.top, tables: b.tables, heap: b.heap, sampler_heap: b.sampler_heap }),
+                Err(_) => {
+                    return Err(DrawDrop::Bind);
+                }
+            }
+        }
+        // Console topologies: list indices made here, from the draw's
+        // vertex ids or from the title's index buffer (read in place).
+        let kind = if let Some(c) = console {
+            match self.console_draw(c, kind) {
+                Some(k) => k,
+                None => {
+                    return Err(DrawDrop::IndexBuffer);
+                }
+            }
+        } else if let Some(config) = g.geometry
+            && !(matches!(kind, DrawKindIn::Indirect { indexed: false, .. }) && {
+                static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ENABLE.get_or_init(|| std::env::var("VICTORY_METAL_INDIRECT_RECTS").as_deref() == Ok("1"))
+            })
+        {
+            match kind {
+                DrawKindIn::Vertices { count, instances, first, first_instance } => {
+                    let Some(draw) = config.draw(count, instances, first, first_instance, None) else {
+                        if count >= 3 && instances != 0 {
+                            crate::backend::metal_draw::note_once(format!("rectangle configuration refused: {}", name));
+                        }
+                        return Err(DrawDrop::Topology);
+                    };
+                    DrawKind::Geometry { draw, _index: None }
+                }
+                DrawKindIn::Indexed { count, instances, first, base, first_instance } => {
+                    let v = self.index;
+                    let (index_type, index_width) = match v.format {
+                        57 => (0u8, 2u64), // R16_UINT
+                        42 => (1, 4),      // R32_UINT
+                        _ => {
+                            return Err(DrawDrop::IndexBuffer);
+                        }
+                    };
+                    let first_byte = u64::from(first) * index_width;
+                    if v.address == 0 || v.address % index_width != 0 || first_byte + u64::from(count) * index_width > u64::from(v.size) {
+                        return Err(DrawDrop::IndexBuffer);
+                    }
+                    let Some((buffer, view_offset)) = m.chunks().resident_window(v.address, u64::from(v.size)) else {
+                        crate::backend::metal_draw::note_once(format!("index buffer (rectangles) not resident: {:#x}+{:#x}", v.address, v.size));
+                        return Err(DrawDrop::IndexBuffer);
+                    };
+                    let address = buffer.gpu_address + view_offset;
+                    let Some(draw) = config.draw(count, instances, first, first_instance, Some((index_type, address, base))) else {
+                        if count >= 3 && instances != 0 {
+                            crate::backend::metal_draw::note_once(format!("indexed rectangle configuration refused: {}", name));
+                        }
+                        return Err(DrawDrop::Topology);
+                    };
+                    DrawKind::Geometry { draw, _index: Some(buffer) }
+                }
+                DrawKindIn::Mesh { .. } | DrawKindIn::Indirect { .. } => {
+                    crate::backend::metal_draw::note_once(format!("unsupported mesh/indirect rectangle: {}", name));
+                    return Err(DrawDrop::Topology);
+                }
+            }
+        } else {
+            match kind {
+                DrawKindIn::Vertices { count, instances, first, first_instance } => DrawKind::Vertices { count, instances, first, first_instance },
+                DrawKindIn::Indexed { count, instances, first, base, first_instance } => {
+                    let v = self.index;
+                    let (index_type, index_width) = match v.format {
+                        57 => (0, 2u64), // R16_UINT
+                        42 => (1, 4),    // R32_UINT
+                        _ => {
+                            return Err(DrawDrop::IndexBuffer);
+                        }
+                    };
+                    let first_byte = u64::from(first) * index_width;
+                    if v.address == 0 || v.address % index_width != 0 || first_byte + u64::from(count) * index_width > u64::from(v.size) {
+                        return Err(DrawDrop::IndexBuffer);
+                    }
+                    let Some((buffer, view_offset)) = m.chunks().window_buffer(v.address, u64::from(v.size)) else {
+                        crate::backend::metal_draw::note_once(format!("index buffer not wrapped: {:#x}+{:#x}", v.address, v.size));
+                        return Err(DrawDrop::IndexBuffer);
+                    };
+                    let Ok(offset) = u32::try_from(view_offset + first_byte) else {
+                        crate::backend::metal_draw::note_once(format!("index buffer offset past 4 GiB: {view_offset:#x}+{first_byte:#x} in a span of {:#x}", buffer.len));
+                        return Err(DrawDrop::IndexBuffer);
+                    };
+                    DrawKind::Indexed { count, instances, base, first_instance, buffer, offset, index_type }
+                }
+                DrawKindIn::Mesh { groups } => DrawKind::Mesh { groups: [u64::from(groups), 1, 1] },
+                DrawKindIn::Indirect { indexed, records, stride, max, count } => {
+                    // The records and count read in place by the GPU (zero
+                    // copy), translated at replay (F42).
+                    let words: u64 = if indexed { 5 } else if mesh { 3 } else { 4 };
+                    let bytes = u64::from(max.saturating_sub(1)) * u64::from(stride) + words * 4;
+                    let mut chunks = m.chunks();
+                    let Some((rb, ro)) = chunks.window_buffer(records, bytes) else {
+                        return Err(DrawDrop::IndexBuffer);
+                    };
+                    let count_buf = match count {
+                        Some(at) => match chunks.window_buffer(at, 4) {
+                            Some(c) => Some(c),
+                            None => {
+                                return Err(DrawDrop::IndexBuffer);
+                            }
+                        },
+                        None => None,
+                    };
+                    let index = if indexed {
+                        let v = self.index;
+                        let (ty, width) = match v.format {
+                            57 => (0u8, 2u32),
+                            42 => (1, 4),
+                            _ => {
+                                return Err(DrawDrop::IndexBuffer);
+                            }
+                        };
+                        let Some((ib, io)) = (v.address != 0 && v.size != 0).then(|| chunks.window_buffer(v.address, u64::from(v.size))).flatten() else {
+                            return Err(DrawDrop::IndexBuffer);
+                        };
+                        Some((ib, io, ty, v.size / width))
+                    } else {
+                        None
+                    };
+                    DrawKind::Indirect { records: rb, records_offset: ro, records_va: records, stride, max, count: count_buf, count_va: count, index }
+                }
+            }
+        };
+        let full = victory_metal::sys::WMTViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: f64::from(targets.width),
+            height: f64::from(targets.height),
+            znear: 0.0,
+            zfar: 1.0,
+        };
+        let viewport = self.viewports.first().map_or(full, crate::backend::metal_draw::viewport);
+        let scissor = match self.scissors.first() {
+            Some(r) => match crate::backend::metal_draw::scissor(r, targets.width, targets.height) {
+                Some(s) => s,
+                None => {
+                    return Err(DrawDrop::Scissor);
+                }
+            },
+            None => victory_metal::sys::WMTScissorRect { x: 0, y: 0, width: u64::from(targets.width), height: u64::from(targets.height) },
+        };
+        Ok(MetalDraw {
+            trace_inputs: Vec::new(),
+            pso: g,
+            targets,
+            stages,
+            vertex,
+            viewport,
+            scissor,
+            blend: self.blend.unwrap_or([1.0; 4]),
+            stencil_ref: self.stencil.unwrap_or(0) as u8,
+            primitive,
+            kind,
+        })
     }
 
     /// A draw in console topology `c` as a [`DrawKind::Generated`]: its
@@ -2637,26 +2709,8 @@ impl State {
         t
     }
 
-    /// One stage's Metal bindings (`compute`: the compute roots, else the
-    /// graphics roots): its user data in a copy of `top`, its root views as
-    /// one-view tables or root descriptors, the heap slots it reads
-    /// refreshed. `limit`: the guarded dispatch's thread count.
-    #[cfg(windows)]
-    fn metal_stage(
-        &self,
-        m: &crate::backend::metal::MetalBackend,
-        p: &crate::pipeline::host::HostPipeline,
-        stage: &crate::pipeline::host::Stage,
-        compute: bool,
-        top: victory_metal::ir::TopLevel,
-        limit: u32,
-        groups_xy: [u32; 2],
-    ) -> Result<MetalStage, crate::backend::metal::Drop> {
-        self.metal_stage_of(m, &p.name, stage.translated(), compute, top, limit, groups_xy)
-    }
-
     /// A compute stage's Metal bindings by `VICTORY_METAL_PREP` (P1):
-    /// `off` the record step above ([`State::metal_stage`]); `on` the
+    /// `off` the record step above ([`State::metal_stage_of`]); `on` the
     /// independent binding layer (`backend::metal::prep`), the record step
     /// only for what it does not support; `shadow` the record step's, with
     /// the layer's computed beside it and compared.
@@ -2675,7 +2729,7 @@ impl State {
         if mode == prep::Mode::Off {
             return self.metal_stage_of(m, name, t, true, top, limit, groups_xy);
         }
-        let input = prep::Input { name, t, roots: &self.compute, heaps: self.heaps, limit, groups_xy };
+        let input = prep::Input { name, t, roots: &self.compute, heaps: self.heaps, limit, groups_xy, compute: true };
         if mode == prep::Mode::On
             && let Some(bound) = prep::bind_on(m, &input, top.clone())
         {
@@ -2689,6 +2743,10 @@ impl State {
         old
     }
 
+    /// One stage's Metal bindings (`compute`: the compute roots, else the
+    /// graphics roots): its user data in a copy of `top`, its root views as
+    /// one-view tables or root descriptors, the heap slots it reads
+    /// refreshed. `limit`: the guarded dispatch's thread count.
     #[cfg(windows)]
     fn metal_stage_of(
         &self,
@@ -4029,11 +4087,11 @@ fn describe(view: Option<&View>) -> String {
 }
 
 /// The console's own primitive topologies.
-const TRIANGLE_FAN: u32 = 6;
-const RECTANGLES: u32 = 17;
-const LINE_LOOP: u32 = 18;
-const QUADS: u32 = 19;
-const QUAD_STRIP: u32 = 20;
+pub(crate) const TRIANGLE_FAN: u32 = 6;
+pub(crate) const RECTANGLES: u32 = 17;
+pub(crate) const LINE_LOOP: u32 = 18;
+pub(crate) const QUADS: u32 = 19;
+pub(crate) const QUAD_STRIP: u32 = 20;
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
@@ -4071,7 +4129,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
-/// One stage's Metal bindings ([`State::metal_stage`]).
+/// One stage's Metal bindings ([`State::metal_stage_of`]).
 #[cfg(windows)]
 pub(crate) struct MetalStage {
     pub(crate) top: Vec<u8>,
@@ -4107,6 +4165,54 @@ pub(crate) fn metal_bind_for_test(
         s.metal_bind(m, "prep test", t, top, limit, groups_xy)
     } else {
         s.metal_stage_of(m, "prep test", t, true, top, limit, groups_xy)
+    }
+}
+
+/// The title's draw state for tests of the P3 draw layer.
+#[cfg(all(windows, test))]
+#[derive(Default)]
+pub(crate) struct DrawTestState {
+    pub(crate) heaps: [usize; 2],
+    pub(crate) roots: Vec<Root>,
+    pub(crate) topology: u32,
+    pub(crate) vertex: [VertexView; 32],
+    pub(crate) index: IndexView,
+    pub(crate) targets: Vec<u64>,
+    pub(crate) depth: u64,
+    pub(crate) viewports: Vec<D3D12_VIEWPORT>,
+    pub(crate) scissors: Vec<RECT>,
+    pub(crate) blend: Option<[f32; 4]>,
+    pub(crate) stencil: Option<u32>,
+}
+
+/// Tests of the P3 draw layer: a draw recorded the way `State::metal_draw`
+/// records it (`prep`: through the `VICTORY_METAL_PREP` switch; else the
+/// record step alone), for pipeline `g` with host stages `stages`.
+#[cfg(all(windows, test))]
+pub(crate) fn metal_draw_for_test(
+    m: &crate::backend::metal::MetalBackend,
+    prep: bool,
+    st: &DrawTestState,
+    stages: &[&crate::pipeline::Translated],
+    g: std::sync::Arc<crate::backend::metal_draw::MetalGraphics>,
+    kind: crate::backend::metal_draw::DrawKindIn,
+) -> Result<crate::backend::metal_draw::MetalDraw, crate::backend::metal_draw::DrawDrop> {
+    let mut s = State::default();
+    s.heaps = st.heaps;
+    s.graphics = st.roots.clone();
+    s.topology = st.topology;
+    s.vertex = st.vertex;
+    s.index = st.index;
+    s.target_handles = st.targets.clone();
+    s.depth_handle = st.depth;
+    s.viewports = st.viewports.clone();
+    s.scissors = st.scissors.clone();
+    s.blend = st.blend;
+    s.stencil = st.stencil;
+    if prep {
+        s.metal_draw_bind(m, "prep draw test", false, stages, g, false, kind)
+    } else {
+        s.metal_draw_old(m, "prep draw test", false, stages, g, false, kind)
     }
 }
 
