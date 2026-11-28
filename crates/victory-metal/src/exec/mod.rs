@@ -161,7 +161,10 @@ impl Default for Config {
             queues: 2,
             sync: false,
             max_in_flight: 2,
-            in_flight_ns: 50_000_000,
+            // 50 ms held the 3D frames at ~2.9 s (the queue blocked on it
+            // 53% of the wall clock, GPU 37% busy); 200 ms: ~2.4 s (11-29
+            // runs E1, G2). The fuse still bounds each command buffer.
+            in_flight_ns: 200_000_000,
             fuse_ns: 250_000_000,
             hang_ms: 2000,
             encoder_stall_ms: 60_000,
@@ -179,7 +182,7 @@ impl Default for Config {
 impl Config {
     /// `VICTORY_METAL_SYNC`, `VICTORY_METAL_SERIAL`, `VICTORY_METAL_FUSE_MS`
     /// (default 250), `VICTORY_METAL_INFLIGHT` (2), `VICTORY_METAL_INFLIGHT_MS`
-    /// (50), `VICTORY_METAL_HANG_MS` (2000), `VICTORY_METAL_ENCODER_STALL_MS`
+    /// (200), `VICTORY_METAL_HANG_MS` (2000), `VICTORY_METAL_ENCODER_STALL_MS`
     /// (60000), `VICTORY_METAL_PASS_DISPATCHES` (segments per command buffer;
     /// 0 = no count limit).
     pub fn from_env() -> Self {
@@ -191,7 +194,7 @@ impl Config {
             fence_chain: std::env::var("VICTORY_METAL_EVENT_CHAIN").as_deref() != Ok("1"),
             fuse_ns: env_u64("VICTORY_METAL_FUSE_MS", 250).max(1) * 1_000_000,
             max_in_flight: env_u64("VICTORY_METAL_INFLIGHT", 2).clamp(1, 16) as u32,
-            in_flight_ns: env_u64("VICTORY_METAL_INFLIGHT_MS", 50).max(1) * 1_000_000,
+            in_flight_ns: env_u64("VICTORY_METAL_INFLIGHT_MS", 200).max(1) * 1_000_000,
             hang_ms: env_u64("VICTORY_METAL_HANG_MS", 2000).max(1),
             encoder_stall_ms: env_u64("VICTORY_METAL_ENCODER_STALL_MS", 60_000).max(1),
             max_segments_per_cb: if per_cb == 0 { usize::MAX } else { per_cb as usize },
