@@ -67,11 +67,17 @@ pub(crate) fn mode() -> Mode {
         let m = match std::env::var("VICTORY_METAL_PREP").as_deref() {
             Ok("shadow") => Mode::Shadow,
             Ok("on") => Mode::On,
-            Ok(other) if !other.is_empty() && other != "off" && other != "0" => {
+            Ok("off" | "0") => Mode::Off,
+            Ok(other) if !other.is_empty() => {
                 tracing::warn!(value = other, "VICTORY_METAL_PREP: unknown value, off");
                 Mode::Off
             }
-            _ => Mode::Off,
+            // Unset: on since 2026-11-29 (validated in game: shadow 5
+            // differences in 57,000 draws, same picture, no D3D12-era prep
+            // calls), except while a frame package is recorded (it snapshots
+            // the record step's heaps) and in unit tests (each sets its mode).
+            _ if cfg!(test) || crate::backend::metal::package::recording_requested() => Mode::Off,
+            _ => Mode::On,
         };
         if m != Mode::Off {
             tracing::warn!(mode = ?m, "VICTORY_METAL_PREP: independent compute bindings (P1)");

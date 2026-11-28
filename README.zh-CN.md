@@ -46,8 +46,8 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 | 稳定性 | ✅ 最近的运行：没有崩溃、没有 GPU 挂起、没有卡死机器 |
 | 着色器翻译 | ✅ 样本库里 25,758 个程序全部能翻译；有 2 个会让苹果的转换器崩溃，现在改为拒绝，不再杀进程 |
 | 超出 Metal 32 KiB 输出上限的网格管线 | ✅ 24 / 24 都放进了限制（重排输出、截掉未读分量，最后一条把裁剪交给像素着色器） |
-| 执行时间线（异步队列、事件、完成线程） | 🚧 已合入，需手动开启（`VICTORY_METAL_EXEC=1`），每帧快约 18% |
-| 独立准备路径（计算 + 绘制） | ✅ 已在游戏里验证（`VICTORY_METAL_PREP=on`，仍需手动开启）：shadow 模式在 5.7 万次绘制里只发现 5 处不同（时序竞争），画面一致，旧准备调用降到 0 |
+| 执行时间线（异步队列、事件、完成线程） | ✅ 2026-11-29 起默认开启 |
+| 独立准备路径（计算 + 绘制） | ✅ 已在游戏里验证，2026-11-29 起默认开启：shadow 模式在 5.7 万次绘制里只发现 5 处不同（时序竞争），画面一致，旧准备调用降到 0 |
 | 关闭 D3D12 时代的旧机制 | 🚧 下一步；第一次尝试被进 3D 时的 residency commit 卡顿挡住 |
 | 可玩 | ❌ 暂不可玩 |
 
@@ -169,8 +169,8 @@ VICTORY_METAL=compute VICTORY_NO_HANG_WATCHDOG=1 \
 | 变量 | 作用 |
 | --- | --- |
 | `VICTORY_METAL=compute` | GPU 工作走原生 Metal 后端 |
-| `VICTORY_METAL_EXEC=1` | 使用新的执行时间线 |
-| `VICTORY_METAL_PREP=shadow` / `on` | 独立准备：和旧路径比对 / 正式使用 |
+| `VICTORY_METAL_EXEC=0` | 不用执行时间线，改用旧的同步路径（默认开） |
+| `VICTORY_METAL_PREP=off` / `shadow` | 旧准备路径 / 新路径和旧路径比对（默认 `on`） |
 | `VICTORY_METAL_ARCHIVE=1` | 把编译好的管线存进 Metal 二进制归档，下次直接用 |
 | `VICTORY_METAL_FUSE_MS=<毫秒>` | 命令缓冲超过这个时间就停止提交（安全） |
 | `VICTORY_DISPLAY_MODE=1920x1080` | 输出分辨率 |

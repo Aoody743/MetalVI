@@ -46,12 +46,18 @@ use crate::object::This;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_METAL_EXEC").as_deref() == Ok("1")
-            && crate::host::null_gpu()
-            && super::metal::backend().is_some()
-            && timeline().is_some();
+        // Unset: on since 2026-11-29 (validated in game with the
+        // independent preparation: no fuse or hang over 240 s runs, ~18%
+        // faster 3D frames), except while a frame package is recorded (the
+        // timeline's encoding bypasses the recorder) and in unit tests.
+        let wanted = match std::env::var("VICTORY_METAL_EXEC").as_deref() {
+            Ok("1") => true,
+            Ok(v) if !v.is_empty() => false,
+            _ => !cfg!(test) && !super::metal::package::recording_requested(),
+        };
+        let on = wanted && crate::host::null_gpu() && super::metal::backend().is_some() && timeline().is_some();
         if on {
-            tracing::warn!("VICTORY_METAL_EXEC=1: queues run on the stage 3 execution timeline (not validated in the game)");
+            tracing::warn!("Metal: queues run on the execution timeline (VICTORY_METAL_EXEC=0 for the synchronous path)");
         }
         on
     })

@@ -42,8 +42,8 @@ Measured on an M1 Max (64 GB, macOS 15.7.9), Series X profile.
 | Stability | ✅ recent runs: no crash, no GPU hang, no machine freeze |
 | Shader translation | ✅ all 25,758 programs of our corpus translate; 2 that crash Apple's converter are refused instead of killing the process |
 | Mesh pipelines over Metal's 32 KiB output limit | ✅ 24 / 24 fit (output reordering, unread components trimmed, clip distances done in the pixel shader for the last one) |
-| Execution timeline (async queues, events, completion threads) | 🚧 merged, opt-in (`VICTORY_METAL_EXEC=1`), ~18% faster per frame |
-| Independent preparation path (compute + draws) | ✅ validated in game (`VICTORY_METAL_PREP=on`, still opt-in): shadow mode finds 5 differences in 57,000 draws (timing races), the picture matches, the old preparation calls drop to zero |
+| Execution timeline (async queues, events, completion threads) | ✅ on by default since 2026-11-29 |
+| Independent preparation path (compute + draws) | ✅ validated in game, on by default since 2026-11-29: shadow mode finds 5 differences in 57,000 draws (timing races), the picture matches, the old preparation calls drop to zero |
 | Turning off the old D3D12-era machinery | 🚧 next; first attempt blocked by the residency-commit stall below |
 | Playable | ❌ not yet |
 
@@ -162,8 +162,8 @@ Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the con
 | Variable | Effect |
 | --- | --- |
 | `VICTORY_METAL=compute` | Run GPU work on the native Metal backend |
-| `VICTORY_METAL_EXEC=1` | Use the new execution timeline |
-| `VICTORY_METAL_PREP=shadow` / `on` | Independent preparation: compare with the old path / use it |
+| `VICTORY_METAL_EXEC=0` | Use the old synchronous path instead of the execution timeline (on by default) |
+| `VICTORY_METAL_PREP=off` / `shadow` | Old preparation path / compare the new one with it (`on` by default) |
 | `VICTORY_METAL_ARCHIVE=1` | Keep compiled pipelines in a Metal binary archive between runs |
 | `VICTORY_METAL_FUSE_MS=<ms>` | Stop GPU submission when a command buffer takes longer (safety) |
 | `VICTORY_DISPLAY_MODE=1920x1080` | Output resolution |
