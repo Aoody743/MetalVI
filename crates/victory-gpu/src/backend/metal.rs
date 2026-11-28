@@ -1674,6 +1674,12 @@ impl MetalBackend {
                     }
                     let mut steps: Vec<Render> = Vec::new();
                     let mut depth_written = false;
+                    // A pipeline that writes depth in a pass without a depth
+                    // target (D3D12: no DSV, the depth test is off): a
+                    // GPU-side undefined write that Metal validation stops
+                    // at (`depthWriteEnabled but ... nil depthAttachment`,
+                    // op #2366 of framepkg-f000941-32). Depth off instead.
+                    let no_depth = t.depth.is_none().then(|| self.depth_stencil(&no_depth_desc())).flatten();
                     while let Some(MetalOp::Draw(d)) = ops.get(i).map(|o| &**o) {
                         if i == planned_end || !d.targets.same(&t) {
                             break;
@@ -1681,7 +1687,11 @@ impl MetalBackend {
                         let g = &d.pso;
                         depth_written |= g.depth_write;
                         steps.push(Render::Pipeline { pipeline: &g.pso });
-                        steps.push(Render::DepthStencil { state: &g.dss, stencil_ref: d.stencil_ref });
+                        let dss = match &no_depth {
+                            Some(off) if g.depth_write => off,
+                            _ => &g.dss,
+                        };
+                        steps.push(Render::DepthStencil { state: dss, stencil_ref: d.stencil_ref });
                         steps.push(Render::Rasterizer {
                             fill: g.raster[0],
                             cull: g.raster[1],
@@ -2849,6 +2859,10 @@ mod stencil_twin_tests;
 #[path = "metal_ambient_tests.rs"]
 mod ambient_tests;
 
+#[cfg(test)]
+#[path = "metal_no_depth_tests.rs"]
+mod no_depth_tests;
+
 #[path = "metal_work.rs"]
 pub(super) mod work;
 
@@ -3095,4 +3109,10 @@ mod fuse {
             assert!(!super::unsafe_timing(0, 0));
         }
     }
+}
+
+/// The depth-stencil state of a draw in a pass without a depth target whose
+/// pipeline writes depth: no depth test, no depth write, no stencil.
+pub(crate) fn no_depth_desc() -> victory_metal::render::DepthStencilDesc {
+    victory_metal::render::DepthStencilDesc { depth_compare: 7, depth_write: false, ..Default::default() }
 }

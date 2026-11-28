@@ -346,7 +346,7 @@ impl MetalBackend {
     }
 
     /// A depth-stencil state, one per description.
-    fn depth_stencil(&self, desc: &DepthStencilDesc) -> Option<DepthStencilState> {
+    pub(crate) fn depth_stencil(&self, desc: &DepthStencilDesc) -> Option<DepthStencilState> {
         let mut known = self.depth_stencils.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = known.get(desc) {
             return Some(s.clone());
