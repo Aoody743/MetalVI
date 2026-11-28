@@ -2952,6 +2952,7 @@ impl State {
             let key = std::ptr::from_ref(heap) as usize;
             if let Some(buffer) = cached_slot(key, index, handle) {
                 Self::note_slot(index, handle, None);
+                crate::backend::metal::package::note_used(key, index);
                 if heap.samplers() {
                     sampler_buffer = Some(buffer);
                 } else {
@@ -2966,6 +2967,7 @@ impl State {
                     crate::backend::metal_slot_cache::mark(key, index, handle, generation);
                 }
                 Self::note_slot(index, handle, missing);
+                crate::backend::metal::package::note_used(key, index);
                 worst = worst.or(missing);
                 if heap.samplers() {
                     sampler_buffer = Some(buffer);
@@ -2986,6 +2988,7 @@ impl State {
             let key = std::ptr::from_ref(heap) as usize;
             if let Some(buffer) = cached_slot(key, i, handle) {
                 Self::note_slot(i, handle, None);
+                crate::backend::metal::package::note_used(key, i);
                 if heap.samplers() {
                     sampler_buffer = Some(buffer);
                 } else {
@@ -3000,6 +3003,7 @@ impl State {
                     crate::backend::metal_slot_cache::mark(key, i, handle, generation);
                 }
                 Self::note_slot(i, handle, missing);
+                crate::backend::metal::package::note_used(key, i);
                 worst = worst.or(missing);
                 if heap.samplers() {
                     sampler_buffer = Some(buffer);

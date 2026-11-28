@@ -233,12 +233,14 @@ impl Package {
         let mut graphics = Vec::new();
         if let Ok(b) = crate::read_file(&dir.join("graphics.bin")) {
             let mut r = Reader::new(&b);
-            if r.bytes(8) != Some(b"VPKGFX01".as_slice()) {
-                return Err("graphics.bin: bad magic".into());
-            }
+            let version = match r.bytes(8) {
+                Some(b"VPKGFX01") => 1,
+                Some(m) if m == draw::GRAPHICS_MAGIC.as_slice() => 2,
+                _ => return Err("graphics.bin: bad magic".into()),
+            };
             let n = r.u32().ok_or("graphics.bin: truncated")?;
             for _ in 0..n {
-                graphics.push(draw::get_graphics(&mut r).ok_or("graphics.bin: truncated")?);
+                graphics.push(draw::get_graphics(&mut r, version).ok_or("graphics.bin: truncated")?);
             }
         }
         let mut texture_defs = Vec::new();
@@ -383,6 +385,12 @@ pub(crate) struct Report {
     pub(crate) texture_uploads: u64,
     /// Texture references that could not be had (draw-side ops skipped).
     pub(crate) skipped_texture: u64,
+    /// Heap texture views whose texture the package does not hold (the heap
+    /// filter left them out: no op of the frame resolved them); zeroed.
+    pub(crate) heap_views_without_texture: u64,
+    /// Title references outside the package's memory (heap entries the
+    /// filter left out, mostly); zeroed.
+    pub(crate) unplaced_title: u64,
 }
 
 /// Fake title-heap keys for the replayed heaps in `MetalBackend::heaps`.
@@ -394,13 +402,27 @@ struct Replayer<'a> {
     heaps: HashMap<u32, (Buffer, Option<Buffer>)>,
     textures: HashMap<u32, Arc<MetalTexture>>,
     nulls: HashMap<(u32, u32), Texture>,
+    /// The package's memory ranges (`Package::ranges`): title references
+    /// outside them name memory the package does not hold.
+    placed: Vec<(u64, u64)>,
     report: Report,
+}
+
+impl Replayer<'_> {
+    fn placed(&self, va: u64) -> bool {
+        let i = self.placed.partition_point(|r| r.0 <= va);
+        i > 0 && va - self.placed[i - 1].0 < self.placed[i - 1].1
+    }
 }
 
 impl Resolver for Replayer<'_> {
     fn address(&mut self, r: &Ref) -> u64 {
         match *r {
             Ref::Null | Ref::RingTable | Ref::Template => 0,
+            Ref::Title { va, .. } if !self.placed(va) => {
+                self.report.unplaced_title += 1;
+                0
+            }
             Ref::Title { va, len } => {
                 let gpu = self.m.chunks().window(va, u64::from(len.max(1)));
                 if gpu == 0 {
@@ -414,13 +436,18 @@ impl Resolver for Replayer<'_> {
             Ref::Typed { id } => self.typed(id).map_or(0, |e| e.texture_view_id),
             Ref::Special { kind: SPECIAL_WAVE_SCRATCH, offset } => self.m.wave_scratch_gpu() + offset,
             Ref::Special { kind: SPECIAL_DIAG, offset } => metal::diag::gpu(self.m) + offset,
-            Ref::Texture { id } => match self.heap_view(id) {
-                Some(v) => v,
-                None => {
-                    self.report.zeroed_texture += 1;
-                    0
+            Ref::Texture { id } => {
+                let before = self.report.heap_views_without_texture;
+                match self.heap_view(id) {
+                    Some(v) => v,
+                    None => {
+                        if self.report.heap_views_without_texture == before {
+                            self.report.zeroed_texture += 1;
+                        }
+                        0
+                    }
                 }
-            },
+            }
             Ref::Tex { .. } => self.texture(r).map_or(0, |t| t.gpu_resource_id()),
             Ref::Special { .. } | Ref::Unknown { .. } => {
                 self.report.zeroed_unknown += 1;
@@ -442,6 +469,12 @@ impl Replayer<'_> {
         let &(resource, words, unordered) = self.pkg.textures.get(&id)?;
         if resource == 0 {
             return self.null_view(words[0], words[1]);
+        }
+        // Only on a texture the package made: `texture_entry` would otherwise
+        // make one from the title resource at that address (none here).
+        if !matches!(self.m.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&(resource as usize)), Some(Some(_))) {
+            self.report.heap_views_without_texture += 1;
+            return None;
         }
         let n = words.iter().rposition(|&w| w != u32::MAX).map_or(0, |i| i + 1);
         let words = (n > 0).then(|| &words[..n]);
@@ -547,7 +580,7 @@ impl Replayer<'_> {
 
     fn window(&self, r: &Ref) -> Option<(Buffer, u64)> {
         match *r {
-            Ref::Title { va, len } => self.m.chunks().window_buffer(va, u64::from(len.max(1))),
+            Ref::Title { va, len } if self.placed(va) => self.m.chunks().window_buffer(va, u64::from(len.max(1))),
             _ => None,
         }
     }
@@ -646,6 +679,22 @@ impl Replayer<'_> {
                     None => None,
                 };
                 DrawKind::Indirect { records, records_offset, records_va: *records_va, stride: *stride, max: *max, count, count_va: *count_va, index }
+            }
+            PDrawKind::Geometry { args, info, index, groups, object_threads, mesh_threads } => {
+                let mut info = *info;
+                let index = match index {
+                    Some(r) => {
+                        let Some((b, o)) = self.window(r) else {
+                            self.report.skipped_unmapped += 1;
+                            return None;
+                        };
+                        info[16..24].copy_from_slice(&(b.gpu_address + o).to_le_bytes());
+                        Some(b)
+                    }
+                    None => None,
+                };
+                let draw = victory_metal::msc::GeometryDraw { args: *args, info, groups: *groups, object_threads: *object_threads, mesh_threads: *mesh_threads };
+                DrawKind::Geometry { draw, _index: index }
             }
         };
         let v = d.viewport;
@@ -905,7 +954,7 @@ impl Replayer<'_> {
 /// Replays `pkg` on `m`; its memory must have been placed ([`place`]).
 pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<Report, String> {
     let _pool = victory_metal::Pool::new();
-    let mut r = Replayer { m, pkg, heaps: HashMap::new(), textures: HashMap::new(), nulls: HashMap::new(), report: Report::default() };
+    let mut r = Replayer { m, pkg, heaps: HashMap::new(), textures: HashMap::new(), nulls: HashMap::new(), placed: pkg.ranges(), report: Report::default() };
     let mut pipelines: Vec<Option<Arc<MetalCompute>>> = Vec::new();
     for def in &pkg.pipelines {
         let p = r.pipeline(def);
@@ -1030,4 +1079,32 @@ pub(crate) fn compare_textures(m: &MetalBackend, pkg: &Package) -> Result<Compar
         }
     }
     Ok(out)
+}
+
+/// Writes the replayed contents of every reference texture into
+/// `<package>/replay/textures.{idx,bin}` (the reference's record format and
+/// layout). Returns how many were written.
+pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package) -> Result<usize, String> {
+    use std::io::Write;
+    let dir = pkg.dir.join("replay");
+    crate::make_dir(&dir).map_err(|e| e.to_string())?;
+    let mut bin = std::io::BufWriter::new(std::fs::File::create(dir.join("textures.bin")).map_err(|e| e.to_string())?);
+    let mut idx = Vec::new();
+    let mut at = 0u64;
+    let mut n = 0;
+    for v in &pkg.texture_reference {
+        let Some(def) = pkg.texture_defs.get(v.id as usize) else { continue };
+        let t = m.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&(def.key as usize)).cloned().flatten();
+        let Some(bytes) = t.and_then(|t| draw::read_texture(m, &t.texture, def)) else { continue };
+        bin.write_all(&bytes).map_err(|e| e.to_string())?;
+        super::put_u32(&mut idx, v.id);
+        super::put_u32(&mut idx, u32::MAX);
+        super::put_u64(&mut idx, at);
+        super::put_u64(&mut idx, bytes.len() as u64);
+        at += bytes.len() as u64;
+        n += 1;
+    }
+    bin.flush().map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("textures.idx"), idx).map_err(|e| e.to_string())?;
+    Ok(n)
 }
