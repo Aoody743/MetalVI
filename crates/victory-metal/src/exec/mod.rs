@@ -147,6 +147,11 @@ pub struct Config {
     pub max_segments_per_cb: usize,
     /// Thread groups per command buffer (a segment over it runs alone).
     pub max_groups_per_cb: u64,
+    /// Estimated GPU time one command buffer may gather (segments join
+    /// while their estimates fit). Separate from [`Config::in_flight_ns`]
+    /// since that went to 200 ms (11-29): it must not make one command
+    /// buffer gather 200 ms of work (`VICTORY_METAL_CB_MAX_MS`, 50).
+    pub max_cb_ns: u64,
     pub barriers: BarrierPolicy,
     /// Order consecutive all-compute command buffers of a queue by the
     /// queue's `MTLFence` (GPU-only) instead of a wait on the chain event
@@ -172,6 +177,7 @@ impl Default for Config {
             max_pending: 4096,
             max_segments_per_cb: 64,
             max_groups_per_cb: 1 << 16,
+            max_cb_ns: 50_000_000,
             barriers: BarrierPolicy::Title,
             fence_chain: true,
             faults: Faults::default(),
@@ -195,6 +201,7 @@ impl Config {
             fuse_ns: env_u64("VICTORY_METAL_FUSE_MS", 250).max(1) * 1_000_000,
             max_in_flight: env_u64("VICTORY_METAL_INFLIGHT", 2).clamp(1, 16) as u32,
             in_flight_ns: env_u64("VICTORY_METAL_INFLIGHT_MS", 200).max(1) * 1_000_000,
+            max_cb_ns: env_u64("VICTORY_METAL_CB_MAX_MS", 50).max(1) * 1_000_000,
             hang_ms: env_u64("VICTORY_METAL_HANG_MS", 2000).max(1),
             encoder_stall_ms: env_u64("VICTORY_METAL_ENCODER_STALL_MS", 60_000).max(1),
             max_segments_per_cb: if per_cb == 0 { usize::MAX } else { per_cb as usize },
@@ -570,6 +577,21 @@ struct Flight {
     observers: Vec<Box<dyn FnOnce(u64) + Send>>,
     has_writes: bool,
     ring: ring::Token,
+    /// When it was committed (`VICTORY_METAL_CB_TRACE`).
+    committed: Instant,
+}
+
+/// `VICTORY_METAL_CB_TRACE=1`: one stderr line per completed command
+/// buffer (queue, sequence, label, GPU start/end, host commit and
+/// completion times), to see where the GPU sits idle between them.
+fn cb_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_CB_TRACE").as_deref() == Ok("1"))
+}
+
+fn trace_epoch() -> Instant {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *T0.get_or_init(Instant::now)
 }
 
 impl Inner {
@@ -682,6 +704,16 @@ impl Inner {
             measured = gpu;
             let (start, end) = flight.cb.gpu_interval_ns();
             (self.hooks.completed)(q, start, end);
+            if cb_trace() {
+                let t0 = trace_epoch();
+                eprintln!(
+                    "CBTRACE q={q} seq={} label={} gpu_start_us={} gpu_end_us={} commit_ms={:.3} done_ms={:.3} est_us={} writes={} segs={}",
+                    flight.seq, flight.label, start / 1000, end / 1000,
+                    flight.committed.saturating_duration_since(t0).as_secs_f64() * 1e3,
+                    Instant::now().saturating_duration_since(t0).as_secs_f64() * 1e3,
+                    flight.estimate_ns / 1000, flight.has_writes, flight.done.len()
+                );
+            }
             {
                 let mut st = lock(&self.stats);
                 st.gpu_ns[q] += gpu;
@@ -1271,7 +1303,7 @@ impl Encoder {
                 break;
             }
             let g = next.groups();
-            if groups.saturating_add(g) > cfg.max_groups_per_cb || estimate + next.estimate_ns > cfg.in_flight_ns {
+            if groups.saturating_add(g) > cfg.max_groups_per_cb || estimate + next.estimate_ns > cfg.in_flight_ns.min(cfg.max_cb_ns) {
                 break;
             }
             groups += g;
@@ -1442,7 +1474,7 @@ impl Encoder {
         if has_writes {
             qs.writes_out.fetch_add(1, Ordering::AcqRel);
         }
-        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token };
+        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() } };
         if cfg.sync {
             cb.commit();
             drop(commits);
