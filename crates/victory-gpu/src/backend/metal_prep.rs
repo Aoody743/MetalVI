@@ -87,11 +87,15 @@ pub(crate) fn mode() -> Mode {
 }
 
 /// Whether descriptor writes resolve buffer views over wrapped memory at
-/// once (`VICTORY_METAL_PREP_EAGER=0`: all at the next bind).
+/// once (`VICTORY_METAL_PREP_EAGER=1`; default: all at the next bind of the
+/// heap). Off by default since main's xmem mirrors (`8c63f49`): finding a
+/// range's home (`Chunks::resident_window`) may make a mirror mapping, which
+/// a descriptor never used would then hold for nothing (and count against
+/// `VICTORY_XMEM_MIRRORS`), made on the title's writing thread.
 fn eager() -> bool {
     let mut v = EAGER.load(Relaxed);
     if v == UNSET {
-        let on = std::env::var("VICTORY_METAL_PREP_EAGER").as_deref() != Ok("0");
+        let on = std::env::var("VICTORY_METAL_PREP_EAGER").as_deref() == Ok("1");
         let _ = EAGER.compare_exchange(UNSET, u8::from(on), Relaxed, Relaxed);
         v = EAGER.load(Relaxed);
     }
@@ -669,8 +673,8 @@ fn resolve(m: &MetalBackend, handle: u64) -> Resolved {
 
 /// At a descriptor write: a raw or structured buffer view (or a constant
 /// buffer) over memory a wrapper already holds, without making one (no
-/// span, no Metal call; the chunks lock only if free). The same entry
-/// `metal_heap::entry` makes.
+/// span, no Metal call; the chunks lock only if free; the range's home may
+/// make an xmem mirror, see [`eager`]). The same entry `metal_heap::entry` makes.
 fn resolve_resident(handle: u64) -> Option<Resolved> {
     let m = backend()?;
     let view = crate::descriptor::view(handle)?;
