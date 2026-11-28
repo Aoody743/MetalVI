@@ -42,6 +42,23 @@ pub(crate) fn draws_on() -> bool {
     }) && !DRAWS_BROKEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `VICTORY_METAL_RECTS=triangles` (experiment): rectangles drawn as their
+/// first triangle, without MSC's geometry emulation.
+pub(crate) fn rects_as_triangles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_RECTS").is_ok_and(|v| v == "triangles"))
+}
+
+/// The console's rectangle topology type (`pipeline::host`).
+const RECTANGLE_TYPE: i32 = 19;
+
+/// Whether the draws of host pipeline `p` will ask for its rectangle-emulation
+/// variant (a prediction for the prebuild: the draw's own topology decides,
+/// see `draw.rs` `metal_draw`): a pipeline made for the console's rectangles.
+pub(crate) fn draws_rects(p: &HostPipeline) -> bool {
+    !p.mesh && !rects_as_triangles() && p.metal_input.as_ref().is_some_and(|i| i.primitive_topology_type == RECTANGLE_TYPE)
+}
+
 /// Set when a submission with draws faulted on the GPU: Metal then ignores
 /// the process's submissions for a while, compute too, so draws stop.
 pub(crate) static DRAWS_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -96,9 +113,17 @@ fn single_source(f: u8) -> u8 {
 impl MetalBackend {
     /// The Metal pipeline of title graphics pipeline `key` (normal or rectangle-emulation), made on first use.
     pub(crate) fn graphics_pipeline(&self, key: usize, p: &HostPipeline, rects: bool) -> Option<Arc<MetalGraphics>> {
-        if let Some(known) = self.graphics.lock().unwrap_or_else(|e| e.into_inner()).get(&(key, rects)) {
-            return known.clone();
+        let (made, found) = self.graphics.get_or_build((key, rects), || self.build_graphics(p, rects));
+        if found == super::metal_prebuild::Found::Fresh && self.graphics.offered(&(key, !rects)) {
+            super::metal_prebuild::note_mispredicted();
         }
+        made
+    }
+
+    /// Makes the Metal pipeline of a graphics pipeline (at its first use or
+    /// on a prebuild worker): timed, logged if refused, its source kept for
+    /// frame packages.
+    pub(crate) fn build_graphics(&self, p: &HostPipeline, rects: bool) -> Option<Arc<MetalGraphics>> {
         let started = std::time::Instant::now();
         let made = {
             let _split = super::metal_split::scope(super::metal_split::B::Compile);
@@ -117,7 +142,6 @@ impl MetalBackend {
         }
         let made = made.ok().map(Arc::new);
         super::metal::package::draw::note_graphics(&made, p, rects);
-        self.graphics.lock().unwrap_or_else(|e| e.into_inner()).insert((key, rects), made.clone());
         made
     }
 
@@ -1251,7 +1275,10 @@ pub(crate) mod compile_timing {
                 ms(3),
                 ms(4)
             );
-            tracing::info!(total, by = %by.join(" "), parts, slowest = ?slow, "Metal pipeline compile time by kind");
+            // With prebuilding on, these include the workers' builds; the
+            // title thread's share is `title_builds` in `prebuild`.
+            let prebuild = if super::super::metal_prebuild::enabled() { super::super::metal_prebuild::summary() } else { "off".into() };
+            tracing::info!(total, by = %by.join(" "), parts, slowest = ?slow, prebuild, "Metal pipeline compile time by kind");
         }
     }
 }
@@ -1292,7 +1319,7 @@ pub(crate) mod rect_conv {
     }
 
     fn write(path: &std::path::Path, bytes: &[u8]) {
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let tmp = crate::backend::metal::tmp_path(path);
         if std::fs::write(&tmp, bytes).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }

@@ -2248,10 +2248,7 @@ impl State {
         if crate::backend::metal_draw::trace_scene() && crate::backend::metal_draw::trace_pipeline(&p.name) {
             tracing::info!(frame=crate::frame::current(), topology=self.topology, detail=%self.op_text("draw".into(), false), "scene request");
         }
-        // `VICTORY_METAL_RECTS=triangles` (experiment): rectangles drawn as
-        // their first triangle, without MSC's geometry emulation.
-        static RECTS_AS_TRIANGLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let as_triangles = *RECTS_AS_TRIANGLES.get_or_init(|| std::env::var("VICTORY_METAL_RECTS").is_ok_and(|v| v == "triangles"));
+        let as_triangles = crate::backend::metal_draw::rects_as_triangles();
         let rects = self.topology == RECTANGLES && !p.mesh && !matches!(kind, DrawKindIn::Mesh { .. }) && !as_triangles;
         let Some(g) = m.graphics_pipeline(self.pipeline, p, rects) else {
             count_draw(DrawDrop::NoPipeline);

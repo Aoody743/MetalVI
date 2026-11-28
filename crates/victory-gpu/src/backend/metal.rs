@@ -576,7 +576,7 @@ pub(crate) struct MetalBackend {
     pub(crate) queue: Queue,
     pub(crate) chunks: Mutex<Chunks>,
     /// By title pipeline object (its address); `None`: refused, not asked again.
-    compute: Mutex<HashMap<usize, Option<Arc<MetalCompute>>>>,
+    compute: super::metal_prebuild::Cache<usize, MetalCompute>,
     /// Metal view heaps (bind point 0), by title heap object.
     heaps: Mutex<HashMap<usize, MetalHeap>>,
     /// Texture buffer views for typed buffer views, by (title address,
@@ -602,7 +602,7 @@ pub(crate) struct MetalBackend {
     /// The GPU detile kernels, compiled on first use (`None`: they failed).
     detiler: OnceLock<Option<super::metal_detile::Detiler>>,
     /// Graphics pipelines by (title pipeline object, rectangle emulation) (`None`: refused).
-    pub(crate) graphics: Mutex<HashMap<(usize, bool), Option<Arc<super::metal_draw::MetalGraphics>>>>,
+    pub(crate) graphics: super::metal_prebuild::Cache<(usize, bool), super::metal_draw::MetalGraphics>,
     /// Depth-stencil states by description.
     pub(crate) depth_stencils: Mutex<HashMap<victory_metal::render::DepthStencilDesc, victory_metal::render::DepthStencilState>>,
     /// Render target views in another pixel format, by (resource, format).
@@ -694,9 +694,71 @@ pub(crate) fn stall_locks() -> impl Iterator<Item = (&'static str, usize)> {
     ])
 }
 
+/// Hook (`pipeline::make`): the host pipeline of title pipeline `title`
+/// (owned by `owner`) was made: the Metal pipeline its first use would make
+/// is queued on the prebuild workers ([`super::metal_prebuild`]). Only once
+/// the backend runs (it is never started from here), and only while the
+/// title pipeline is alive (its address names it in the caches).
+pub(crate) fn prebuild(title: usize, owner: &Arc<crate::pipeline::make::Pending>) {
+    if title == 0 || mode() == Mode::Off || !super::metal_prebuild::enabled() {
+        return;
+    }
+    let m = {
+        // Host pipelines made before the backend runs wait for it (M1: the
+        // early list starts 0.7 s before the backend). Asked under the lock
+        // the backend's start drains it under ([`prebuild_deferred`]).
+        let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        match BACKEND.get() {
+            Some(Some(m)) => m,
+            Some(None) => return,
+            None => {
+                deferred.push(Arc::downgrade(owner));
+                HAS_DEFERRED.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+        }
+    };
+    let Some(p) = owner.host() else { return };
+    let alive = || owner.title() == title;
+    let o = owner.clone();
+    if p.compute {
+        m.compute.offer(title, alive, move || m.build_compute(o.host()?));
+    } else if super::metal_draw::draws_on() {
+        let rects = super::metal_draw::draws_rects(p);
+        m.graphics.offer((title, rects), alive, move || m.build_graphics(o.host()?, rects));
+    }
+}
+
+/// Host pipelines made before the backend ran, to prebuild once it runs.
+static DEFERRED: Mutex<Vec<std::sync::Weak<crate::pipeline::make::Pending>>> = Mutex::new(Vec::new());
+static HAS_DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Prebuilds what waited for the backend (after it started).
+fn prebuild_deferred() {
+    let waiting = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+    HAS_DEFERRED.store(false, std::sync::atomic::Ordering::Release);
+    let n = waiting.len();
+    for owner in waiting.iter().filter_map(std::sync::Weak::upgrade) {
+        prebuild(owner.title(), &owner);
+    }
+    tracing::info!(pipelines = n, "Metal pipeline prebuild: host pipelines made before the backend started, queued");
+}
+
+/// Hook (title pipeline released): its address may name another pipeline
+/// next, so what the caches keep under it goes (only while prebuilding is
+/// on, which may queue pipelines of title pipelines never drawn with).
+pub(crate) fn prebuild_forget(title: usize) {
+    if title == 0 || !super::metal_prebuild::enabled() {
+        return;
+    }
+    let Some(Some(m)) = BACKEND.get() else { return };
+    m.compute.forget(&[title]);
+    m.graphics.forget(&[(title, false), (title, true)]);
+}
+
 /// The backend, made on first use when [`mode`] is not `Off`.
 pub(crate) fn backend() -> Option<&'static MetalBackend> {
-    BACKEND
+    let b = BACKEND
         .get_or_init(|| {
             if mode() == Mode::Off {
                 return None;
@@ -712,7 +774,11 @@ pub(crate) fn backend() -> Option<&'static MetalBackend> {
                 }
             }
         })
-        .as_ref()
+        .as_ref();
+    if HAS_DEFERRED.load(std::sync::atomic::Ordering::Relaxed) {
+        prebuild_deferred();
+    }
+    b
 }
 
 impl MetalBackend {
@@ -743,14 +809,14 @@ impl MetalBackend {
             device,
             queue,
             chunks: Mutex::new(chunks),
-            compute: Mutex::new(HashMap::new()),
+            compute: Default::default(),
             heaps: Mutex::new(HashMap::new()),
             typed: Mutex::new(HashMap::new()),
             samplers: Mutex::new(HashMap::new()),
             sampler_states: Mutex::new(HashMap::new()),
             static_sampler_tables: Mutex::new(HashMap::new()),
             detiler: OnceLock::new(),
-            graphics: Mutex::new(HashMap::new()),
+            graphics: Default::default(),
             depth_stencils: Mutex::new(HashMap::new()),
             target_views: Mutex::new(HashMap::new()),
             wave_scratch: OnceLock::new(),
@@ -834,9 +900,13 @@ impl MetalBackend {
     /// address), made from its host pipeline's translated shader on first
     /// use. `None` if Metal Shader Converter or Metal refused it.
     pub(crate) fn compute_pipeline(&self, key: usize, p: &HostPipeline) -> Option<Arc<MetalCompute>> {
-        if let Some(known) = self.compute.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return known.clone();
-        }
+        self.compute.get_or_build(key, || self.build_compute(p)).0
+    }
+
+    /// Makes the Metal pipeline of a compute pipeline (at its first use or
+    /// on a prebuild worker): timed, logged if refused, its source kept for
+    /// frame packages.
+    pub(crate) fn build_compute(&self, p: &HostPipeline) -> Option<Arc<MetalCompute>> {
         let started = std::time::Instant::now();
         let made = {
             let _split = super::metal_split::scope(super::metal_split::B::Compile);
@@ -849,7 +919,6 @@ impl MetalBackend {
         }
         let made = made.ok().map(Arc::new);
         package::note_compute(&made, p);
-        self.compute.lock().unwrap_or_else(|e| e.into_inner()).insert(key, made.clone());
         made
     }
 
@@ -2519,7 +2588,7 @@ impl MetalBackend {
         }
         let (pso, mut converted) = self.device.compute_pipeline_dxil(&host.dxil, &params, &samplers).map_err(|e| e.to_string())?;
         if let Some(path) = &path {
-            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            let tmp = tmp_path(path);
             if std::fs::write(&tmp, converted.to_bytes()).is_ok() {
                 let _ = std::fs::rename(&tmp, path);
             }
@@ -2547,6 +2616,16 @@ pub(crate) fn msc_known_crash(shader: &str) -> Option<String> {
         return None;
     }
     Some(format!("Metal Shader Converter crashes on compute {known} (InstCombine): not converted"))
+}
+
+/// A temporary name beside `path` that no other writer uses: pipelines are
+/// made on several threads (prebuild workers, recording threads), and two
+/// may convert the same shader at once; each writes its own file, then
+/// renames it into place.
+pub(crate) fn tmp_path(path: &std::path::Path) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("tmp{}.{n}", std::process::id()))
 }
 
 /// Where Metal Shader Converter's output for a shader and root signature is
@@ -2801,7 +2880,7 @@ pub(crate) fn convert_cached(host: &HostShader, stage: victory_metal::msc::Stage
     }
     let c = victory_metal::msc::convert(&host.dxil, stage, &params, &samplers).map_err(|e| e.to_string())?;
     if let Some(path) = &path {
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let tmp = tmp_path(path);
         if std::fs::write(&tmp, c.to_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
@@ -2921,6 +3000,10 @@ mod mesh32k_tests;
 #[cfg(test)]
 #[path = "metal_entry_compile_tests.rs"]
 mod entry_compile_tests;
+
+#[cfg(test)]
+#[path = "metal_prebuild_tests.rs"]
+mod prebuild_tests;
 
 /// Names what a command buffer that does not complete was running: a
 /// GPU-side hang (a shader that never ends) blocks `cb.wait()` with no
