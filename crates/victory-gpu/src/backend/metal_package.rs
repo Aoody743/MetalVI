@@ -820,6 +820,34 @@ pub(crate) fn settings() -> Option<&'static Settings> {
 /// The recording in progress (between the presents of frames n-1 and n).
 static ACTIVE: Mutex<Option<Recorder>> = Mutex::new(None);
 
+/// Heap slots the frame's draws and dispatches resolved (`draw.rs`, beside
+/// `note_slot`), collected from the present of frame n-2 on: only their
+/// buffers and texture views count as referenced. Every bound heap holds
+/// nearly every resource of the title (2026-11-28 run t3f5-r3: 610k
+/// entries, 32,651 textures and 1.9 GB of pages in the frame's first run).
+static COLLECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static USED: Mutex<Option<std::collections::HashSet<(usize, u32)>>> = Mutex::new(None);
+
+/// Hook (`draw.rs`): slot `index` of title heap `heap` was resolved for an op.
+pub(crate) fn note_used(heap: usize, index: u32) {
+    if !COLLECT.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    USED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((heap, index));
+}
+
+/// Collects used heap slots from now on (tests; the game starts at frame n-2).
+pub(crate) fn collect_used(on: bool) {
+    COLLECT.store(on, std::sync::atomic::Ordering::Relaxed);
+    if !on {
+        *USED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn used(heap: usize, index: u32) -> bool {
+    USED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|u| u.contains(&(heap, index)))
+}
+
 /// Hook (`queue::run_metal_checked`): runs `ops`, recording them first
 /// when a package is being recorded.
 pub(crate) fn run(m: &MetalBackend, ops: &[Arc<MetalOp>]) -> bool {
@@ -837,14 +865,40 @@ pub(crate) fn run(m: &MetalBackend, ops: &[Arc<MetalOp>]) -> bool {
     ok
 }
 
+/// Free bytes for the caller on the volume of `dir`.
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated path and one out value; the others may be null.
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
 /// Hook (`queue::present`): frame `frame` was presented; starts the
 /// recording after frame n-1 and writes it out at frame n.
 pub(crate) fn frame_presented(frame: u64) {
     let Some(s) = settings() else { return };
+    if frame + 2 == s.frame {
+        collect_used(true);
+    }
     if frame + 1 == s.frame {
+        // A package must fit with room to spare: refused below cap + 5 GiB free.
+        let need = s.cap + (5 << 30);
+        let _ = crate::make_dir(&s.dir);
+        match free_bytes(&s.dir) {
+            Some(free) if free >= need => {}
+            free => {
+                tracing::error!(free_mb = free.map(|f| f >> 20), need_mb = need >> 20, dir = %s.dir.display(),
+                    "frame package: not enough free disk (cap + 5 GiB); not recording");
+                collect_used(false);
+                return;
+            }
+        }
         let dir = s.dir.join(format!("framepkg-f{:06}-{}", s.frame, std::process::id()));
         match Recorder::new(&dir, s.frame, s.cap) {
-            Ok(r) => {
+            Ok(mut r) => {
+                r.heap_filter = true;
                 tracing::warn!(dir = %dir.display(), "frame package: recording");
                 *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             }
@@ -852,6 +906,7 @@ pub(crate) fn frame_presented(frame: u64) {
         }
     } else if frame == s.frame {
         let Some(r) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        collect_used(false);
         let backend = super::BACKEND.get().and_then(Option::as_ref);
         match r.finish(backend) {
             Ok(st) => tracing::warn!(runs = st.runs, ops = st.ops, unknown = st.unknown, memory_mb = st.memory_bytes >> 20, stopped = ?st.stopped, "frame package: written"),
@@ -900,6 +955,8 @@ pub(crate) struct Stats {
     pub(crate) unreadable_pages: u64,
     pub(crate) memory_bytes: u64,
     pub(crate) heap_entries: u64,
+    /// Heap entries not resolved by any op (their contents left out; counted per run).
+    pub(crate) heap_entries_unused: u64,
     pub(crate) reference_pages: u64,
     pub(crate) cpu_changed_after: u64,
     pub(crate) remaps: u64,
@@ -939,6 +996,22 @@ pub(crate) struct Recorder {
     graphics_bin: Vec<u8>,
     /// Textures the run being recorded may write.
     pending_written: BTreeSet<u32>,
+    /// Only heap slots noted as used ([`note_used`]) count as referenced.
+    pub(crate) heap_filter: bool,
+}
+
+/// The state of a recording before a run ([`Recorder::stop`]).
+struct Checkpoint {
+    memory_at: u64,
+    memory_idx: usize,
+    memory_bytes: u64,
+    page_versions: u64,
+    pages: u64,
+    heaps_bin: usize,
+    /// Pages first seen in the run, and earlier hashes it replaced.
+    new_pages: Vec<u64>,
+    hashes: Vec<(u64, [u8; 32])>,
+    tex: draw::TexCheckpoint,
 }
 
 /// `memory.idx` record: `va u64 | len u32 | epoch u32 | offset u64 | flags u32`.
@@ -991,6 +1064,7 @@ impl Recorder {
             graphics: HashMap::new(),
             graphics_bin: Vec::new(),
             pending_written: BTreeSet::new(),
+            heap_filter: false,
         })
     }
 
@@ -1283,7 +1357,13 @@ impl Recorder {
                     }
                 }
             }
-            for e in &s.entries {
+            for (i, e) in s.entries.iter().enumerate() {
+                if self.heap_filter && !used(key, i as u32) {
+                    if !matches!(e.gpu, Ref::Null) || !matches!(e.view, Ref::Null) {
+                        self.stats.heap_entries_unused += 1;
+                    }
+                    continue;
+                }
                 if let Ref::Title { va, len } = e.gpu {
                     ranges.push((va, u64::from(len)));
                 }
@@ -1303,6 +1383,7 @@ impl Recorder {
         if self.stats.stopped.is_some() {
             return Vec::new();
         }
+        let mut cp = self.checkpoint();
         let map = self.address_map(m);
         let texmap = draw::TexMap::of(m);
         let pops = self.translate(&map, &texmap, ops);
@@ -1361,16 +1442,18 @@ impl Recorder {
                 None => {
                     self.stats.pages += 1;
                     self.pages.insert(p, Page { hash, gpu_written: false });
+                    cp.new_pages.push(p);
                     true
                 }
                 Some(page) => page.hash != hash,
             };
             if store {
                 if self.stats.memory_bytes + self.tex_stats.bytes + len > self.cap {
-                    self.stats.stopped = Some(format!("memory cap ({} MiB) reached at run {}", self.cap >> 20, self.run));
+                    self.stop(cp, format!("cap ({} MiB) reached by memory at run {}: that run and the later ones are not recorded", self.cap >> 20, self.run));
                     return Vec::new();
                 }
                 if let Some(page) = self.pages.get_mut(&p) {
+                    cp.hashes.push((p, page.hash));
                     page.hash = hash;
                 }
                 self.write_page(p, &bytes);
@@ -1378,8 +1461,8 @@ impl Recorder {
             seen.push((p, hash));
         }
         let room = self.cap.saturating_sub(self.stats.memory_bytes);
-        if !self.tex.snapshot(m, &texmap, &texture_ids, self.run, room, &mut self.tex_stats) {
-            self.stats.stopped = Some(format!("cap ({} MiB) reached by textures at run {}", self.cap >> 20, self.run));
+        if let Err(why) = self.tex.snapshot(m, &texmap, &texture_ids, self.run, room, &mut self.tex_stats) {
+            self.stop(cp, format!("{why} at run {}: that run and the later ones are not recorded", self.run));
             return Vec::new();
         }
         self.pending_written = written;
@@ -1388,6 +1471,46 @@ impl Recorder {
         self.run += 1;
         self.stats.runs = self.run;
         seen
+    }
+
+    /// Where the files stand before a run (to drop the run again).
+    fn checkpoint(&mut self) -> Checkpoint {
+        Checkpoint {
+            memory_at: self.memory_at,
+            memory_idx: self.memory_idx.len(),
+            memory_bytes: self.stats.memory_bytes,
+            page_versions: self.stats.page_versions,
+            pages: self.stats.pages,
+            heaps_bin: self.heaps_bin.len(),
+            new_pages: Vec::new(),
+            hashes: Vec::new(),
+            tex: self.tex.checkpoint(&self.tex_stats),
+        }
+    }
+
+    /// Stops recording: what the run being recorded stored is taken back
+    /// (the files end with the last whole run), and `why` goes in the manifest.
+    fn stop(&mut self, cp: Checkpoint, why: String) {
+        tracing::warn!(run = self.run, %why, "frame package: recording stopped");
+        let _ = self.memory_bin.flush();
+        let file = self.memory_bin.get_mut();
+        let ok = file.set_len(cp.memory_at).is_ok() && std::io::Seek::seek(file, std::io::SeekFrom::Start(cp.memory_at)).is_ok();
+        self.memory_at = cp.memory_at;
+        self.memory_idx.truncate(cp.memory_idx);
+        self.heaps_bin.truncate(cp.heaps_bin);
+        self.stats.memory_bytes = cp.memory_bytes;
+        self.stats.page_versions = cp.page_versions;
+        self.stats.pages = cp.pages;
+        for p in cp.new_pages {
+            self.pages.remove(&p);
+        }
+        for (p, hash) in cp.hashes.into_iter().rev() {
+            if let Some(page) = self.pages.get_mut(&p) {
+                page.hash = hash;
+            }
+        }
+        let ok = ok && self.tex.rollback(cp.tex, &mut self.tex_stats);
+        self.stats.stopped = Some(if ok { why } else { format!("{why} (the blobs could not be cut back: do not replay)") });
     }
 
     fn unknown(&mut self, raw: u64) {
@@ -1540,7 +1663,7 @@ impl Recorder {
         let samples = s.unknown_samples.iter().map(|v| format!("\"{v:#x}\"")).collect::<Vec<_>>().join(", ");
         let hashes = hashes.iter().map(|(n, h)| format!("    \"{n}\": \"{h}\"")).collect::<Vec<_>>().join(",\n");
         format!(
-            "{{\n  \"format\": \"victory-frame-package\",\n  \"version\": {VERSION},\n  \"frame\": {},\n  \"crate_version\": \"{}\",\n  \"commit\": \"{}\",\n  \"debug_assertions\": {},\n  \"diagnostics\": {},\n  \"msc_cache_key\": \"msc-4.0.3/bounds-check/v1\",\n  \"runs\": {},\n  \"ops\": {},\n  \"dispatches\": {},\n  \"indirect_dispatches\": {},\n  \"buffer_copies\": {},\n  \"ops_by_kind\": {{{kinds}}},\n  \"unsupported_ops_by_kind\": {{{unsupported}}},\n  \"unknown_addresses\": {},\n  \"heap_unknown\": {},\n  \"unknown_samples\": [{samples}],\n  \"heap_texture_view_refs\": {},\n  \"memory_directory_refs\": {},\n  \"pipelines\": {},\n  \"pipelines_without_source\": {},\n  \"pages\": {},\n  \"page_versions\": {},\n  \"unreadable_pages\": {},\n  \"memory_bytes\": {},\n  \"cap_bytes\": {},\n  \"heap_entries_written\": {},\n  \"reference_pages\": {},\n  \"pages_changed_by_cpu_after_last_run\": {},\n  \"remaps_under_spans_during_frame\": {},\n  \"stopped\": {},\n  \"graphics_pipelines\": {},\n  \"graphics_pipelines_without_source\": {},\n  \"textures\": {},\n  \"texture_versions\": {},\n  \"texture_bytes\": {},\n  \"textures_not_read\": {},\n  \"textures_with_stencil_twins\": {},\n  \"reference_textures\": {},\n  \"files\": {{\n{hashes}\n  }},\n  \"env\": {{\n{env}\n  }}\n}}\n",
+            "{{\n  \"format\": \"victory-frame-package\",\n  \"version\": {VERSION},\n  \"frame\": {},\n  \"crate_version\": \"{}\",\n  \"commit\": \"{}\",\n  \"debug_assertions\": {},\n  \"diagnostics\": {},\n  \"msc_cache_key\": \"msc-4.0.3/bounds-check/v1\",\n  \"runs\": {},\n  \"ops\": {},\n  \"dispatches\": {},\n  \"indirect_dispatches\": {},\n  \"buffer_copies\": {},\n  \"ops_by_kind\": {{{kinds}}},\n  \"unsupported_ops_by_kind\": {{{unsupported}}},\n  \"unknown_addresses\": {},\n  \"heap_unknown\": {},\n  \"unknown_samples\": [{samples}],\n  \"heap_texture_view_refs\": {},\n  \"memory_directory_refs\": {},\n  \"pipelines\": {},\n  \"pipelines_without_source\": {},\n  \"pages\": {},\n  \"page_versions\": {},\n  \"unreadable_pages\": {},\n  \"memory_bytes\": {},\n  \"cap_bytes\": {},\n  \"heap_entries_written\": {},\n  \"heap_entries_unused_per_run_sum\": {},\n  \"reference_pages\": {},\n  \"pages_changed_by_cpu_after_last_run\": {},\n  \"remaps_under_spans_during_frame\": {},\n  \"stopped\": {},\n  \"graphics_pipelines\": {},\n  \"graphics_pipelines_without_source\": {},\n  \"textures\": {},\n  \"texture_versions\": {},\n  \"texture_bytes\": {},\n  \"textures_not_read\": {},\n  \"textures_with_stencil_twins\": {},\n  \"reference_textures\": {},\n  \"files\": {{\n{hashes}\n  }},\n  \"env\": {{\n{env}\n  }}\n}}\n",
             self.frame,
             env!("CARGO_PKG_VERSION"),
             option_env!("VICTORY_GIT_COMMIT").unwrap_or("unknown"),
@@ -1563,6 +1686,7 @@ impl Recorder {
             s.memory_bytes,
             self.cap,
             s.heap_entries,
+            s.heap_entries_unused,
             s.reference_pages,
             s.cpu_changed_after,
             s.remaps,

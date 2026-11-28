@@ -1168,6 +1168,8 @@ pub(crate) struct TextureRecorder {
     idx: Vec<u8>,
     bin: std::io::BufWriter<std::fs::File>,
     at: u64,
+    /// Hashes replaced since the last checkpoint.
+    undo: Vec<(u32, Option<[u8; 32]>)>,
 }
 
 /// `textures.idx` / `reference/textures.idx` record: `id u32 | epoch u32 | offset u64 | len u64`.
@@ -1184,6 +1186,13 @@ pub(crate) struct TexStats {
     pub(crate) reference: u64,
 }
 
+/// The texture files before a run ([`TextureRecorder::rollback`]).
+pub(crate) struct TexCheckpoint {
+    idx: usize,
+    at: u64,
+    stats: TexStats,
+}
+
 impl TextureRecorder {
     pub(crate) fn new(dir: &std::path::Path) -> std::io::Result<Self> {
         Ok(Self {
@@ -1193,6 +1202,7 @@ impl TextureRecorder {
             idx: Vec::new(),
             bin: std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(dir.join("textures.bin"))?),
             at: 0,
+            undo: Vec::new(),
         })
     }
 
@@ -1227,8 +1237,9 @@ impl TextureRecorder {
 
     /// Before run `run`: the contents of textures `ids` that are new, or
     /// (title-filled ones) changed since; at most `room` bytes of
-    /// textures in all. False when the room ran out.
-    pub(crate) fn snapshot(&mut self, m: &MetalBackend, map: &TexMap, ids: &BTreeSet<u32>, run: u32, room: u64, stats: &mut TexStats) -> bool {
+    /// textures in all: past it, or when `textures.bin` cannot be written,
+    /// an error (the caller takes the run back).
+    pub(crate) fn snapshot(&mut self, m: &MetalBackend, map: &TexMap, ids: &BTreeSet<u32>, run: u32, room: u64, stats: &mut TexStats) -> Result<(), &'static str> {
         for &id in ids {
             let s = &self.states[id as usize];
             if s.unread || (s.hash.is_some() && s.def.writable()) {
@@ -1245,9 +1256,13 @@ impl TextureRecorder {
             if self.states[id as usize].hash == Some(hash) {
                 continue;
             }
-            if stats.bytes + bytes.len() as u64 > room || self.bin.write_all(&bytes).is_err() {
-                return false;
+            if stats.bytes + bytes.len() as u64 > room {
+                return Err("cap reached by textures");
             }
+            if self.bin.write_all(&bytes).is_err() {
+                return Err("textures.bin could not be written");
+            }
+            self.undo.push((id, self.states[id as usize].hash));
             put_u32(&mut self.idx, id);
             put_u32(&mut self.idx, run);
             put_u64(&mut self.idx, self.at);
@@ -1257,7 +1272,29 @@ impl TextureRecorder {
             stats.versions += 1;
             self.states[id as usize].hash = Some(hash);
         }
-        true
+        Ok(())
+    }
+
+    /// Where the texture files stand before a run.
+    pub(crate) fn checkpoint(&mut self, stats: &TexStats) -> TexCheckpoint {
+        self.undo.clear();
+        TexCheckpoint { idx: self.idx.len(), at: self.at, stats: *stats }
+    }
+
+    /// Takes back what was stored since `cp`; false if `textures.bin`
+    /// could not be cut back.
+    pub(crate) fn rollback(&mut self, cp: TexCheckpoint, stats: &mut TexStats) -> bool {
+        let _ = self.bin.flush();
+        let file = self.bin.get_mut();
+        let ok = file.set_len(cp.at).is_ok() && std::io::Seek::seek(file, std::io::SeekFrom::Start(cp.at)).is_ok();
+        self.idx.truncate(cp.idx);
+        self.at = cp.at;
+        for (id, hash) in std::mem::take(&mut self.undo).into_iter().rev() {
+            self.states[id as usize].hash = hash;
+        }
+        let (textures, unread, twins) = (stats.textures, stats.unread, stats.twins);
+        *stats = TexStats { textures, unread, twins, ..cp.stats };
+        ok
     }
 
     /// The textures a run may have written.
