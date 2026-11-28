@@ -212,6 +212,7 @@ From a copy you own, dumped by you. We can't help with obtaining game files, and
 Contributions from people **and AI coding agents** are welcome. Work is split into small, objectively checkable tasks (pure functions with tests, byte-exact GPU-vs-CPU comparisons, native Metal probes, frame-package replays), so a contribution can be verified without the game.
 - Never commit anything from the game — including screenshots. `cargo xtask policy` and the pre-commit hook enforce this (see `docs/asset-policy.md`).
 - Please include how you verified a change (commands and output) in your PR.
+- GPU tests without the game, on a Mac with victorymetal installed: `scripts/macos/build-fixtures.sh` builds the test shaders from `tests/fixtures/shaders` (once), and `scripts/macos/gpu-tests.sh --ignored` runs every Metal test in a process of its own.
 
 ## Legal
 
