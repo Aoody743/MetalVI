@@ -316,3 +316,98 @@ fn prebuilt_rect_pipelines_draw_identically() {
     }
     println!("prebuild: {}", crate::backend::metal_prebuild::summary());
 }
+
+/// A frame package's pipelines (default f941), made one after another on
+/// this thread and then on the prebuild workers, timed: compute from their
+/// DXIL through Metal Shader Converter (no cached conversion), graphics from
+/// their converted libraries (`package::draw::build_graphics`). The two must
+/// agree pipeline by pipeline (made or refused, top levels, thread groups).
+/// `VICTORY_FRAMEPKG=<dir>` picks the package; `VICTORY_PREBUILD_LIMIT=<n>`
+/// the first n of each kind.
+#[test]
+#[ignore = "needs a frame package (VICTORY_FRAMEPKG)"]
+fn package_pipelines_prebuilt_in_parallel() {
+    use super::package::replay::{DefSource, Package};
+    use super::package::draw;
+    use std::time::Instant;
+    let dir = std::env::var_os("VICTORY_FRAMEPKG").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        std::path::PathBuf::from(r"Z:\Users\aoody743\Documents\GTA VI\metal-backend\framepkg\framepkg-f000941-32")
+    });
+    if !dir.join("graphics.bin").exists() {
+        println!("SKIP: no frame package");
+        return;
+    }
+    let limit = std::env::var("VICTORY_PREBUILD_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let pkg: &'static Package = Box::leak(Box::new(Package::open(&dir).unwrap()));
+    let _pool = victory_metal::Pool::new();
+    let b: &'static MetalBackend = Box::leak(Box::new(MetalBackend::new().unwrap()));
+    let compute = |i: usize| -> Option<Arc<super::MetalCompute>> {
+        let def = &pkg.pipelines[i];
+        let Some(DefSource::Dxil { dxil, params, samplers, .. }) = &def.source else { return None };
+        let (pso, mut c) = b.device.compute_pipeline_dxil(dxil, params, samplers).ok()?;
+        b.bind_static_samplers(&mut c.top_level, params.len(), samplers).ok()?;
+        Some(Arc::new(super::MetalCompute { cost_ns: Default::default(), name: def.name.clone(), pso, threadgroup: c.threadgroup.map(u64::from), top_level: c.top_level }))
+    };
+    let graphics = |i: usize| draw::build_graphics(b, &pkg.graphics[i]).ok().map(Arc::new);
+    let nc = pkg.pipelines.iter().filter(|d| matches!(d.source, Some(DefSource::Dxil { .. }))).count().min(limit);
+    let cs: Vec<usize> = (0..pkg.pipelines.len()).filter(|&i| matches!(pkg.pipelines[i].source, Some(DefSource::Dxil { .. }))).take(nc).collect();
+    let gs: Vec<usize> = (0..pkg.graphics.len()).filter(|&i| pkg.graphics[i].source.is_some()).take(limit).collect();
+    let rects = gs.iter().filter(|&&i| pkg.graphics[i].geometry.is_some()).count();
+    println!("PREBUILD package {}: compute {} graphics {} (rectangle {rects})", dir.display(), cs.len(), gs.len());
+
+    // One after another, as first uses on the title thread made them.
+    let serial: &'static (Cache<usize, super::MetalCompute>, Cache<usize, MetalGraphics>) = Box::leak(Box::default());
+    let t = Instant::now();
+    for &i in &cs {
+        serial.0.get_or_build(i, || compute(i));
+    }
+    let serial_compute = t.elapsed();
+    let t = Instant::now();
+    for &i in &gs {
+        serial.1.get_or_build(i, || graphics(i));
+    }
+    let serial_graphics = t.elapsed();
+
+    // On the workers.
+    let pre: &'static (Cache<usize, super::MetalCompute>, Cache<usize, MetalGraphics>) = Box::leak(Box::default());
+    let t = Instant::now();
+    for &i in &cs {
+        pre.0.offer(i, || true, move || compute(i));
+    }
+    for &i in &gs {
+        pre.1.offer(i, || true, move || graphics(i));
+    }
+    assert!(drain(Duration::from_secs(600)));
+    let parallel = t.elapsed();
+    println!(
+        "PREBUILD threads={} serial compute_ms={} graphics_ms={} total_ms={}; prebuilt total_ms={} ({:.1}x)",
+        crate::backend::metal_prebuild::threads(),
+        serial_compute.as_millis(),
+        serial_graphics.as_millis(),
+        (serial_compute + serial_graphics).as_millis(),
+        parallel.as_millis(),
+        (serial_compute + serial_graphics).as_secs_f64() / parallel.as_secs_f64().max(1e-9),
+    );
+    let (mut cmade, mut gmade) = (0, 0);
+    for &i in &cs {
+        let a = serial.0.get_or_build(i, || panic!()).0;
+        let p = pre.0.get_or_build(i, || panic!("compute {i} not prebuilt")).0;
+        assert_eq!(a.is_some(), p.is_some(), "compute {i}: made in both or neither");
+        if let (Some(a), Some(p)) = (a, p) {
+            assert_eq!((&a.top_level.bytes, a.threadgroup), (&p.top_level.bytes, p.threadgroup), "compute {i}");
+            assert_eq!(a.top_level.layout_bytes(), p.top_level.layout_bytes(), "compute {i}");
+            cmade += 1;
+        }
+    }
+    for &i in &gs {
+        let a = serial.1.get_or_build(i, || panic!()).0;
+        let p = pre.1.get_or_build(i, || panic!("graphics {i} not prebuilt")).0;
+        assert_eq!(a.is_some(), p.is_some(), "graphics {i}: made in both or neither");
+        if let (Some(a), Some(p)) = (a, p) {
+            assert!(a.stages.iter().zip(&p.stages).all(|(x, y)| x.0.bytes == y.0.bytes && x.1 == y.1), "graphics {i}: top levels");
+            assert_eq!((a.colors, a.depth, a.stencil, a.samples, a.vertex_slots), (p.colors, p.depth, p.stencil, p.samples, p.vertex_slots), "graphics {i}");
+            gmade += 1;
+        }
+    }
+    println!("PREBUILD agree: compute made {cmade}/{} graphics made {gmade}/{}; {}", cs.len(), gs.len(), crate::backend::metal_prebuild::summary());
+}

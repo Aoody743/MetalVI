@@ -700,10 +700,24 @@ pub(crate) fn stall_locks() -> impl Iterator<Item = (&'static str, usize)> {
 /// the backend runs (it is never started from here), and only while the
 /// title pipeline is alive (its address names it in the caches).
 pub(crate) fn prebuild(title: usize, owner: &Arc<crate::pipeline::make::Pending>) {
-    if title == 0 || !super::metal_prebuild::enabled() {
+    if title == 0 || mode() == Mode::Off || !super::metal_prebuild::enabled() {
         return;
     }
-    let Some(Some(m)) = BACKEND.get() else { return };
+    let m = {
+        // Host pipelines made before the backend runs wait for it (M1: the
+        // early list starts 0.7 s before the backend). Asked under the lock
+        // the backend's start drains it under ([`prebuild_deferred`]).
+        let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        match BACKEND.get() {
+            Some(Some(m)) => m,
+            Some(None) => return,
+            None => {
+                deferred.push(Arc::downgrade(owner));
+                HAS_DEFERRED.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+        }
+    };
     let Some(p) = owner.host() else { return };
     let alive = || owner.title() == title;
     let o = owner.clone();
@@ -713,6 +727,21 @@ pub(crate) fn prebuild(title: usize, owner: &Arc<crate::pipeline::make::Pending>
         let rects = super::metal_draw::draws_rects(p);
         m.graphics.offer((title, rects), alive, move || m.build_graphics(o.host()?, rects));
     }
+}
+
+/// Host pipelines made before the backend ran, to prebuild once it runs.
+static DEFERRED: Mutex<Vec<std::sync::Weak<crate::pipeline::make::Pending>>> = Mutex::new(Vec::new());
+static HAS_DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Prebuilds what waited for the backend (after it started).
+fn prebuild_deferred() {
+    let waiting = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+    HAS_DEFERRED.store(false, std::sync::atomic::Ordering::Release);
+    let n = waiting.len();
+    for owner in waiting.iter().filter_map(std::sync::Weak::upgrade) {
+        prebuild(owner.title(), &owner);
+    }
+    tracing::info!(pipelines = n, "Metal pipeline prebuild: host pipelines made before the backend started, queued");
 }
 
 /// Hook (title pipeline released): its address may name another pipeline
@@ -729,7 +758,7 @@ pub(crate) fn prebuild_forget(title: usize) {
 
 /// The backend, made on first use when [`mode`] is not `Off`.
 pub(crate) fn backend() -> Option<&'static MetalBackend> {
-    BACKEND
+    let b = BACKEND
         .get_or_init(|| {
             if mode() == Mode::Off {
                 return None;
@@ -745,7 +774,11 @@ pub(crate) fn backend() -> Option<&'static MetalBackend> {
                 }
             }
         })
-        .as_ref()
+        .as_ref();
+    if HAS_DEFERRED.load(std::sync::atomic::Ordering::Relaxed) {
+        prebuild_deferred();
+    }
+    b
 }
 
 impl MetalBackend {
