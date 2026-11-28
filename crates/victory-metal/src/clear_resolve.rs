@@ -131,6 +131,46 @@ pub fn classify_format(format: WMTPixelFormat) -> FormatPlanes {
     }
 }
 
+/// Bits per channel (R, G, B, A) of an integer colour format; `None` for
+/// any other format.
+fn integer_channel_bits(format: WMTPixelFormat) -> Option<[u32; 4]> {
+    Some(match format.0 {
+        13 | 14 | 33 | 34 | 73 | 74 => [8; 4],
+        23 | 24 | 63 | 64 | 113 | 114 => [16; 4],
+        53 | 54 | 103 | 104 | 123 | 124 => [32; 4],
+        91 => [10, 10, 10, 2],
+        _ => return None,
+    })
+}
+
+/// A colour clear's value for `format` as D3D12 `ClearRenderTargetView`
+/// gives it: for an integer format each float becomes an integer the way
+/// D3D converts floats to integers (NaN to 0, rounded toward zero, values
+/// out of the channel's range, infinities included, clamped to it); other
+/// formats keep the floats.
+///
+/// Metal's own conversion of an `MTLClearColor` for an integer target
+/// turns +inf into 0, and the title clears its per-light shadow-mask table
+/// (an R32_UINT render target, 15360x180 at 1440p) to +inf, that is "all
+/// bits set" in D3D: cleared to 0 instead, every 8x8 tile of every
+/// shadow-casting light read as fully shadowed, and all local light on
+/// the geometry near the camera was exactly 0 (frame 1115,
+/// `NEARLIGHT-C`).
+pub fn d3d_clear_color(format: WMTPixelFormat, rgba: [f64; 4]) -> [f64; 4] {
+    let Some(bits) = integer_channel_bits(format) else { return rgba };
+    let signed = matches!(classify_format(format).color, Some(ColorKind::Sint));
+    let mut out = [0.0; 4];
+    for ((o, &v), &b) in out.iter_mut().zip(&rgba).zip(&bits) {
+        let (lo, hi) = if signed {
+            (-(2f64.powi(b as i32 - 1)), 2f64.powi(b as i32 - 1) - 1.0)
+        } else {
+            (0.0, 2f64.powi(b as i32) - 1.0)
+        };
+        *o = if v.is_nan() { 0.0 } else { v.trunc().clamp(lo, hi) };
+    }
+    out
+}
+
 /// Whether `format` supports hardware `StoreActionMultisampleResolve` via a
 /// Metal render pass color attachment on Apple7 (M1 Max).
 ///
@@ -572,10 +612,11 @@ impl ClearResolve {
                     store,
                     clear: [0.0; 4],
                 });
+                let d3d = d3d_clear_color(target.pixel_format, rgba.map(f64::from));
                 let frag = match planes.color.unwrap_or(ColorKind::Float) {
                     ColorKind::Float => rgba.map(f32::to_le_bytes),
-                    ColorKind::Uint => rgba.map(|v| (v as u32).to_le_bytes()),
-                    ColorKind::Sint => rgba.map(|v| (v as i32).to_le_bytes()),
+                    ColorKind::Uint => d3d.map(|v| (v as u32).to_le_bytes()),
+                    ColorKind::Sint => d3d.map(|v| (v as i32).to_le_bytes()),
                 };
                 let mut flat = [0u8; 16];
                 for (i, word) in frag.iter().enumerate() {
@@ -1026,6 +1067,34 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].x, out[0].y, out[0].width, out[0].height), (0, 2, 10, 6));
         assert_eq!((out[1].x, out[1].y, out[1].width, out[1].height), (20, 20, 12, 4));
+    }
+
+    #[test]
+    fn integer_clear_colors_convert_as_d3d() {
+        let inf = f64::INFINITY;
+        // The title's shadow-mask table: R32_UINT cleared to +inf is all bits set.
+        assert_eq!(d3d_clear_color(WMTPixelFormat::WMTPixelFormatR32Uint, [inf; 4]), [4294967295.0; 4]);
+        assert_eq!(
+            d3d_clear_color(WMTPixelFormat::WMTPixelFormatRGBA8Uint, [-inf, f64::NAN, 300.7, 7.9]),
+            [0.0, 0.0, 255.0, 7.0]
+        );
+        assert_eq!(d3d_clear_color(WMTPixelFormat::WMTPixelFormatRGB10A2Uint, [inf; 4]), [1023.0, 1023.0, 1023.0, 3.0]);
+        assert_eq!(
+            d3d_clear_color(WMTPixelFormat::WMTPixelFormatR16Sint, [inf, -inf, -2.9, 2.9]),
+            [32767.0, -32768.0, -2.0, 2.0]
+        );
+        assert_eq!(d3d_clear_color(WMTPixelFormat::WMTPixelFormatRG32Sint, [inf, -inf, 0.0, 0.0]), [2147483647.0, -2147483648.0, 0.0, 0.0]);
+        // Float and normalized formats keep their floats.
+        let v = [inf, -1.5, 0.25, f64::NAN];
+        let out = d3d_clear_color(WMTPixelFormat::WMTPixelFormatRGBA16Float, v);
+        assert_eq!((out[0], out[1], out[2]), (inf, -1.5, 0.25));
+        assert!(out[3].is_nan());
+        assert_eq!(d3d_clear_color(WMTPixelFormat::WMTPixelFormatBGRA8Unorm, [2.0; 4]), [2.0; 4]);
+        // Every integer format has its channel widths.
+        for f in [13, 14, 23, 24, 33, 34, 53, 54, 63, 64, 73, 74, 91, 103, 104, 113, 114, 123, 124] {
+            let f = WMTPixelFormat(f);
+            assert!(integer_channel_bits(f).is_some() == !matches!(classify_format(f).color, Some(ColorKind::Float)), "{f:?}");
+        }
     }
 
     #[test]

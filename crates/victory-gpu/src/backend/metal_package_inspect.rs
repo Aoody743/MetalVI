@@ -17,6 +17,20 @@
 //!   reference pages as replayed) are written, instead of `<package>/replay`.
 //! - `VICTORY_FRAMEPKG_LOG=<error|warn|info|debug|trace>`: the backend's own
 //!   log lines (clamp counts, traced indirect records) on stdout.
+//! - `VICTORY_FRAMEPKG_TIMING=1`: every op runs on its own (as with `_STEP`
+//!   over the whole package) and the GPU time of its command buffers
+//!   (`GPUEndTime - GPUStartTime`) is summed by pipeline; the table is
+//!   printed at the end (`timing:` lines). `=run`: by run, ops batched as
+//!   without it (the frame's own batching, less per-op overhead).
+//! - `VICTORY_FRAMEPKG_FILL=<op>:<texture>:<hex texel>,..`: an experiment:
+//!   right before op `<op>` (run alone, as with `_STEP`) every texel of
+//!   the texture (all levels and slices) is set to the given bytes
+//!   (`ffffffff`: an R32 texel of all ones). Off by default.
+//! - `VICTORY_FRAMEPKG_ALIAS=<view>:<source>,..`: texture `<view>` is made
+//!   a view, in its own format, of texture `<source>` (what the game's
+//!   `VICTORY_METAL_ALIAS_VIEW` does for a texture placed over a
+//!   shader-written one; the package does not record which those are),
+//!   and the package's contents of `<view>` are not uploaded.
 
 use std::path::PathBuf;
 
@@ -29,6 +43,22 @@ pub(crate) struct Inspect {
     /// Ops `a..b` (package numbering) run one per step.
     pub(crate) step: Option<(u64, u64)>,
     pub(crate) out: Option<PathBuf>,
+    pub(crate) timing: Timing,
+    /// `VICTORY_FRAMEPKG_FILL`: (before op, texture, texel bytes).
+    pub(crate) fill: Vec<(u64, u32, Vec<u8>)>,
+    /// `VICTORY_FRAMEPKG_ALIAS`: (view texture, source texture).
+    pub(crate) alias: Vec<(u32, u32)>,
+}
+
+/// `VICTORY_FRAMEPKG_TIMING`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Timing {
+    #[default]
+    Off,
+    /// Every op alone, GPU time by pipeline.
+    Ops,
+    /// GPU time by run.
+    Runs,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -73,6 +103,28 @@ impl Inspect {
             watch_mem,
             step: get("VICTORY_FRAMEPKG_STEP").and_then(|v| range(&v)),
             out: get("VICTORY_FRAMEPKG_OUT").filter(|v| !v.is_empty()).map(PathBuf::from),
+            timing: match get("VICTORY_FRAMEPKG_TIMING").as_deref().map(str::trim) {
+                Some("1" | "ops") => Timing::Ops,
+                Some("run" | "runs") => Timing::Runs,
+                _ => Timing::Off,
+            },
+            fill: get("VICTORY_FRAMEPKG_FILL").map_or_else(Vec::new, |v| {
+                v.split(',').filter_map(|e| {
+                    let mut f = e.trim().split(':');
+                    let (op, tex, hex) = (number(f.next()?)?, number(f.next()?)?, f.next()?.trim());
+                    if hex.is_empty() || hex.len() % 2 != 0 || f.next().is_some() {
+                        return None;
+                    }
+                    let texel = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>()?;
+                    Some((op, u32::try_from(tex).ok()?, texel))
+                }).collect()
+            }),
+            alias: get("VICTORY_FRAMEPKG_ALIAS").map_or_else(Vec::new, |v| {
+                v.split(',').filter_map(|e| {
+                    let (a, b) = e.split_once(':')?;
+                    Some((u32::try_from(number(a)?).ok()?, u32::try_from(number(b)?).ok()?))
+                }).collect()
+            }),
         }
     }
 
@@ -86,7 +138,7 @@ impl Inspect {
 
     /// Whether op `n` runs on its own.
     pub(crate) fn alone(&self, n: u64) -> bool {
-        self.step.is_some_and(|(a, b)| (a..b).contains(&n))
+        self.timing == Timing::Ops || self.step.is_some_and(|(a, b)| (a..b).contains(&n)) || self.fill.iter().any(|f| f.0 == n)
     }
 }
 
@@ -120,6 +172,38 @@ pub(crate) fn steps<T>(ops: Vec<(u64, T)>, inspect: &Inspect) -> (Vec<Vec<(u64, 
     }
     out.retain(|s| !s.is_empty());
     (out, stopped)
+}
+
+/// GPU time summed by key (a pipeline's name, or a run), for
+/// `VICTORY_FRAMEPKG_TIMING`.
+#[derive(Clone, Default)]
+pub(crate) struct GpuTimes {
+    /// Key -> (GPU ns, ops, command buffers).
+    by: std::collections::HashMap<String, (u64, u64, u64)>,
+    pub(crate) total_ns: u64,
+}
+
+impl std::fmt::Debug for GpuTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GpuTimes {{ keys: {}, total_ns: {} }}", self.by.len(), self.total_ns)
+    }
+}
+
+impl GpuTimes {
+    pub(crate) fn add(&mut self, key: &str, ns: u64, ops: u64, buffers: u64) {
+        let e = self.by.entry(key.to_owned()).or_default();
+        e.0 += ns;
+        e.1 += ops;
+        e.2 += buffers;
+        self.total_ns += ns;
+    }
+
+    /// The keys by GPU time, largest first: (key, ns, ops, buffers).
+    pub(crate) fn table(&self) -> Vec<(String, u64, u64, u64)> {
+        let mut v: Vec<_> = self.by.iter().map(|(k, &(ns, ops, b))| (k.clone(), ns, ops, b)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v
+    }
 }
 
 /// Per-channel statistics of level 0, slice 0 of a texture's bytes as the
@@ -382,6 +466,26 @@ mod tests {
         assert_eq!(i.out, Some(PathBuf::from("/tmp/o")));
         assert!(i.watching() && i.alone(10) && i.alone(19) && !i.alone(20) && !i.alone(9));
         assert_eq!(Inspect::parse(env(&[("VICTORY_FRAMEPKG_WATCH", "written")])).watch, Watch::Written);
+        assert_eq!(i.timing, Timing::Off);
+        let t = Inspect::parse(env(&[("VICTORY_FRAMEPKG_TIMING", "1")]));
+        assert!(t.timing == Timing::Ops && t.alone(0) && t.alone(5000) && !t.watching());
+        let t = Inspect::parse(env(&[("VICTORY_FRAMEPKG_TIMING", "run")]));
+        assert!(t.timing == Timing::Runs && !t.alone(0));
+        assert_eq!(Inspect::parse(env(&[("VICTORY_FRAMEPKG_TIMING", "0")])).timing, Timing::Off);
+        let f = Inspect::parse(env(&[("VICTORY_FRAMEPKG_FILL", "365:424:ffffffff, 0x10:7:00ff,bad,1:2:abc,1:2")]));
+        assert_eq!(f.fill, vec![(365, 424, vec![0xff; 4]), (16, 7, vec![0, 0xff])]);
+        assert!(f.alone(365) && f.alone(16) && !f.alone(366));
+        assert_eq!(Inspect::parse(env(&[("VICTORY_FRAMEPKG_ALIAS", "545:433, 574:0x24c,x:1")])).alias, vec![(545, 433), (574, 588)]);
+    }
+
+    #[test]
+    fn gpu_times_sum_by_key_largest_first() {
+        let mut t = GpuTimes::default();
+        t.add("a", 10, 1, 1);
+        t.add("b", 30, 1, 2);
+        t.add("a", 25, 2, 1);
+        assert_eq!(t.total_ns, 65);
+        assert_eq!(t.table(), vec![("a".to_owned(), 35, 3, 2), ("b".to_owned(), 30, 1, 2)]);
     }
 
     #[test]

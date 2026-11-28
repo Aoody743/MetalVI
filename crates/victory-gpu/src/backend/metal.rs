@@ -510,6 +510,8 @@ fn complete_checked(
     diag::report(label, command as usize, || inflight::describe(ops));
     #[cfg(test)]
     diag::LAST_GPU_NS.store(gpu_ns, std::sync::atomic::Ordering::Relaxed);
+    diag::GPU_NS_TOTAL.fetch_add(gpu_ns, std::sync::atomic::Ordering::Relaxed);
+    diag::GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     work::observe(ops, gpu_ns);
     work::gpu_busy(gpu_ns, ops);
     if super::metal_split::on() {
@@ -1618,6 +1620,8 @@ impl MetalBackend {
                         return false;
                     }
                     if let Some(color) = c.color {
+                        // D3D's float-to-integer conversion for an integer target, not Metal's (+inf).
+                        let color = victory_metal::clear_resolve::d3d_clear_color(sys::WMTPixelFormat(c.target.pixel), color);
                         pass.colors[0] = Some(PassColor { texture: &c.target.texture, level: c.target.level, slice: c.target.slice, load: clear, store, clear: color });
                     } else {
                         let d = PassDepth {
@@ -2948,6 +2952,10 @@ mod stencil_twin_tests;
 #[cfg(test)]
 #[path = "metal_ambient_tests.rs"]
 mod ambient_tests;
+
+#[cfg(test)]
+#[path = "metal_alias_view_tests.rs"]
+mod alias_view_tests;
 
 #[cfg(test)]
 #[path = "metal_no_depth_tests.rs"]
