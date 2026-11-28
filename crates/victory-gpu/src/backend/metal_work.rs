@@ -89,9 +89,31 @@ pub(super) fn kind(op: &MetalOp) -> &'static str {
 /// in the kernel (see `IN_FLIGHT` in metal.rs); ~20 runs before had none.
 static SOLO_MAX_NS: std::sync::Mutex<Option<HashMap<usize, u64>>> = std::sync::Mutex::new(None);
 
+/// Which solo operations learn their estimate: `VICTORY_METAL_INDIRECT_LEARN=1`
+/// all of them; unset or `fixed` (default since 2026-11-29) only the
+/// fixed-cost kinds (clears, texture copies, resolves, readbacks, ambient),
+/// whose cost does not depend on GPU-written data; `0` none. Indirect
+/// operations learned too packed command buffers that ran 491-495 ms on the
+/// GPU (fuse, then a title assert: 11-29 runs learn3, learnclean-a), while
+/// the fixed kinds alone made ~1,400 one-operation command buffers a second.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Learn {
+    Off,
+    Fixed,
+    All,
+}
+
+fn learn_mode() -> Learn {
+    static MODE: std::sync::OnceLock<Learn> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_METAL_INDIRECT_LEARN").as_deref() {
+        Ok("1") => Learn::All,
+        Ok("0") => Learn::Off,
+        _ => Learn::Fixed,
+    })
+}
+
 fn solo_learn() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_INDIRECT_LEARN").as_deref() == Ok("1"))
+    learn_mode() != Learn::Off
 }
 
 fn solo_key(op: &MetalOp) -> Option<usize> {
@@ -110,7 +132,12 @@ fn solo_key(op: &MetalOp) -> Option<usize> {
 
 fn solo_estimate(op: &MetalOp) -> Option<u64> {
     let key = solo_key(op)?;
-    Some(if solo_learn() { solo_estimate_of(key) } else { WINDOW_NS })
+    let learns = match learn_mode() {
+        Learn::All => true,
+        Learn::Fixed => !indirect(op),
+        Learn::Off => false,
+    };
+    Some(if learns { solo_estimate_of(key) } else { WINDOW_NS })
 }
 
 fn solo_estimate_of(key: usize) -> u64 {
