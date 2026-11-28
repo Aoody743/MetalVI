@@ -154,9 +154,13 @@ pub(crate) enum Stat {
     DrawFallback,
     /// Draw shadow comparisons made.
     DrawsCompared,
+    /// Clean slots a dispatch used whose descriptor words had changed
+    /// without the write hook (the title copies descriptors itself):
+    /// resolved again, as the record step resolves every used slot.
+    Unhooked,
 }
 
-const STATS: usize = 14;
+const STATS: usize = 15;
 pub(crate) const STAT_NAMES: [&str; STATS] = [
     "bound",
     "fallback",
@@ -172,6 +176,7 @@ pub(crate) const STAT_NAMES: [&str; STATS] = [
     "draws",
     "draw_fallback",
     "draws_compared",
+    "unhooked",
 ];
 static STAT: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
 
@@ -377,6 +382,21 @@ struct Slot {
     /// does not mark the slot.
     seq: u32,
     state: State,
+    /// The title's descriptor words the entry was resolved from: a slot
+    /// whose words differ at use was written without the hook.
+    words: Words,
+}
+
+/// The first 16 bytes of a title descriptor slot (the record words, see
+/// `descriptor::record`; every slot is at least 16 bytes).
+type Words = [u32; 4];
+
+fn words_at(handle: u64) -> Words {
+    if handle == 0 {
+        return [0; 4];
+    }
+    // SAFETY: the handle is a live descriptor slot of at least 16 bytes.
+    unsafe { (handle as *const Words).read_unaligned() }
 }
 
 /// What a slot's entry depends on besides the descriptor itself.
@@ -594,6 +614,7 @@ impl Prep {
             unsafe { crate::descriptor::host::write_stride_slot(strides, key.1, r.stride.0, r.stride.1) };
         }
         slot.state = if r.missing.is_none() { State::Clean } else { State::Missing };
+        slot.words = r.words;
         h.pending.remove(&key.1);
         self.set_dep(key, r.dep);
         true
@@ -688,6 +709,8 @@ struct Resolved {
     stride: (u32, u64),
     missing: Option<Missing>,
     dep: Option<Dep>,
+    /// The descriptor words read before resolving.
+    words: Words,
 }
 
 /// The buffer window a buffer view covers: (title address, bytes, typed,
@@ -739,10 +762,12 @@ fn dep_of(view: &View) -> Option<Dep> {
 }
 
 fn resolve(m: &MetalBackend, handle: u64) -> Resolved {
+    // Read first: a rewrite during the resolve shows at the next use.
+    let words = words_at(handle);
     // This layer's heap keeps the entry beyond any one op (mem-mirrors:
     // a mirror span handed out here is held for good).
     let (entry, stride, missing, view) = crate::backend::metal_mirrors::forever(|| m.resolve_view(handle));
-    Resolved { entry, stride, missing, dep: view.as_ref().and_then(dep_of) }
+    Resolved { entry, stride, missing, dep: view.as_ref().and_then(dep_of), words }
 }
 
 /// At a descriptor write: a raw or structured buffer view (or a constant
@@ -751,6 +776,7 @@ fn resolve(m: &MetalBackend, handle: u64) -> Resolved {
 /// make an xmem mirror, see [`eager`]). The same entry `metal_heap::entry` makes.
 fn resolve_resident(handle: u64) -> Option<Resolved> {
     let m = backend()?;
+    let words = words_at(handle);
     let view = crate::descriptor::view(handle)?;
     let (base, window, resource) = buffer_window(&view)?;
     if window.typed_format.is_some() {
@@ -766,7 +792,7 @@ fn resolve_resident(handle: u64) -> Option<Resolved> {
         DescriptorEntry::buffer(buffer.gpu_address + offset, window.bytes)
     };
     let stride = (crate::descriptor::host::view_stride_word(&view), crate::descriptor::host::view_address_word(&view));
-    Some(Resolved { entry, stride, missing: None, dep: Some(Dep::Range { start: va, end: va.saturating_add(window.bytes), resource }) })
+    Some(Resolved { entry, stride, missing: None, dep: Some(Dep::Range { start: va, end: va.saturating_add(window.bytes), resource }), words })
 }
 
 fn backend() -> Option<&'static MetalBackend> {
@@ -846,8 +872,13 @@ fn flush(m: &MetalBackend, key: usize) {
 fn use_slot(m: &MetalBackend, key: Key, handle: u64) -> Option<Missing> {
     let mut missing = None;
     for _ in 0..2 {
+        let now = words_at(handle);
         let seq = with(|p| {
             let s = p.heaps.get(&key.0)?.slots.get(key.1 as usize)?;
+            if s.state == State::Clean && s.words != now {
+                bump(Stat::Unhooked);
+                return Some(s.seq);
+            }
             (s.state != State::Clean).then_some(s.seq)
         });
         let Some(seq) = seq else {

@@ -361,10 +361,10 @@ fn shadow_matches_the_record_step() {
     assert_eq!(real_mismatches(), 0, "{:?}", mismatch_list());
 }
 
-/// The comparison catches what the layer gets wrong: user data it
-/// computes wrongly, and a descriptor write it never heard of (the slot
-/// written without the hook: the record step resolves it again at use,
-/// the layer keeps the entry it had).
+/// The comparison catches what the layer gets wrong (user data it
+/// computes wrongly); a descriptor the title rewrites without the hook (it
+/// copies descriptors itself, as run A showed in game) the layer notices
+/// at use by the changed words and resolves again, as the record step.
 #[test]
 #[ignore = "requires Metal"]
 fn shadow_catches_mutations() {
@@ -386,12 +386,15 @@ fn shadow_catches_mutations() {
         let words = (slot_handle(f.views, 3) as *const [u32; 8]).read_unaligned();
         (slot_handle(f.views, 1) as *mut [u32; 8]).write_unaligned(words);
     }
+    let unhooked = stats()[Stat::Unhooked as usize];
     f.bind(true, 2).unwrap();
     println!("mismatches {:?}", mismatch_list());
     for s in lock(&SAMPLES_SEEN).iter() {
         println!("sample {s}");
     }
-    assert!(mismatches()[Cat::HeapEntry as usize] >= 1, "{:?}", mismatch_list());
+    assert!(stats()[Stat::Unhooked as usize] > unhooked, "the rewrite noticed at use");
+    assert_eq!(mismatches()[Cat::HeapEntry as usize], 0, "{:?}", mismatch_list());
+    assert_eq!(mismatches()[Cat::Stride as usize], 0, "{:?}", mismatch_list());
     assert_eq!(mismatches()[Cat::UserData as usize], 1);
 }
 
@@ -847,7 +850,8 @@ fn draw_shadow_matches_the_record_step() {
 }
 
 /// The draw comparison catches a wrong field (the blend factor flipped in
-/// the layer's draw) and a descriptor write the layer never heard of.
+/// the layer's draw); a descriptor rewritten without the hook is noticed
+/// at use and resolved again.
 #[test]
 #[ignore = "requires Metal"]
 fn draw_shadow_catches_mutations() {
@@ -866,11 +870,13 @@ fn draw_shadow_catches_mutations() {
         let words = (slot_handle(d.f.views, 3) as *const [u32; 8]).read_unaligned();
         (slot_handle(d.f.views, 1) as *mut [u32; 8]).write_unaligned(words);
     }
+    let unhooked = stats()[Stat::Unhooked as usize];
     d.draw(true, &st, VERTICES).unwrap();
     for s in lock(&SAMPLES_SEEN).iter() {
         println!("sample {s}");
     }
-    assert!(mismatches()[Cat::HeapEntry as usize] >= 1, "{:?}", mismatch_list());
+    assert!(stats()[Stat::Unhooked as usize] > unhooked, "the rewrite noticed at use");
+    assert_eq!(mismatches()[Cat::HeapEntry as usize], 0, "{:?}", mismatch_list());
 }
 
 /// On mode: the layer's draws give the record step's pixels, and building
