@@ -151,7 +151,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let allowed = ALLOWED_NAMES.contains(&name)
+    // Our own vector artwork (the project logo) under docs/images: text SVG, still
+    // subject to the content checks below; no raster or embedded data.
+    let own_artwork = path.starts_with("docs/images/")
+        && ext.as_deref() == Some("svg")
+        && !content.windows(6).any(|w| w.eq_ignore_ascii_case(b"<image"))
+        && !content.windows(5).any(|w| w.eq_ignore_ascii_case(b"data:"));
+    let allowed = own_artwork
+        || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));

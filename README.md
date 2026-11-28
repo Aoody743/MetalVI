@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/images/metalvi-icon.svg" alt="MetalVI" width="420"></p>
+
 <h1 align="center">MetalVI</h1>
 
 <p align="center">
