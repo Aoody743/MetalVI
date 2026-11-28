@@ -512,6 +512,7 @@ pub(crate) struct StageBind {
 }
 
 /// A draw as the title asks for it (before the index buffer is found).
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum DrawKindIn {
     Vertices { count: u32, instances: u32, first: u32, first_instance: u32 },
     Indexed { count: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
@@ -581,7 +582,7 @@ pub(crate) struct MetalClear {
 }
 
 /// Why draws did not go to Metal, counted for the log.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawDrop {
     Ran,
     NoPipeline,

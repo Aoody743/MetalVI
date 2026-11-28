@@ -179,8 +179,13 @@ impl Fixture {
         // Title memory committed in the middle of a reservation, so spans
         // over it end at the guard space.
         // SAFETY: fresh reservation, kept for the process.
-        let reserved = unsafe { VirtualAlloc(std::ptr::null(), 32 << 20, MEM_RESERVE, PAGE_READWRITE) } as u64;
-        assert_ne!(reserved, 0);
+        // Below 128 GiB where it can be (the memory directory, P2, covers
+        // title addresses there only).
+        let reserved = [0x10_0000_0000u64, 0x0c_0000_0000, 0x08_0000_0000, 0x14_0000_0000, 0]
+            .into_iter()
+            .map(|hint| unsafe { VirtualAlloc(hint as *const core::ffi::c_void, 32 << 20, MEM_RESERVE, PAGE_READWRITE) } as u64)
+            .find(|&r| r != 0)
+            .unwrap();
         // SAFETY: inside the reservation.
         let title = unsafe { VirtualAlloc((reserved + (16 << 20)) as *const core::ffi::c_void, (REGIONS * REGION) as usize, MEM_COMMIT, PAGE_READWRITE) } as u64;
         assert_eq!(title, reserved + (16 << 20));
@@ -437,4 +442,452 @@ fn on_mode_output_matches_the_record_step() {
     f.bind(true, 2).unwrap();
     assert_eq!(crate::draw::metal_prep(), before);
     assert!(stats()[Stat::Hits as usize] >= hits + 7);
+}
+
+// ---------------------------------------------------------------------------
+// P2: title memory by address; indirect dispatches.
+
+/// MSC's compute ABI with victory's memory directory: user data (a title
+/// address in two root constants, the memory views' first heap slot), the
+/// directory (`SLOT_MEMORY`) and the faults buffer (`SLOT_FAULTS`). Each
+/// thread finds its word through the directory and writes it, plus one,
+/// 64 KiB further on.
+const MEMORY_MSL: &str = "#include <metal_stdlib>
+using namespace metal;
+struct Entry { device uint *va; ulong tex; ulong meta; };
+struct Top { uint lo; uint hi; uint base; uint pad; device const uint *dir; device uint *faults; };
+device uint *at(constant Top &t, const device Entry *heap, ulong va) {
+    uint page = uint(va >> 16);
+    uint n = t.dir[2 * page];
+    uint off = t.dir[2 * page + 1];
+    return (device uint *)((device uchar *)heap[t.base + n].va + off + (va & 0xffff));
+}
+kernel void k(constant Top &t [[buffer(2)]], const device Entry *heap [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= 16) { return; }
+    ulong va = ((ulong(t.hi) << 32) | t.lo) + tid * 4;
+    *at(t, heap, va + 0x10000) = *at(t, heap, va) + 1u;
+}
+";
+
+fn memory_shader() -> (Translated, TopLevel) {
+    use victory_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+    let host = HostShader {
+        stage: HwStage::Cs,
+        dxil: Vec::new(),
+        user_data: vec![
+            UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
+            UserData { index: 1, slot: 0, root: RootType::Constants, dword: 1 },
+            UserData { index: 2, slot: 0, root: RootType::Other(USER_MEMORY_BASE), dword: 0 },
+            UserData { index: 3, slot: 0, root: RootType::Constants, dword: 2 },
+        ],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![SLOT_MEMORY],
+        root_uavs: vec![SLOT_FAULTS],
+        root_indexed_views: Vec::new(),
+    };
+    let loc = |kind, slot: u8, offset, size| Location { kind, space: if offset == 0 { 0 } else { 1 }, slot: u32::from(slot), offset, size };
+    let top = TopLevel::new(vec![loc(IrType::Constant, 0, 0, 16), loc(IrType::Srv, SLOT_MEMORY, 16, 8), loc(IrType::Uav, SLOT_FAULTS, 24, 8)], 32);
+    (Translated { host, threads: Some([16, 1, 1]), used: Vec::new(), stores: true }, top)
+}
+
+/// A memory-directory shader (which P1 left to the record step): shadow
+/// finds the layer's directory, views and user data equal to the record
+/// step's (the run of views compared too), and on mode gives the same
+/// memory afterwards, without falling back and without record-step prep.
+#[test]
+#[ignore = "requires Metal"]
+fn memory_directory_matches_the_record_step() {
+    let _pool = victory_metal::Pool::new();
+    set_mode(Mode::Shadow);
+    let f = Fixture::new();
+    assert!(f.title + REGIONS * REGION < 128 << 30, "title memory at {:#x}: past the directory", f.title);
+    f.write_descriptors();
+    let (t, top) = memory_shader();
+    let pso = f.m.device.compute_pipeline_msl(MEMORY_MSL, "k").unwrap();
+    let pso = Arc::new(MetalCompute { cost_ns: Default::default(), name: "memory test".into(), pso, threadgroup: [16, 1, 1], top_level: top.clone() });
+    let va = region(&f, RAW) + 0x40;
+    let roots = vec![Root::Constants(vec![va as u32, (va >> 32) as u32, 0])];
+    let heaps = [f.views as usize, f.samplers as usize];
+    let bind = |prep| crate::draw::metal_bind_for_test(f.m, prep, &t, heaps, roots.clone(), top.clone(), 16, [1, 1]);
+    let op = |s: MetalStage| {
+        Arc::new(MetalOp::Dispatch(MetalCmd { pso: pso.clone(), heap: s.heap, sampler_heap: s.sampler_heap, top: s.top, groups: [1, 1, 1], tables: s.tables, loop_counts: None, after_barrier: true }))
+    };
+    let out = |_: &Fixture| -> Vec<u32> { (0..16).map(|i| unsafe { ((va + 0x10000) as *const u32).add(i).read_volatile() }).collect() };
+
+    // Shadow: two comparisons (the run of views compared at the first).
+    for _ in 0..2 {
+        let s = bind(true).expect("binds");
+        assert_eq!(s.outcome, Drop::Ran);
+    }
+    let st = stats();
+    println!("stats {:?}\nmismatches {:?}", named(&STAT_NAMES, st), mismatch_list());
+    assert_eq!(st[Stat::Compared as usize], 2);
+    assert_eq!(st[Stat::Memory as usize], 2);
+    assert_eq!(real_mismatches(), 0, "{:?}", mismatch_list());
+    assert_eq!(mismatches()[Cat::Unsupported as usize], 0, "no fallback any more");
+
+    // The record step's GPU result, then the layer's.
+    let old = bind(false).unwrap();
+    assert!(f.m.run(&[op(old)]));
+    let want = out(&f);
+    let expect: Vec<u32> = (0..16u32).map(|i| (RAW as u32 + 1) * 1000 + 16 + i + 1).collect();
+    assert_eq!(want, expect, "the record step's result");
+    f.fill();
+    set_mode(Mode::On);
+    let before = crate::draw::metal_prep();
+    let new = bind(true).unwrap();
+    assert_eq!(crate::draw::metal_prep(), before, "on mode: no record-step prep");
+    assert_eq!(stats()[Stat::Fallback as usize], 0);
+    assert!(f.m.run(&[op(new)]));
+    assert_eq!(out(&f), want);
+}
+
+/// MSL for indirect dispatches: as [`MSL`], each group writing its own 16 words.
+const INDIRECT_MSL: &str = "#include <metal_stdlib>
+using namespace metal;
+struct Entry { device uint *va; ulong tex; ulong meta; };
+struct Top { uint k; uint tbl; uint gx; uint n; device const uint *cbv; const device Entry *srv; device const uint *strides; const device Entry *uav; };
+kernel void k(constant Top &t [[buffer(2)]], const device Entry *heap [[buffer(0)]], uint lt [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) {
+    uint base = t.tbl / 32;
+    device uint *out = t.uav->va;
+    out[g * 16u + lt] = t.cbv[lt] + heap[base + 1].va[lt] * 3u + heap[base + t.n].va[lt] * 7u + g * 100u + t.gx;
+}
+";
+
+/// An indirect dispatch (two groups from title-memory records) bound by the
+/// layer: shadow 0 mismatches, and on mode writes what the record step's
+/// binding writes, without record-step prep.
+#[test]
+#[ignore = "requires Metal"]
+fn indirect_dispatch_matches_the_record_step() {
+    use crate::backend::metal::MetalDispatchIndirect;
+    let _pool = victory_metal::Pool::new();
+    set_mode(Mode::Shadow);
+    let f = Fixture::new();
+    f.write_descriptors();
+    let pso = f.m.device.compute_pipeline_msl(INDIRECT_MSL, "k").unwrap();
+    let pso = Arc::new(MetalCompute { cost_ns: Default::default(), name: "indirect test".into(), pso, threadgroup: [16, 1, 1], top_level: f.top.clone() });
+    // Records in title memory (the last region): two groups.
+    let records = region(&f, REGIONS - 1);
+    // SAFETY: inside the title memory.
+    unsafe { (records as *mut [u32; 3]).write([2, 1, 1]) };
+    let heaps = [f.views as usize, f.samplers as usize];
+    // As `metal_dispatch_indirect` binds: no thread limit, one group.
+    let bind = |prep| crate::draw::metal_bind_for_test(f.m, prep, &f.t, heaps, f.roots(2), f.top.clone(), 0, [1, 1]);
+    let op = |s: MetalStage| {
+        let (rb, ro) = f.m.chunks().window_buffer(records, 12).unwrap();
+        Arc::new(MetalOp::DispatchIndirect(MetalDispatchIndirect {
+            pso: pso.clone(),
+            heap: s.heap,
+            sampler_heap: s.sampler_heap,
+            top: s.top,
+            tables: s.tables,
+            records: rb,
+            records_offset: ro,
+            stride: 12,
+            max: 1,
+            count: None,
+            records_va: records,
+            count_va: None,
+            group_base_at: s.group_base_at,
+        }))
+    };
+    let out = |f: &Fixture| -> Vec<u32> { (0..32).map(|i| unsafe { f.words(ROOT_UAV).add(i).read_volatile() }).collect() };
+
+    bind(true).unwrap();
+    assert_eq!(real_mismatches(), 0, "{:?}", mismatch_list());
+    let old = bind(false).unwrap();
+    assert!(f.m.run(&[op(old)]));
+    let want = out(&f);
+    let w = |r: u64, i: u32| (r as u32 + 1) * 1000 + i;
+    for g in 0..2u32 {
+        for i in 0..16u32 {
+            assert_eq!(want[(g * 16 + i) as usize], w(ROOT_CBV, i) + w(RAW, i) * 3 + w(STRUCTURED, i) * 7 + g * 100 + 1, "group {g} word {i}");
+        }
+    }
+    f.fill();
+    // SAFETY: as above (fill rewrote it).
+    unsafe { (records as *mut [u32; 3]).write([2, 1, 1]) };
+    set_mode(Mode::On);
+    let before = crate::draw::metal_prep();
+    let new = bind(true).unwrap();
+    assert_eq!(crate::draw::metal_prep(), before);
+    assert!(f.m.run(&[op(new)]));
+    assert_eq!(out(&f), want);
+}
+
+// ---------------------------------------------------------------------------
+// P3: draws.
+
+/// A vertex stage reading its positions through MSC's vertex table, and a
+/// fragment stage reading what the compute fixture's shader reads (root
+/// constants, a table offset, root CBV, a root SRV one-view table, three
+/// heap slots, the stride table) into one float.
+const DRAW_MSL: &str = "#include <metal_stdlib>
+using namespace metal;
+struct Entry { device uint *va; ulong tex; ulong meta; };
+struct VB { device const float4 *p; uint len; uint stride; };
+struct Top { uint k; uint tbl; uint gx; uint n; device const uint *cbv; const device Entry *srv; device const uint *strides; };
+vertex float4 vs(uint id [[vertex_id]], constant VB *vt [[buffer(6)]]) { return vt[0].p[id]; }
+fragment float4 fs(constant Top &t [[buffer(2)]], const device Entry *heap [[buffer(0)]]) {
+    uint base = t.tbl / 32;
+    uint v = t.k + t.cbv[0] + heap[base].va[0] + heap[base + 1].va[0] * 3u + heap[base + 2].va[0] * 5u + t.srv->va[0] * 7u
+        + t.strides[2] * 11u + heap[base + t.n].va[1] * 13u + t.gx;
+    return float4(float(v), 0, 0, 1);
+}
+";
+
+/// Title regions of the draw: positions, indices (in `OTHER`, a title buffer).
+const POSITIONS: u64 = 0;
+const INDICES: u64 = 0x1000;
+
+struct DrawFixture {
+    f: Fixture,
+    stages: [Translated; 2],
+    g: Arc<crate::backend::metal_draw::MetalGraphics>,
+    colour: Arc<crate::backend::metal_texture::MetalTexture>,
+    rtv: Vec<u8>,
+}
+
+fn texture(m: &MetalBackend, key: usize, format: u32, pixel: victory_metal::sys::WMTPixelFormat) -> Arc<crate::backend::metal_texture::MetalTexture> {
+    use victory_metal::sys;
+    let texture = m
+        .device
+        .new_texture(&victory_metal::texture::TextureDescriptor {
+            pixel_format: pixel,
+            width: 4,
+            height: 4,
+            usage: sys::WMTTextureUsage(1 | 2 | 4 | 0x10),
+            options: sys::WMTResourceOptions(0x20),
+            ..Default::default()
+        })
+        .unwrap();
+    // SAFETY: ResourceDesc is an integer-only C record.
+    let mut desc: crate::resource::ResourceDesc = unsafe { std::mem::zeroed() };
+    (desc.width, desc.height, desc.dimension, desc.format, desc.sample_count) = (4, 4, 3, format, 1);
+    let t = Arc::new(crate::backend::metal_texture::MetalTexture { companion: Default::default(), twin: None, texture, pixel, desc, mips: 1, slices: 1 });
+    m.textures.lock().unwrap().insert(key, Some(t.clone()));
+    t
+}
+
+const COLOUR_RESOURCE: usize = 0x6c01;
+const DEPTH_RESOURCE: usize = 0x6c02;
+
+impl DrawFixture {
+    /// `depth`: with a depth view (a D32 texture through its companion).
+    fn new(depth: bool) -> Self {
+        use crate::backend::metal_draw::{MetalGraphics, STAGE_FRAGMENT, STAGE_VERTEX};
+        use victory_metal::render::{ColorDesc, DepthStencilDesc, RenderPipelineDesc};
+        use victory_metal::sys::WMTPixelFormat as P;
+        let f = Fixture::new();
+        f.write_descriptors();
+        let m = f.m;
+        let colour = texture(m, COLOUR_RESOURCE, 41, P::WMTPixelFormatR32Float);
+        let mut rtv = vec![0u8; 256];
+        let null = std::ptr::null();
+        crate::descriptor::create_rtv(null, COLOUR_RESOURCE as This, &[41, 4, 0, 0, 0, 0], rtv.as_mut_ptr() as u64);
+        let colour_pixel = m.attachment(COLOUR_RESOURCE as This, 41, 0, 0, false).expect("colour attachment").pixel;
+        let depth_pixel = if depth {
+            texture(m, DEPTH_RESOURCE, 39, P::WMTPixelFormatR32Float);
+            crate::descriptor::create_dsv(null, DEPTH_RESOURCE as This, &[40, 3, 0, 0, 0, 0], rtv.as_mut_ptr() as u64 + 128);
+            m.attachment(DEPTH_RESOURCE as This, 40, 0, 0, true).expect("depth attachment").pixel
+        } else {
+            0
+        };
+        let lib = m.device.library_msl(DRAW_MSL).unwrap();
+        let mut colors = [ColorDesc::default(); 8];
+        colors[0].pixel_format = colour_pixel;
+        colors[0].write_mask = 0xf;
+        let desc = RenderPipelineDesc { colors, depth_format: depth_pixel, sample_count: 1, ..Default::default() };
+        let pso = m.device.render_pipeline_desc((&lib, "vs"), Some((&lib, "fs")), &desc).unwrap();
+        let dss = m.device.depth_stencil_state(&DepthStencilDesc { depth_write: false, depth_compare: 7, ..Default::default() }).unwrap();
+        // The fragment stage reads what the compute fixture's shader reads.
+        let mut fs = Translated { host: f.t.host.clone(), threads: None, used: f.t.used.clone(), stores: false };
+        fs.host.stage = HwStage::Ps;
+        fs.host.root_uavs.clear();
+        fs.used.retain(|u| u.kind != ResourceType::Uav);
+        let vs_host = HostShader { stage: HwStage::Vs, user_data: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), ..fs.host.clone() };
+        let vs = Translated { host: vs_host, threads: None, used: Vec::new(), stores: false };
+        let loc = |kind, space, slot, offset, size| Location { kind, space, slot, offset, size };
+        let fs_top = TopLevel::new(
+            vec![
+                loc(IrType::Constant, 0, 0, 0, 16),
+                loc(IrType::Cbv, 1, 2, 16, 8),
+                loc(IrType::Table, u32::MAX, u32::MAX, 24, 8),
+                loc(IrType::Srv, 1, u32::from(SLOT_STRIDES), 32, 8),
+            ],
+            40,
+        );
+        assert_eq!(root_layout(&fs.host).len(), 4);
+        let g = Arc::new(MetalGraphics {
+            cost_ns: 1.into(),
+            name: "prep draw test".into(),
+            pso,
+            dss,
+            depth_write: false,
+            raster: [0; 4],
+            bias: [0.0; 3],
+            stages: vec![(TopLevel::new(Vec::new(), 0), STAGE_VERTEX), (fs_top, STAGE_FRAGMENT)],
+            vertex_slots: 1,
+            mesh: false,
+            mesh_threads: [0; 3],
+            geometry: None,
+            colors: {
+                let mut c = [0; 8];
+                c[0] = colour_pixel;
+                c
+            },
+            depth: depth_pixel,
+            stencil: 0,
+            samples: 1,
+        });
+        // A triangle over the whole target, and its indices.
+        let positions: [[f32; 4]; 3] = [[-1.0, -1.0, 0.5, 1.0], [3.0, -1.0, 0.5, 1.0], [-1.0, 3.0, 0.5, 1.0]];
+        // SAFETY: inside the title memory (the `OTHER` region).
+        unsafe {
+            ((region(&f, OTHER) + POSITIONS) as *mut [[f32; 4]; 3]).write(positions);
+            ((region(&f, OTHER) + INDICES) as *mut [u32; 3]).write([0, 1, 2]);
+        }
+        Self { f, stages: [vs, fs], g, colour, rtv }
+    }
+
+    fn state(&self, depth: bool) -> crate::draw::DrawTestState {
+        let f = &self.f;
+        let mut vertex = [crate::draw::VertexView::default(); 32];
+        vertex[0] = crate::draw::VertexView { address: region(f, OTHER) + POSITIONS, size: 48, stride: 16 };
+        crate::draw::DrawTestState {
+            heaps: [f.views as usize, f.samplers as usize],
+            roots: f.roots(2),
+            topology: 4, // triangle list
+            vertex,
+            index: crate::draw::IndexView { address: region(f, OTHER) + INDICES, size: 12, format: 42 },
+            targets: vec![self.rtv.as_ptr() as u64],
+            depth: if depth { self.rtv.as_ptr() as u64 + 128 } else { 0 },
+            viewports: vec![windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 }],
+            scissors: vec![windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 3 }],
+            blend: Some([0.25, 0.5, 0.75, 1.0]),
+            stencil: Some(7),
+        }
+    }
+
+    fn draw(&self, prep: bool, st: &crate::draw::DrawTestState, kind: crate::backend::metal_draw::DrawKindIn) -> Result<MetalDraw, crate::backend::metal_draw::DrawDrop> {
+        let stages = [&self.stages[0], &self.stages[1]];
+        crate::draw::metal_draw_for_test(self.f.m, prep, st, &stages, self.g.clone(), kind)
+    }
+
+    /// Runs `draw` after clearing the colour target; its 16 texels.
+    fn run(&self, draw: MetalDraw) -> Vec<f32> {
+        use crate::backend::metal_draw::MetalClear;
+        let m = self.f.m;
+        let target = m.attachment(COLOUR_RESOURCE as This, 41, 0, 0, false).unwrap();
+        let clear = Arc::new(MetalOp::Clear(MetalClear { target, color: Some([0.0; 4]), depth: None, stencil: None, has_stencil: false, rects: Vec::new() }));
+        assert!(m.run(&[clear, Arc::new(MetalOp::Draw(draw))]), "draw ran");
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: a fresh page, kept (test process).
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        // SAFETY: as above.
+        let out = unsafe { m.device.wrap(mem, 4096) }.unwrap();
+        let cb = m.queue.command_buffer().unwrap();
+        let mut blit = cb.blit_encoder().unwrap();
+        blit.copy_from_texture_to_buffer(&self.colour.texture, 0, 0, [0; 3], [4, 4, 1], &out, 0, 16, 64);
+        blit.finish();
+        cb.commit();
+        cb.wait().unwrap();
+        // SAFETY: 16 floats written by the blit.
+        unsafe { std::slice::from_raw_parts(mem.cast::<f32>(), 16).to_vec() }
+    }
+}
+
+use crate::backend::metal_draw::{DrawKindIn, MetalDraw};
+
+const VERTICES: DrawKindIn = DrawKindIn::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 };
+const INDEXED: DrawKindIn = DrawKindIn::Indexed { count: 3, instances: 1, first: 0, base: 0, first_instance: 0 };
+
+/// Shadow over draws (vertices and indexed, with and without a depth view,
+/// a refused one): every field of the layer's draw equals the record
+/// step's (stages, targets, vertex table, index buffer, viewport, scissor,
+/// blend, stencil reference, primitive).
+#[test]
+#[ignore = "requires Metal"]
+fn draw_shadow_matches_the_record_step() {
+    let _pool = victory_metal::Pool::new();
+    set_mode(Mode::Shadow);
+    let d = DrawFixture::new(true);
+    let with_depth = d.state(true);
+    for kind in [VERTICES, INDEXED, VERTICES] {
+        d.draw(true, &with_depth, kind).expect("draws");
+    }
+    // Without the depth view, the pipeline (made for one) does not fit: both refuse.
+    let refused = d.draw(true, &d.state(false), VERTICES);
+    assert!(matches!(refused, Err(crate::backend::metal_draw::DrawDrop::Targets)));
+    // An index buffer in a format the title cannot use: both refuse.
+    let mut bad = d.state(true);
+    bad.index.format = 10;
+    assert!(d.draw(true, &bad, INDEXED).is_err());
+    let st = stats();
+    println!("stats {:?}\nmismatches {:?}", named(&STAT_NAMES, st), mismatch_list());
+    assert_eq!(st[Stat::DrawsCompared as usize], 5);
+    assert_eq!(real_mismatches(), 0, "{:?}", mismatch_list());
+    assert_eq!(st[Stat::Compared as usize], 0, "draw stages are compared as draws");
+}
+
+/// The draw comparison catches a wrong field (the blend factor flipped in
+/// the layer's draw) and a descriptor write the layer never heard of.
+#[test]
+#[ignore = "requires Metal"]
+fn draw_shadow_catches_mutations() {
+    let _pool = victory_metal::Pool::new();
+    set_mode(Mode::Shadow);
+    let d = DrawFixture::new(false);
+    let st = d.state(false);
+    d.draw(true, &st, VERTICES).unwrap();
+    assert_eq!(real_mismatches(), 0, "{:?}", mismatch_list());
+    draws::FAULT_BLEND.store(true, Relaxed);
+    d.draw(true, &st, VERTICES).unwrap();
+    draws::FAULT_BLEND.store(false, Relaxed);
+    assert_eq!(mismatches()[Cat::Blend as usize], 1, "{:?}", mismatch_list());
+    // SAFETY: both are 32-byte slots of the heap.
+    unsafe {
+        let words = (slot_handle(d.f.views, 3) as *const [u32; 8]).read_unaligned();
+        (slot_handle(d.f.views, 1) as *mut [u32; 8]).write_unaligned(words);
+    }
+    d.draw(true, &st, VERTICES).unwrap();
+    for s in lock(&SAMPLES_SEEN).iter() {
+        println!("sample {s}");
+    }
+    assert!(mismatches()[Cat::HeapEntry as usize] >= 1, "{:?}", mismatch_list());
+}
+
+/// On mode: the layer's draws give the record step's pixels, and building
+/// them calls none of the record step's prep (`draw::metal_prep`
+/// unchanged), where the record step's calls it for every stage.
+#[test]
+#[ignore = "requires Metal"]
+fn draw_on_mode_pixels_match_the_record_step() {
+    let _pool = victory_metal::Pool::new();
+    set_mode(Mode::On);
+    let d = DrawFixture::new(false);
+    let st = d.state(false);
+    let w = |r: u64, i: u32| (r as u32 + 1) * 1000 + i;
+    // Rows 0..3 drawn (the scissor), row 3 left clear.
+    let value = (3 + w(ROOT_CBV, 0) + w(CBV, 0) + w(RAW, 0) * 3 + w(STRUCTURED, 0) * 5 + w(ROOT_SRV, 4) * 7 + 8 * 11 + w(STRUCTURED, 1) * 13 + 1) as f32;
+    let expect: Vec<f32> = (0..16).map(|k| if k < 12 { value } else { 0.0 }).collect();
+    for kind in [VERTICES, INDEXED] {
+        let before = crate::draw::metal_prep();
+        let old = d.draw(false, &st, kind).expect("record step");
+        let after = crate::draw::metal_prep();
+        let calls: u64 = (0..3).map(|k| after[k] - before[k]).sum();
+        assert!(calls >= 6, "record step prep {before:?} -> {after:?}");
+        let want = d.run(old);
+        assert_eq!(want, expect, "record step pixels ({kind:?})");
+        let before = crate::draw::metal_prep();
+        let new = d.draw(true, &st, kind).expect("layer");
+        assert_eq!(crate::draw::metal_prep(), before, "on mode: no record-step prep ({kind:?})");
+        let got = d.run(new);
+        assert_eq!(got, want, "{kind:?}");
+    }
+    println!("stats {:?}", named(&STAT_NAMES, stats()));
+    assert_eq!(stats()[Stat::DrawFallback as usize], 0);
 }
