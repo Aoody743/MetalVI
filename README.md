@@ -119,7 +119,7 @@ Performance expectations and device compatibility are predictions, kept in [docs
 
 ### Prerequisites
 - Apple Silicon Mac, macOS 15 or newer, Rosetta 2 installed.
-- A macOS Wine with `macdrv_functions` (a GameHub/gamesir-labs Wine-Proton build works).
+- A macOS Wine with `macdrv_functions` (a GameHub/gamesir-labs Wine-Proton build works). With GameHub: install the app and start any Windows program or game in it once. That makes it download its Wine-Proton and Game Porting Toolkit into `~/Library/Application Support/com.gamemac.www/wine-engine/`, where `scripts/run-mac.sh` finds them. GameHub's Wine ships without development headers; `scripts/macos/wine-headers.sh` fetches the matching ones from WineHQ's source release for `build.sh`.
 - **Apple's Metal Shader Converter**, installed from Apple's developer site (it provides `/usr/local/lib/libmetalirconverter.dylib`). MetalVI does not redistribute it: `native/victorymetal/build.sh` links against your own installed copy.
 - Your own dump of the game, plus about 30 GB free for caches.
 
@@ -133,7 +133,9 @@ cargo install cargo-zigbuild
 ```bash
 export PATH="/opt/homebrew/opt/llvm@21/bin:/opt/homebrew/opt/lld@21/bin:$PATH"
 cargo zigbuild --release -p victory --target x86_64-pc-windows-gnullvm --locked
-# The Metal unixlib, installed into your Wine (WINE_ROOT=/path/to/wine):
+# The Metal unixlib, installed into your Wine (WINE_ROOT=/path/to/wine).
+# If that Wine has no headers (GameHub's has none), fetch them once first:
+scripts/macos/wine-headers.sh
 native/victorymetal/build.sh --install
 ```
 

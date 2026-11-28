@@ -126,7 +126,7 @@ flowchart LR
 
 ### 准备
 - Apple Silicon Mac，macOS 15 或更新，已安装 Rosetta 2。
-- 带 `macdrv_functions` 的 macOS Wine（GameHub/gamesir-labs 的 Wine-Proton 可以）。
+- 带 `macdrv_functions` 的 macOS Wine（GameHub/gamesir-labs 的 Wine-Proton 可以）。用 GameHub：安装应用后，在里面启动任意一个 Windows 程序或游戏一次，它就会把 Wine-Proton 和 Game Porting Toolkit 下载到 `~/Library/Application Support/com.gamemac.www/wine-engine/`，`scripts/run-mac.sh` 会在那里找到它们。GameHub 的 Wine 不带开发头文件；`scripts/macos/wine-headers.sh` 会从 WineHQ 的源码发布包取来对应版本的头文件，供 `build.sh` 使用。
 - **苹果的 Metal Shader Converter**，从苹果开发者网站安装（提供 `/usr/local/lib/libmetalirconverter.dylib`）。MetalVI 不分发它，`native/victorymetal/build.sh` 链接你自己安装的那份。
 - 你自己导出的游戏，另留约 30 GB 给缓存。
 
@@ -140,7 +140,9 @@ cargo install cargo-zigbuild
 ```bash
 export PATH="/opt/homebrew/opt/llvm@21/bin:/opt/homebrew/opt/lld@21/bin:$PATH"
 cargo zigbuild --release -p victory --target x86_64-pc-windows-gnullvm --locked
-# 编译 Metal unixlib 并安装到你的 Wine（WINE_ROOT=/path/to/wine）：
+# 编译 Metal unixlib 并安装到你的 Wine（WINE_ROOT=/path/to/wine）。
+# 如果这个 Wine 没有头文件（GameHub 的就没有），先取一次：
+scripts/macos/wine-headers.sh
 native/victorymetal/build.sh --install
 ```
 
