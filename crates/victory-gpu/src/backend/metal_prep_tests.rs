@@ -642,6 +642,8 @@ fragment float4 fs(constant Top &t [[buffer(2)]], const device Entry *heap [[buf
 /// Title regions of the draw: positions, indices (in `OTHER`, a title buffer).
 const POSITIONS: u64 = 0;
 const INDICES: u64 = 0x1000;
+/// Indirect draw records (vertex count, instances, first vertex, first instance).
+const RECORDS: u64 = 0x2000;
 
 struct DrawFixture {
     f: Fixture,
@@ -748,7 +750,8 @@ impl DrawFixture {
         // SAFETY: inside the title memory (the `OTHER` region).
         unsafe {
             ((region(&f, OTHER) + POSITIONS) as *mut [[f32; 4]; 3]).write(positions);
-            ((region(&f, OTHER) + INDICES) as *mut [u32; 3]).write([0, 1, 2]);
+            ((region(&f, OTHER) + INDICES) as *mut [u32; 4]).write([0, 1, 2, 2]);
+            ((region(&f, OTHER) + RECORDS) as *mut [u32; 4]).write([3, 1, 0, 0]);
         }
         Self { f, stages: [vs, fs], g, colour, rtv }
     }
@@ -762,7 +765,7 @@ impl DrawFixture {
             roots: f.roots(2),
             topology: 4, // triangle list
             vertex,
-            index: crate::draw::IndexView { address: region(f, OTHER) + INDICES, size: 12, format: 42 },
+            index: crate::draw::IndexView { address: region(f, OTHER) + INDICES, size: 16, format: 42 },
             targets: vec![self.rtv.as_ptr() as u64],
             depth: if depth { self.rtv.as_ptr() as u64 + 128 } else { 0 },
             viewports: vec![windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 }],
@@ -805,6 +808,10 @@ use crate::backend::metal_draw::{DrawKindIn, MetalDraw};
 const VERTICES: DrawKindIn = DrawKindIn::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 };
 const INDEXED: DrawKindIn = DrawKindIn::Indexed { count: 3, instances: 1, first: 0, base: 0, first_instance: 0 };
 
+fn indirect(f: &Fixture) -> DrawKindIn {
+    DrawKindIn::Indirect { indexed: false, records: region(f, OTHER) + RECORDS, stride: 16, max: 1, count: None }
+}
+
 /// Shadow over draws (vertices and indexed, with and without a depth view,
 /// a refused one): every field of the layer's draw equals the record
 /// step's (stages, targets, vertex table, index buffer, viewport, scissor,
@@ -816,9 +823,15 @@ fn draw_shadow_matches_the_record_step() {
     set_mode(Mode::Shadow);
     let d = DrawFixture::new(true);
     let with_depth = d.state(true);
-    for kind in [VERTICES, INDEXED, VERTICES] {
+    for kind in [VERTICES, INDEXED, VERTICES, indirect(&d.f)] {
         d.draw(true, &with_depth, kind).expect("draws");
     }
+    // A console topology (quads): list indices made at record time, from
+    // the vertex ids and from the title's index buffer.
+    let mut quads = d.state(true);
+    quads.topology = crate::draw::QUADS;
+    d.draw(true, &quads, DrawKindIn::Vertices { count: 4, instances: 1, first: 0, first_instance: 0 }).expect("quads");
+    d.draw(true, &quads, DrawKindIn::Indexed { count: 4, instances: 1, first: 0, base: 0, first_instance: 0 }).expect("indexed quads");
     // Without the depth view, the pipeline (made for one) does not fit: both refuse.
     let refused = d.draw(true, &d.state(false), VERTICES);
     assert!(matches!(refused, Err(crate::backend::metal_draw::DrawDrop::Targets)));
@@ -828,7 +841,7 @@ fn draw_shadow_matches_the_record_step() {
     assert!(d.draw(true, &bad, INDEXED).is_err());
     let st = stats();
     println!("stats {:?}\nmismatches {:?}", named(&STAT_NAMES, st), mismatch_list());
-    assert_eq!(st[Stat::DrawsCompared as usize], 5);
+    assert_eq!(st[Stat::DrawsCompared as usize], 8);
     assert_eq!(real_mismatches(), 0, "{:?}", mismatch_list());
     assert_eq!(st[Stat::Compared as usize], 0, "draw stages are compared as draws");
 }
@@ -874,7 +887,7 @@ fn draw_on_mode_pixels_match_the_record_step() {
     // Rows 0..3 drawn (the scissor), row 3 left clear.
     let value = (3 + w(ROOT_CBV, 0) + w(CBV, 0) + w(RAW, 0) * 3 + w(STRUCTURED, 0) * 5 + w(ROOT_SRV, 4) * 7 + 8 * 11 + w(STRUCTURED, 1) * 13 + 1) as f32;
     let expect: Vec<f32> = (0..16).map(|k| if k < 12 { value } else { 0.0 }).collect();
-    for kind in [VERTICES, INDEXED] {
+    for kind in [VERTICES, INDEXED, indirect(&d.f)] {
         let before = crate::draw::metal_prep();
         let old = d.draw(false, &st, kind).expect("record step");
         let after = crate::draw::metal_prep();
