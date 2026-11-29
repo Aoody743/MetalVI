@@ -1470,7 +1470,7 @@ pub(crate) mod stale {
     use std::sync::Arc;
 }
 
-/// `VICTORY_METAL_TEXTURE_RECHECK` (default on; `=0` off): title-filled
+/// `VICTORY_METAL_TEXTURE_RECHECK=1` (default off for now): title-filled
 /// textures that a view heap names now and whose title memory changed after
 /// their Metal copy was filled are found and filled again, a slice of them
 /// each present.
@@ -1551,11 +1551,12 @@ pub(crate) mod recheck {
     pub(crate) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            // On by default since 2026-11-29 (runs char3U2/V and the A/B
-            // pairs in CHAR3-HANDOFF); `=0` turns it off.
-            let on = std::env::var("VICTORY_METAL_TEXTURE_RECHECK").map_or(true, |v| v.trim() != "0");
-            if !on {
-                tracing::warn!("Metal: title-filled textures are not checked against their memory (VICTORY_METAL_TEXTURE_RECHECK=0)");
+            // Off by default until the bound-only form (063ef31) has its
+            // A/B pairs in game; `=1` turns it on (runs char3U2/V: faces
+            // right with the earlier all-copies form).
+            let on = std::env::var("VICTORY_METAL_TEXTURE_RECHECK").is_ok_and(|v| v.trim() == "1");
+            if on {
+                tracing::warn!("Metal: title-filled textures are checked against their memory and filled again (VICTORY_METAL_TEXTURE_RECHECK=1)");
             }
             on
         })
