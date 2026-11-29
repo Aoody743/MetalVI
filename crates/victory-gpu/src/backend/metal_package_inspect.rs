@@ -31,6 +31,14 @@
 //!   `VICTORY_METAL_ALIAS_VIEW` does for a texture placed over a
 //!   shader-written one; the package does not record which those are),
 //!   and the package's contents of `<view>` are not uploaded.
+//! - `VICTORY_FRAMEPKG_REPEAT=<pipeline name part>:<n>`: every op whose
+//!   pipeline name contains the part runs on its own, and then `n` times
+//!   more, each from the memory it started from (restored before each run:
+//!   `VICTORY_FRAMEPKG_REPEAT_RESTORE=all`, the default, every placed page;
+//!   `reference`, the pages the frame's GPU work wrote; `none`). Each run
+//!   prints a `repeat:` line: GPU time, loop budget cuts with each loop's
+//!   header offset and joined values, half-wave sync timeouts by site, and a
+//!   hash of the frame's GPU-written pages (equal hashes: the same result).
 
 use std::path::PathBuf;
 
@@ -48,6 +56,24 @@ pub(crate) struct Inspect {
     pub(crate) fill: Vec<(u64, u32, Vec<u8>)>,
     /// `VICTORY_FRAMEPKG_ALIAS`: (view texture, source texture).
     pub(crate) alias: Vec<(u32, u32)>,
+    /// `VICTORY_FRAMEPKG_REPEAT`: (pipeline name part, extra runs).
+    pub(crate) repeat: Option<(String, u32)>,
+    /// `VICTORY_FRAMEPKG_REPEAT_RESTORE`.
+    pub(crate) restore: Restore,
+    /// Ops that run alone besides those the switches name (the replay sets
+    /// them per run: the ops `repeat` names).
+    pub(crate) alone_ops: Vec<u64>,
+}
+
+/// What a repeated op's memory is restored from before each run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Restore {
+    /// Every placed page.
+    #[default]
+    All,
+    /// The pages the frame's GPU work wrote (the package's reference).
+    Reference,
+    None,
 }
 
 /// `VICTORY_FRAMEPKG_TIMING`.
@@ -125,6 +151,20 @@ impl Inspect {
                     Some((u32::try_from(number(a)?).ok()?, u32::try_from(number(b)?).ok()?))
                 }).collect()
             }),
+            repeat: get("VICTORY_FRAMEPKG_REPEAT").and_then(|v| {
+                let (name, n) = v.rsplit_once(':')?;
+                let name = name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some((name.to_owned(), u32::try_from(number(n)?).ok()?))
+            }),
+            restore: match get("VICTORY_FRAMEPKG_REPEAT_RESTORE").as_deref().map(str::trim) {
+                Some("reference") => Restore::Reference,
+                Some("none") => Restore::None,
+                _ => Restore::All,
+            },
+            alone_ops: Vec::new(),
         }
     }
 
@@ -138,7 +178,10 @@ impl Inspect {
 
     /// Whether op `n` runs on its own.
     pub(crate) fn alone(&self, n: u64) -> bool {
-        self.timing == Timing::Ops || self.step.is_some_and(|(a, b)| (a..b).contains(&n)) || self.fill.iter().any(|f| f.0 == n)
+        self.timing == Timing::Ops
+            || self.step.is_some_and(|(a, b)| (a..b).contains(&n))
+            || self.fill.iter().any(|f| f.0 == n)
+            || self.alone_ops.contains(&n)
     }
 }
 
@@ -508,6 +551,35 @@ mod tests {
         // A stop before the run: nothing, stopped.
         let (s, stopped) = steps(ops, &Inspect { stop_after: Some(50), ..Inspect::default() });
         assert!(s.is_empty() && stopped);
+    }
+
+    /// `VICTORY_FRAMEPKG_REPEAT` and `_REPEAT_RESTORE` parse; the ops a run
+    /// names alone (`alone_ops`) are steps of their own.
+    #[test]
+    fn repeat_parses_and_its_ops_run_alone() {
+        let get = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_owned());
+        let i = Inspect::parse(get(&[("VICTORY_FRAMEPKG_REPEAT", "6b82bc7d:30")]));
+        assert_eq!((i.repeat, i.restore), (Some(("6b82bc7d".to_owned(), 30)), Restore::All));
+        let i = Inspect::parse(get(&[("VICTORY_FRAMEPKG_REPEAT", "[compute 6b82]:0x10"), ("VICTORY_FRAMEPKG_REPEAT_RESTORE", "reference")]));
+        assert_eq!((i.repeat, i.restore), (Some(("[compute 6b82]".to_owned(), 16)), Restore::Reference));
+        assert_eq!(Inspect::parse(get(&[("VICTORY_FRAMEPKG_REPEAT", ":5")])).repeat, None);
+        assert_eq!(Inspect::parse(get(&[("VICTORY_FRAMEPKG_REPEAT", "6b82")])).repeat, None);
+        let ops: Vec<(u64, char)> = "abcd".chars().enumerate().map(|(i, c)| (10 + i as u64, c)).collect();
+        let (s, _) = steps(ops, &Inspect { alone_ops: vec![11], ..Inspect::default() });
+        let names: Vec<String> = s.iter().map(|b| b.iter().map(|(_, c)| *c).collect()).collect();
+        assert_eq!(names, ["a", "b", "cd"]);
+    }
+
+    /// A repeat line names each cut loop's header offset and the timeout sites.
+    #[test]
+    fn diag_lines_name_loops_and_sites() {
+        use victory_shader::emit::{DIAG_HALF_SYNC_TIMEOUTS, DIAG_LOOP_BUDGET, DIAG_LOOP_DWORDS, DIAG_LOOPS, DIAG_SITES};
+        let l1 = DIAG_LOOPS + DIAG_LOOP_DWORDS;
+        let counts = [(DIAG_HALF_SYNC_TIMEOUTS, 3), (DIAG_LOOP_BUDGET, 64), (DIAG_SITES + 2, 3), (l1, 64), (l1 + 1, 0x238), (l1 + 2, 0x4000)];
+        let line = super::super::replay::diag_line(&counts);
+        assert!(line.starts_with("budget cuts 64 [loop1:64@0x238[0x4000"), "{line}");
+        assert!(line.ends_with("half-sync timeouts 3 [2:3]"), "{line}");
+        assert_eq!(super::super::replay::diag_line(&[]), "budget cuts 0 [], half-sync timeouts 0 []");
     }
 
     #[test]
