@@ -2294,6 +2294,20 @@ impl MetalBackend {
     /// Writes slot `index` of title heap `heap` (`count` slots) from the
     /// view at `handle`; returns the Metal heap buffer, stride table GPU address,
     /// and why the slot was left empty if it was.
+    /// The texture view ids (`DescriptorEntry::texture_view_id`) held by
+    /// any view heap's title slots now: what shaders can bind, directly or
+    /// picked by index (`metal_texture::recheck`).
+    pub(crate) fn heap_texture_views(&self) -> std::collections::HashSet<u64> {
+        let heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = std::collections::HashSet::new();
+        for h in heaps.values() {
+            // SAFETY: the entries' memory holds `count` entries, written only under this lock.
+            let entries = unsafe { std::slice::from_raw_parts(h.entries.cast_const(), h.count as usize) };
+            out.extend(entries.iter().filter(|e| e.gpu_va == 0 && e.texture_view_id != 0).map(|e| e.texture_view_id));
+        }
+        out
+    }
+
     pub(crate) fn refresh_slot(
         &self,
         heap: usize,

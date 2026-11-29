@@ -969,6 +969,7 @@ pub(in crate::backend) fn make_texture_entry(t: &MetalTexture, words: Option<&[u
         return None;
     }
     let entry = DescriptorEntry::texture(id, min_lod, 0);
+    recheck::note_view(id, t.texture.handle() as usize);
     Some((view, entry))
 }
 
@@ -1398,6 +1399,10 @@ pub(crate) mod stale {
         }
         stale.sort_by_key(|(_, p, _)| std::cmp::Reverse(p.bytes));
         let stale_bytes: u64 = stale.iter().map(|(_, p, _)| p.bytes).sum();
+        let bound = super::recheck::bound_now(m);
+        let stale_bound = stale.iter().filter(|(k, ..)| bound.contains(k)).count();
+        let stale_bound_mb = stale.iter().filter(|(k, ..)| bound.contains(k)).map(|(_, p, _)| p.bytes).sum::<u64>() >> 20;
+        tracing::warn!(frame, stale_bound, stale_bound_mb, bound = bound.len(), "Metal stale texture copies a view heap names now");
         tracing::warn!(
             frame,
             same,
@@ -1465,9 +1470,10 @@ pub(crate) mod stale {
     use std::sync::Arc;
 }
 
-/// `VICTORY_METAL_TEXTURE_RECHECK=1` (default off): title-filled textures
-/// whose title memory changed after their Metal copy was filled are found
-/// and filled again, a slice of them each present.
+/// `VICTORY_METAL_TEXTURE_RECHECK` (default on; `=0` off): title-filled
+/// textures that a view heap names now and whose title memory changed after
+/// their Metal copy was filled are found and filled again, a slice of them
+/// each present.
 ///
 /// A title-filled texture's Metal copy is filled at first use and again
 /// only when the D3D12 path's submission check finds its memory changed
@@ -1486,6 +1492,13 @@ pub(crate) mod stale {
 /// KiB and the last 256. Each present compares up to `_MS` (default 4) ms
 /// of fingerprints, round robin, and fills again up to `_MB` (default 256)
 /// MB of the changed ones; the rest wait for the next present.
+///
+/// Only copies a shader can bind are looked at: each round starts from the
+/// texture views the view heaps hold now ([`MetalBackend::heap_texture_views`],
+/// direct and picked by index alike). About half the copies are of
+/// textures whose memory the title has since given to another (run
+/// char3U2: some 23,500 stale copies with this on); refilling those
+/// helps nothing. Copies of textures the backend dropped are forgotten.
 pub(crate) mod recheck {
     use super::{MetalBackend, MetalTexture};
     use std::collections::HashMap;
@@ -1500,9 +1513,28 @@ pub(crate) mod recheck {
         print: [u8; 16],
     }
 
+    /// Texture view id -> the texture handle it views.
+    static VIEWS: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
+
+    /// A view of texture `handle` was made with id `id`.
+    pub(crate) fn note_view(id: u64, handle: usize) {
+        if on() {
+            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, handle);
+        }
+    }
+
+    /// The texture handles some view heap slot names now.
+    pub(crate) fn bound_now(m: &MetalBackend) -> std::collections::HashSet<usize> {
+        let ids = m.heap_texture_views();
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        views.as_ref().map_or_else(Default::default, |v| ids.iter().filter_map(|id| v.get(id).copied()).collect())
+    }
+
     #[derive(Default)]
     struct State {
         prints: HashMap<usize, Entry>,
+        /// Last round: prints, those bound, those forgotten (texture gone).
+        round: [u64; 3],
         /// Round-robin order (texture handles); rebuilt when exhausted.
         order: Vec<usize>,
         cursor: usize,
@@ -1515,9 +1547,11 @@ pub(crate) mod recheck {
     pub(crate) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("VICTORY_METAL_TEXTURE_RECHECK").is_ok_and(|v| v == "1");
-            if on {
-                tracing::warn!("Metal: title-filled textures are checked against their memory and filled again (VICTORY_METAL_TEXTURE_RECHECK=1)");
+            // On by default since 2026-11-29 (runs char3U2/V and the A/B
+            // pairs in CHAR3-HANDOFF); `=0` turns it off.
+            let on = std::env::var("VICTORY_METAL_TEXTURE_RECHECK").map_or(true, |v| v.trim() != "0");
+            if !on {
+                tracing::warn!("Metal: title-filled textures are not checked against their memory (VICTORY_METAL_TEXTURE_RECHECK=0)");
             }
             on
         })
@@ -1563,6 +1597,9 @@ pub(crate) mod recheck {
         Some(print(unsafe { std::slice::from_raw_parts(memory as *const u8, bytes as usize) }))
     }
 
+    /// Rounds started (a round: every bound print once).
+    static ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     /// Since the start: fingerprints compared, found changed, filled again.
     pub(crate) static COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -1582,16 +1619,37 @@ pub(crate) mod recheck {
             if began.elapsed() >= deadline {
                 break;
             }
+            let rebuild = {
+                let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(st) = g.as_ref() else { return };
+                st.cursor >= st.order.len()
+            };
+            if rebuild {
+                // A new round: what is bound now, and which textures still exist.
+                let bound = bound_now(m);
+                let alive: std::collections::HashSet<usize> =
+                    m.textures.lock().unwrap_or_else(|e| e.into_inner()).values().flatten().map(|t| t.texture.handle() as usize).collect();
+                let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(st) = g.as_mut() else { return };
+                let before = st.prints.len();
+                st.prints.retain(|k, _| alive.contains(k));
+                let forgotten = (before - st.prints.len()) as u64;
+                st.order = st.prints.keys().copied().filter(|k| bound.contains(k)).collect();
+                st.cursor = 0;
+                st.round = [st.prints.len() as u64, st.order.len() as u64, forgotten];
+                ROUNDS.fetch_add(1, Relaxed);
+                let n = ROUNDS.load(Relaxed);
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::info!(frame, round = n, prints = st.round[0], bound = st.round[1], forgotten, "Metal: texture recheck round");
+                }
+                if st.order.is_empty() {
+                    break;
+                }
+                continue;
+            }
             let batch: Vec<(usize, u64, u64, [u8; 16])> = {
                 let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(st) = g.as_mut() else { return };
-                if st.cursor >= st.order.len() {
-                    st.order = st.prints.keys().copied().collect();
-                    st.cursor = 0;
-                    if st.order.is_empty() {
-                        break;
-                    }
-                }
                 let end = (st.cursor + 64).min(st.order.len());
                 let out = st.order[st.cursor..end].iter().filter_map(|k| st.prints.get(k).map(|e| (*k, e.memory, e.bytes, e.print))).collect();
                 st.cursor = end;
