@@ -1360,8 +1360,11 @@ pub(crate) mod stale {
         if !path.exists() {
             return;
         }
+        // A file whose text starts with `refill` refills too (one run can
+        // look first and refill later).
+        let asked = std::fs::read_to_string(path).is_ok_and(|t| t.trim_start().starts_with("refill"));
         let _ = std::fs::remove_file(path);
-        let refill = std::env::var("VICTORY_METAL_STALE_REFILL").as_deref() == Ok("1");
+        let refill = asked || std::env::var("VICTORY_METAL_STALE_REFILL").as_deref() == Ok("1");
         let began = std::time::Instant::now();
         let prints: Vec<(usize, Print)> =
             PRINTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |m| m.iter().map(|(k, p)| (*k, p.clone())).collect());
