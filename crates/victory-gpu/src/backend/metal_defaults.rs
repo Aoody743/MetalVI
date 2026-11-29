@@ -35,7 +35,7 @@ pub(crate) fn flag(v: Option<&str>, default: bool) -> bool {
 /// Whether the Metal path is what an unset switch means: victorymetal.dll
 /// loads and has a Metal device. Read once; false in unit tests.
 #[cfg(windows)]
-pub(crate) fn metal_by_default() -> bool {
+pub fn metal_by_default() -> bool {
     if cfg!(test) {
         return false;
     }
