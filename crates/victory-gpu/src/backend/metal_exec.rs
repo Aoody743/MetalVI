@@ -74,8 +74,11 @@ fn timeline() -> Option<&'static Timeline> {
             let hooks = Hooks {
                 stopped: Box::new(super::metal::fuse_tripped),
                 stop: Box::new(|reason| {
-                    tracing::error!(%reason, "Metal safety stop: execution timeline");
+                    // Stop first (it raises the GPU stop word), log after:
+                    // check-intro ends the process as soon as it reads the
+                    // safety stop in the log.
                     super::metal::stop_submissions("execution timeline");
+                    tracing::error!(%reason, "Metal safety stop: execution timeline");
                 }),
                 // The fence is alive: the segment that signals it keeps a
                 // reference until after this (`signal`).
