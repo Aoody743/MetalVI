@@ -786,9 +786,11 @@ fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 }
 
 /// Whether `device` runs on a software adapter (WARP, the Basic Render
-/// Driver of a machine without a GPU, as on CI runners).
+/// Driver of a machine without a GPU, as on CI runners). Microsoft's vendor
+/// id counts too: the Basic Render Driver need not set the software flag.
 #[cfg(test)]
 pub(crate) fn on_software_adapter(device: &ID3D12Device) -> bool {
+    const MICROSOFT: u32 = 0x1414;
     // SAFETY: plain DXGI adapter queries on a live device's LUID.
     unsafe {
         let luid = device.GetAdapterLuid();
@@ -798,7 +800,9 @@ pub(crate) fn on_software_adapter(device: &ID3D12Device) -> bool {
         let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid) else {
             return false;
         };
-        adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+        let Ok(d) = adapter.GetDesc1() else { return false };
+        eprintln!("adapter: vendor={:#x} device={:#x} flags={:#x}", d.VendorId, d.DeviceId, d.Flags);
+        d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || d.VendorId == MICROSOFT
     }
 }
 
