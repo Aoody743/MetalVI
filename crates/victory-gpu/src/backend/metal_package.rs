@@ -1041,6 +1041,10 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
 /// Hook (`queue::present`): frame `frame` was presented; starts the
 /// recording after frame n-1 and writes it out at frame n.
 pub(crate) fn frame_presented(frame: u64) {
+    #[cfg(feature = "diagnostics")]
+    if let Some(m) = super::BACKEND.get().and_then(Option::as_ref) {
+        crate::backend::metal_texture::stale::tick(m, frame);
+    }
     let Some(s) = settings() else { return };
     let runs = FRAME_RUNS.swap(0, std::sync::atomic::Ordering::Relaxed);
     let Some(n) = target_frame(s, frame) else { return };

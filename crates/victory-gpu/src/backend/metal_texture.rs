@@ -635,6 +635,8 @@ impl MetalBackend {
                     // SAFETY: verified committed and guarded against remapping.
                     unsafe { std::ptr::copy_nonoverlapping(memory, scratch.as_mut_ptr(), read_bytes as usize) };
                 }
+                #[cfg(feature = "diagnostics")]
+                stale::note_fill(t, memory as u64, &scratch[..]);
                 let need = total.next_multiple_of(256);
                 let mut uploads = self.pending_uploads.lock().unwrap_or_else(|e| e.into_inner());
                 if uploads.arena.as_ref().is_some_and(|a| a.cursor + need > a.capacity) {
@@ -728,6 +730,8 @@ impl MetalBackend {
         }
         // SAFETY: committed above; snapshot covers `read_bytes`.
         let tiled = unsafe { std::slice::from_raw_parts(src_mem.cast::<u8>(), read_bytes as usize) };
+        #[cfg(feature = "diagnostics")]
+        stale::note_fill(t, memory as u64, tiled);
         // SAFETY: committed above; the GPU writes other ranges of it.
         let linear = unsafe { std::slice::from_raw_parts_mut(staging.cast::<u8>(), size) };
         for (&(slice, mip, at, row, image, md, _), p) in plan.iter().zip(&params) {
@@ -1282,4 +1286,176 @@ pub(crate) fn depth_pixel(dxgi: u32) -> Option<WMTPixelFormat> {
 /// Whether Metal pixel format `p` is a depth and/or stencil format.
 pub(crate) fn is_depth_pixel(p: u32) -> bool {
     matches!(p, 250 | 252 | 253 | 255 | 260 | 261 | 262)
+}
+
+/// Stale Metal copies (diagnostics builds): `VICTORY_METAL_STALE_CHECK=<path>`.
+/// Every fill of a title-filled texture keeps a hash per 64 KiB of the
+/// title memory it read; when `<path>` exists (looked at once a present,
+/// the file is then removed) every filled texture's memory is hashed again
+/// and those whose memory changed since their last fill are logged
+/// (`Metal stale texture copies`): a Metal copy that holds what the memory
+/// held earlier (a streaming pool slot the title reused for another
+/// texture, or bytes the title wrote after the first fill). With
+/// `VICTORY_METAL_STALE_REFILL=1` the stale ones are then filled again
+/// (an experiment: does the picture follow). Off by default.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod stale {
+    use super::{MetalBackend, MetalTexture};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    const CHUNK: usize = 64 << 10;
+
+    #[derive(Clone)]
+    struct Print {
+        memory: u64,
+        bytes: u64,
+        chunks: Vec<[u8; 8]>,
+        frame: u64,
+        size: [u32; 3],
+        mips: u32,
+        format: u32,
+        pixel: u32,
+        fills: u32,
+    }
+
+    static PRINTS: Mutex<Option<HashMap<usize, Print>>> = Mutex::new(None);
+
+    fn trigger() -> Option<&'static std::path::Path> {
+        static P: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        P.get_or_init(|| std::env::var_os("VICTORY_METAL_STALE_CHECK").filter(|v| !v.is_empty()).map(std::path::PathBuf::from))
+            .as_deref()
+    }
+
+    fn chunks(b: &[u8]) -> Vec<[u8; 8]> {
+        b.chunks(CHUNK).map(|c| blake3::hash(c).as_bytes()[..8].try_into().unwrap_or([0; 8])).collect()
+    }
+
+    /// `fill` read `tiled` (its snapshot of title memory at `memory`) into `t`.
+    pub(crate) fn note_fill(t: &MetalTexture, memory: u64, tiled: &[u8]) {
+        if trigger().is_none() {
+            return;
+        }
+        let key = t.texture.handle() as usize;
+        let print = chunks(tiled);
+        let mut g = PRINTS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = g.get_or_insert_with(HashMap::new);
+        let fills = map.get(&key).map_or(0, |p| p.fills) + 1;
+        map.insert(key, Print {
+            memory,
+            bytes: tiled.len() as u64,
+            chunks: print,
+            frame: crate::frame::current(),
+            size: [t.desc.width as u32, t.desc.height, u32::from(t.desc.depth_or_array_size)],
+            mips: t.mips,
+            format: t.desc.format as u32,
+            pixel: t.pixel.0 as u32,
+            fills,
+        });
+    }
+
+    /// Once a present: the check, when its file exists.
+    pub(crate) fn tick(m: &MetalBackend, frame: u64) {
+        let Some(path) = trigger() else { return };
+        if !path.exists() {
+            return;
+        }
+        let _ = std::fs::remove_file(path);
+        let refill = std::env::var("VICTORY_METAL_STALE_REFILL").as_deref() == Ok("1");
+        let began = std::time::Instant::now();
+        let prints: Vec<(usize, Print)> =
+            PRINTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |m| m.iter().map(|(k, p)| (*k, p.clone())).collect());
+        let (mut same, mut gone, mut same_bytes) = (0u64, 0u64, 0u64);
+        // (key, print, changed chunks)
+        let mut stale: Vec<(usize, Print, usize)> = Vec::new();
+        for (key, p) in prints {
+            let now = {
+                let _reading = crate::watch::title_memory_reading_range(p.memory as usize, p.bytes as usize);
+                if victory_metal::chunks::committed_extent(p.memory, p.bytes) < p.bytes {
+                    None
+                } else {
+                    // SAFETY: committed, guarded against remapping while read.
+                    let b = unsafe { std::slice::from_raw_parts(p.memory as *const u8, p.bytes as usize) };
+                    Some(chunks(b))
+                }
+            };
+            let Some(now) = now else {
+                gone += 1;
+                continue;
+            };
+            let changed = now.iter().zip(&p.chunks).filter(|(a, b)| a != b).count();
+            if changed == 0 {
+                same += 1;
+                same_bytes += p.bytes;
+            } else {
+                stale.push((key, p, changed));
+            }
+        }
+        stale.sort_by_key(|(_, p, _)| std::cmp::Reverse(p.bytes));
+        let stale_bytes: u64 = stale.iter().map(|(_, p, _)| p.bytes).sum();
+        tracing::warn!(
+            frame,
+            same,
+            same_mb = same_bytes >> 20,
+            stale = stale.len(),
+            stale_mb = stale_bytes >> 20,
+            memory_gone = gone,
+            ms = began.elapsed().as_millis() as u64,
+            refill,
+            "Metal stale texture copies: title memory changed since the Metal copy was filled"
+        );
+        for (_, p, changed) in stale.iter().take(60) {
+            tracing::warn!(
+                memory = format_args!("{:#x}", p.memory),
+                size = ?p.size,
+                mips = p.mips,
+                format = p.format,
+                pixel = p.pixel,
+                mb = p.bytes as f64 / 1048576.0,
+                changed_chunks = changed,
+                chunks = p.chunks.len(),
+                filled_frame = p.frame,
+                frames_since_fill = frame.saturating_sub(p.frame),
+                fills = p.fills,
+                "Metal stale texture copy"
+            );
+        }
+        // Frames since the last fill, for all stale ones.
+        let mut ages = [0u64; 6];
+        for (_, p, _) in &stale {
+            let a = frame.saturating_sub(p.frame);
+            ages[match a {
+                0..=9 => 0,
+                10..=99 => 1,
+                100..=299 => 2,
+                300..=599 => 3,
+                600..=999 => 4,
+                _ => 5,
+            }] += 1;
+        }
+        tracing::warn!(frame, ?ages, "Metal stale texture copies by frames since fill (<10, <100, <300, <600, <1000, more)");
+        if refill {
+            let wanted: std::collections::HashSet<usize> = stale.iter().map(|(k, _, _)| *k).collect();
+            let textures: Vec<Arc<MetalTexture>> = m
+                .textures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .flatten()
+                .filter(|t| wanted.contains(&(t.texture.handle() as usize)))
+                .cloned()
+                .collect();
+            let by: HashMap<usize, u64> = stale.iter().map(|(k, p, _)| (*k, p.memory)).collect();
+            let mut n = 0;
+            for t in &textures {
+                if let Some(&mem) = by.get(&(t.texture.handle() as usize)) {
+                    m.fill(t, mem as *const u8, t.mips);
+                    n += 1;
+                }
+            }
+            tracing::warn!(frame, refilled = n, of = stale.len(), "Metal stale texture copies filled again (VICTORY_METAL_STALE_REFILL=1)");
+        }
+    }
+
+    use std::sync::Arc;
 }
