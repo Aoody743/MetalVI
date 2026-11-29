@@ -162,7 +162,7 @@ test_titles = []
 cd ~/metalvi-runtime
 VICTORY_METAL=compute /path/to/MetalVI/scripts/run-mac.sh /path/to/MetalVI/target/x86_64-pc-windows-gnullvm/release/victory.exe \
   warm --metal 'Z:\Users\<you>\path\to\your\game_dump' 2>&1 | tee warm.log
-VICTORY_METAL=compute VICTORY_NO_HANG_WATCHDOG=1 \
+VICTORY_NO_HANG_WATCHDOG=1 \
 /path/to/MetalVI/scripts/run-mac.sh /path/to/MetalVI/target/x86_64-pc-windows-gnullvm/release/victory.exe \
   run --execute --console series-x 'Z:\Users\<you>\path\to\your\game_dump\title.exe' 2>&1 | tee run.log
 ```
@@ -171,7 +171,7 @@ VICTORY_METAL=compute VICTORY_NO_HANG_WATCHDOG=1 \
 ### 常用开关
 | 变量 | 作用 |
 | --- | --- |
-| `VICTORY_METAL=compute` | GPU 工作走原生 Metal 后端 |
+| `VICTORY_METAL=0` | 改走 D3D12 路径（D3DMetal），不用原生 Metal 后端。装了 victorymetal、能拿到 Metal 设备时，默认就是 Metal；`VICTORY_GPU_NULL`、`VICTORY_METAL_DRAW`、`VICTORY_METAL_PRESENT` 没设时跟着它走（各自 `=0` 可关） |
 | `VICTORY_METAL_EXEC=0` | 不用执行时间线，改用旧的同步路径（默认开） |
 | `VICTORY_METAL_PREP=off` / `shadow` | 旧准备路径 / 新路径和旧路径比对（默认 `on`） |
 | `VICTORY_METAL_ARCHIVE=1` | 把编译好的管线存进 Metal 二进制归档，下次直接用 |

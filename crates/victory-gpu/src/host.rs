@@ -1995,16 +1995,21 @@ impl Drop for Deferred {
 /// its submissions, without waiting for the first, may be seen by the
 /// first's shaders (as on the console, where the card reads title memory
 /// when it runs, not when the list is submitted).
-/// T8 measurement: `VICTORY_GPU_NULL=1` sends nothing to the host GPU.
-/// Lists are recorded; a submission does only its bottom-of-pipe writes
-/// (so the title sees its work done), fences are signalled at once and
-/// presents show nothing. What is left is the title's own CPU time.
+/// `VICTORY_GPU_NULL=1` sends nothing to the host GPU (T8 measurement at
+/// first; the native Metal path runs this way). Lists are recorded; a
+/// submission does only its bottom-of-pipe writes (so the title sees its
+/// work done), fences are signalled at once and presents show nothing on
+/// the host. Unset: on where Metal is the default path and Metal compute is
+/// on ([`crate::backend::metal_defaults`]); `0` (or any value but `1`): off.
+/// Never by default with `VICTORY_METAL=0`: the host GPU would get nothing.
 pub(crate) fn null_gpu() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_GPU_NULL").is_ok_and(|v| v == "1");
+        let default = crate::backend::metal_defaults::metal_by_default()
+            && crate::backend::metal::mode() == crate::backend::metal::Mode::Compute;
+        let on = crate::backend::metal_defaults::flag(std::env::var("VICTORY_GPU_NULL").ok().as_deref(), default);
         if on {
-            tracing::warn!("VICTORY_GPU_NULL=1: nothing runs on the host GPU (measurement only)");
+            tracing::warn!("VICTORY_GPU_NULL: nothing runs on the host GPU (the native Metal path)");
         }
         on
     })
