@@ -25,10 +25,13 @@
 //!   `run_batch` uses for one pass); nothing else between them (a dispatch, a
 //!   copy, a clear, a resolve ends it, so nothing in between reads or writes
 //!   the attachments);
-//! * ended before a draw recorded after a title barrier (`MetalDraw::
-//!   after_barrier`): an indirect draw's records are translated before its
-//!   pass opens, which would hoist them over the barrier, and a render pass
-//!   does not order one draw's shader writes before the next draw's reads;
+//! * ended before a draw recorded after a title barrier, a console pipeline
+//!   sync or a wait for a memory value (`MetalDraw::after_barrier`; syncs
+//!   and waits since PASS-D: the console orders draws with syncs, which
+//!   were not counted before): an indirect draw's records are translated
+//!   before its pass opens, which would hoist them over the ordering, and a
+//!   render pass does not order one draw's shader writes before the next
+//!   draw's reads;
 //! * ended before a draw that does not write depth after one that did (D3D's
 //!   read-only depth view next to a shader read of that depth: Metal does not
 //!   let a pass sample what it just wrote as attachment), and the same for
@@ -71,8 +74,16 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| parse_on(std::env::var("VICTORY_METAL_PASS_MERGE").ok().as_deref()))
 }
 
+/// On by default since 2026-11-29 (in game 1.16-1.37 s a frame against
+/// 2.4-2.7 s, five runs; the one page fault came before PASS-D's sync
+/// ordering); `0` / `off` turns it off. Unit tests keep it off unless
+/// they set it.
 pub(crate) fn parse_on(v: Option<&str>) -> bool {
-    matches!(v.map(str::trim), Some("1" | "on" | "ON" | "On"))
+    match v.map(str::trim) {
+        Some("0" | "off" | "OFF" | "Off") => false,
+        Some("1" | "on" | "ON" | "On") => true,
+        _ => !cfg!(test),
+    }
 }
 
 static CAP: AtomicUsize = AtomicUsize::new(0);
@@ -226,8 +237,10 @@ pub(crate) fn note(g: &Group) {
     };
     if n.is_power_of_two() && n >= 16 {
         let s: Vec<u64> = STATS.iter().map(|v| v.load(Ordering::Relaxed)).collect();
+        let o = &crate::draw::DRAW_ORDERINGS;
         tracing::info!(runs = s[0], draws = s[1], clears = s[2], ended_by_barrier = s[3], ended_by_depth_read = s[4], ended_by_cap = s[5],
-            cap_halved = s[6], cap = cap(), "Metal: pass merge (draws to the same targets in one render pass)");
+            cap_halved = s[6], cap = cap(), syncs_after_draws = o[0].load(Ordering::Relaxed), waits_after_draws = o[1].load(Ordering::Relaxed),
+            "Metal: pass merge (draws to the same targets in one render pass)");
     }
 }
 
@@ -242,7 +255,7 @@ pub(crate) fn reservation(ops: &[Arc<MetalOp>]) -> u64 {
 /// Whether `ops` (one command buffer) is a merged run: clears, then draws
 /// to the same targets, at least one of them indirect (what the estimate cut
 /// kept alone before).
-fn merged(ops: &[Arc<MetalOp>]) -> bool {
+pub(crate) fn is_merged(ops: &[Arc<MetalOp>]) -> bool {
     ops.len() >= 2
         && group_capped(ops, usize::MAX).len == ops.len()
         && ops.iter().any(|o| matches!(&**o, MetalOp::Draw(d) if matches!(d.kind, DrawKind::Indirect { .. })))
@@ -251,7 +264,7 @@ fn merged(ops: &[Arc<MetalOp>]) -> bool {
 /// After a command buffer of `ops` ran `ns` on the GPU: a merged one over
 /// the slow limit halves the cap (not below 2).
 pub(crate) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
-    if !on() || ns <= slow_ns() || !merged(ops) {
+    if !on() || ns <= slow_ns() || !is_merged(ops) {
         return;
     }
     let old = cap();

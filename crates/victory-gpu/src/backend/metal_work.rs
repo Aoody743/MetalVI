@@ -353,6 +353,18 @@ const LOG_NS: u64 = 100_000_000;
 pub(super) static OVERRUNS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
+    if ns == 0 {
+        // A command buffer that failed (a GPU fault: the timeline calls
+        // its observers with no time) or measured nothing: name what it
+        // held, so a fault can be traced to its operations.
+        static FAILED: AtomicU64 = AtomicU64::new(0);
+        let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 {
+            tracing::warn!(n, ops = ops.len(), merged = super::pass_merge::is_merged(ops), what = %super::inflight::describe(ops),
+                "Metal: a command buffer that failed or measured no GPU time held these operations");
+        }
+        return;
+    }
     super::pass_merge::observe(ops, ns);
     if ns >= LOG_NS {
         static LINES: AtomicU64 = AtomicU64::new(0);

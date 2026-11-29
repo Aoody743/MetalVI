@@ -184,6 +184,21 @@ fn windows() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
 }
 
+/// How the title ordered later draws after earlier ones without a barrier
+/// ([`State::metal_draws_ordered`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawOrder {
+    /// A pipeline sync (waits for earlier work, cache flushes).
+    Sync,
+    /// A wait for a memory value.
+    Wait,
+}
+
+/// Syncs and value waits that came after a Metal draw (and before the
+/// next ordering of any kind): each ends a merged render pass
+/// (`backend::metal::pass_merge`). Logged with the pass-merge counts.
+pub(crate) static DRAW_ORDERINGS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -264,6 +279,15 @@ impl Drop for State {
 }
 
 impl State {
+    /// A sync or value wait in the list: the next Metal draw is recorded
+    /// as ordered after the ones before it (`MetalDraw::after_barrier`).
+    #[cfg(windows)]
+    pub(crate) fn metal_draws_ordered(&mut self, how: DrawOrder) {
+        if std::mem::replace(&mut self.metal_draw_since_barrier, false) {
+            DRAW_ORDERINGS[how as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -4372,4 +4396,31 @@ fn d3d12_diag() -> u64 {
         std::mem::forget(buffer);
         gpu
     })
+}
+
+#[cfg(all(test, windows))]
+mod draw_order_tests {
+    use super::{DRAW_ORDERINGS, DrawOrder, State};
+    use std::sync::atomic::Ordering;
+
+    /// A console pipeline sync or a value wait after a Metal draw marks the
+    /// next draw as ordered after it (it then begins a new merged render
+    /// pass, `pass_merge`), counted once per draw stretch; dispatches are
+    /// not affected.
+    #[test]
+    fn syncs_and_waits_order_the_next_draw() {
+        let mut s = State::default();
+        let before = [DRAW_ORDERINGS[0].load(Ordering::Relaxed), DRAW_ORDERINGS[1].load(Ordering::Relaxed)];
+        s.metal_draw_since_barrier = true;
+        s.metal_since_barrier = true;
+        s.metal_draws_ordered(DrawOrder::Sync);
+        assert!(!s.metal_draw_since_barrier, "the next draw is after an ordering");
+        assert!(s.metal_since_barrier, "dispatches keep their behaviour");
+        s.metal_draws_ordered(DrawOrder::Sync);
+        assert_eq!(DRAW_ORDERINGS[0].load(Ordering::Relaxed) - before[0], 1, "counted once: no draw since");
+        s.metal_draw_since_barrier = true;
+        s.metal_draws_ordered(DrawOrder::Wait);
+        assert!(!s.metal_draw_since_barrier);
+        assert_eq!(DRAW_ORDERINGS[1].load(Ordering::Relaxed) - before[1], 1);
+    }
 }
