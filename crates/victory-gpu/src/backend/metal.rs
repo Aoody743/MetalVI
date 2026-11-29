@@ -3109,6 +3109,9 @@ pub(crate) mod diag;
 #[path = "metal_half_sync_repro_tests.rs"]
 mod half_sync_repro_tests;
 
+#[path = "metal_count_watch.rs"]
+pub(crate) mod count_watch;
+
 #[cfg(test)]
 #[path = "metal_group_base_tests.rs"]
 mod group_base_tests;
