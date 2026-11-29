@@ -680,7 +680,7 @@ pub(crate) use crate::backend::metal_phase::profile;
 fn pack_guard_switches_parse_with_bounds() {
     let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
     assert_eq!(Guard::parse(env(&[])), Guard::DEFAULT);
-    assert!(Guard::DEFAULT.on);
+    const { assert!(Guard::DEFAULT.on) };
     assert!(!Guard::parse(env(&[("VICTORY_METAL_PACK_GUARD", "0")])).on);
     assert!(Guard::parse(env(&[("VICTORY_METAL_PACK_GUARD", "1")])).on);
     let g = Guard::parse(env(&[("VICTORY_METAL_PACK_MS", "999"), ("VICTORY_METAL_PACK_HEAVY_US", "5")]));
@@ -688,7 +688,7 @@ fn pack_guard_switches_parse_with_bounds() {
     let g = Guard::parse(env(&[("VICTORY_METAL_PACK_MS", "0"), ("VICTORY_METAL_PACK_HEAVY_US", "junk")]));
     assert_eq!((g.pack_ns, g.heavy_ns), (1_000_000, Guard::DEFAULT.heavy_ns));
     // The packed budget stays far under the fuse (250 ms) and the window.
-    assert!(Guard::DEFAULT.pack_ns * 30 < 250_000_000 && Guard::DEFAULT.pack_ns < WINDOW_NS);
+    const { assert!(Guard::DEFAULT.pack_ns * 30 < 250_000_000 && Guard::DEFAULT.pack_ns < WINDOW_NS) };
 }
 
 #[test]
