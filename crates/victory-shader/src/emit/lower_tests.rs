@@ -174,7 +174,7 @@ fn lower_with(
 }
 
 /// [`lower_with`] in wave64 if `wave64`.
-fn lower_wave(
+pub(super) fn lower_wave(
     words: &[u32],
     layout: Vec<RootParam>,
     used: Vec<UsedResource>,
@@ -213,7 +213,7 @@ fn lower_wave(
 }
 
 /// Root parameter `slot` in user SGPRs from `user_data` on.
-fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
+pub(super) fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
     RootParam {
         root,
         table_offset_dwords: 0,

@@ -68,6 +68,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Buffer loads read coherently (`lower_coherent.rs`).
+    #[cfg(test)]
+    pub coherent_loads: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -214,6 +217,9 @@ struct Lower<'a> {
     user_reads: BTreeMap<u32, UserData>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
+    /// Plain buffer loads read coherently (`lower_coherent.rs`), and how many were.
+    coherent: HashSet<Site>,
+    coherent_loads: u32,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
@@ -369,6 +375,9 @@ mod group;
 mod sync;
 #[path = "lower_diag.rs"]
 mod diag;
+#[path = "lower_coherent.rs"]
+mod coherent;
+pub use coherent::set_coherent_loop_loads;
 #[path = "tail_lanes.rs"]
 pub(super) mod tail_lanes;
 pub(crate) use tail_lanes::Counted;
@@ -1717,6 +1726,8 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
+            coherent: HashSet::new(),
+            coherent_loads: 0,
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
@@ -2405,6 +2416,10 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: Counted) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        if coherent::on() {
+            let d = &self.descriptors;
+            self.coherent = coherent::coherent_load_sites(&p.blocks, |s| d.get(&(s, false)).copied());
+        }
         if counted == Counted::Keep {
             self.keep_tail();
         }
@@ -2538,6 +2553,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            coherent_loads: self.coherent_loads,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -10955,6 +10972,12 @@ impl<'a> Lower<'a> {
             for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
+            return Ok(());
+        }
+        if !typed && count == 1 && uav && self.coherent.contains(&site) {
+            let x = self.coherent_buffer_load(site, src, used, u, index, off, guard)?;
+            let Some(Operand::Vector { reg, .. }) = *data else { return Err("a buffer result") };
+            self.write(inst, Reg::V(reg), x, guard);
             return Ok(());
         }
         let r = if typed {
