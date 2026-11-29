@@ -630,7 +630,7 @@ pub(crate) struct MetalHeap {
     entries: *mut DescriptorEntry,
     count: u32,
     /// Entries the buffer holds: a view heap's `count` and then the run of
-    /// title-memory views (`memory`, `COPIES + 1` slots).
+    /// title-memory views (`memory`, `copies() + 1` slots).
     capacity: u32,
     strides: Option<(Buffer, *mut u32)>,
 }
@@ -2610,7 +2610,7 @@ impl MetalBackend {
         let capacity = if samplers {
             count
         } else {
-            count.max(victory_shader::emit::SLOT_STRIDES_COUNT) + memory::COPIES + 1
+            count.max(victory_shader::emit::SLOT_STRIDES_COUNT) + memory::copies() + 1
         };
         let bytes = (capacity as usize * size_of::<DescriptorEntry>()).next_multiple_of(64 << 10);
         // SAFETY: a fresh allocation (zero: every slot empty), never freed
