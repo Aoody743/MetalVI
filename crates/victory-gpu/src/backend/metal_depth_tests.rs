@@ -202,7 +202,7 @@ fn check_alias(colour_format: P, depth: P, low: u32, high: u32, mid: u32) {
             level,
             [0; 3],
             [4, 4, 1],
-            &out,
+            out,
             offset,
             256,
             1024,
@@ -229,7 +229,7 @@ fn check_alias(colour_format: P, depth: P, low: u32, high: u32, mid: u32) {
         1,
         [0; 3],
         [4, 4, 1],
-        &out,
+        out,
         5120,
         256,
         1024,
@@ -279,6 +279,7 @@ fn check_alias(colour_format: P, depth: P, low: u32, high: u32, mid: u32) {
 
 #[test]
 fn d16_over_r16_float() {
+    victory_metal::require_metal!();
     check_alias(
         P::WMTPixelFormatR16Float,
         P::WMTPixelFormatDepth16Unorm,
@@ -290,6 +291,7 @@ fn d16_over_r16_float() {
 
 #[test]
 fn d32_over_r32_uint() {
+    victory_metal::require_metal!();
     check_alias(
         P::WMTPixelFormatR32Uint,
         P::WMTPixelFormatDepth32Float,

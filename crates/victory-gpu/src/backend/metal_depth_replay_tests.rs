@@ -9,6 +9,7 @@ use victory_metal::texture::TextureDescriptor;
 
 #[test]
 fn companion_draw_clear_and_copy_replay() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
     let make_texture = |key, format| {

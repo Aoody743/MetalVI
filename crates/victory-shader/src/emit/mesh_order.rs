@@ -145,10 +145,8 @@ pub(super) fn fit(els: &mut Vec<SigElement>, max_vertices: u32) -> bool {
 /// order (the metadata) then agree with the order chosen, whichever Metal lays out by.
 /// Run once the exports have found their elements by the console's rows.
 pub(in crate::emit) fn renumber(els: &mut [SigElement]) {
-    let mut row = 0;
-    for e in els.iter_mut().filter(|e| e.row.is_some()) {
+    for (e, row) in els.iter_mut().filter(|e| e.row.is_some()).zip(0..) {
         e.row = Some(row);
-        row += 1;
     }
 }
 

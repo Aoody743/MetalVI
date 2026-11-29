@@ -96,7 +96,7 @@ impl Default for TextureDescriptor {
 
 impl TextureDescriptor {
     /// Converts to the C ABI struct; the bitfield and padding start at zero.
-    fn into_info(&self) -> sys::WMTTextureInfo {
+    fn to_info(&self) -> sys::WMTTextureInfo {
         // SAFETY: all-zero is the default for the bitfield, padding and
         // reserved fields, as the C smoke test does.
         let mut info: sys::WMTTextureInfo = unsafe { std::mem::zeroed() };
@@ -148,7 +148,7 @@ impl Device {
         // wide, a frame capture, stage-r-m3-fix-20261128-023844).
         desc.check_limits()?;
         let _pool = Pool::new();
-        let mut info = desc.into_info();
+        let mut info = desc.to_info();
         // SAFETY: `info` is valid for the call; `newTexture` returns owned (+1).
         let texture = Object::adopt(unsafe { sys::MTLDevice_newTexture(self.handle(), &mut info) })
             .ok_or_else(|| Error(format!("newTexture {}x{}", desc.width, desc.height)))?;
@@ -172,7 +172,7 @@ impl Buffer {
         bytes_per_row: u64,
     ) -> Result<Texture> {
         let _pool = Pool::new();
-        let mut info = desc.into_info();
+        let mut info = desc.to_info();
         // SAFETY: `info`/offset/stride are valid for the call; `newTexture`
         // returns owned (+1).
         let texture = Object::adopt(unsafe {

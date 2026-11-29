@@ -304,7 +304,11 @@ fn step(rec: &mut Recorder, backend: &MetalBackend, ops: &[Arc<MetalOp>]) {
 /// Two runs recorded (`tail`: only the second, FROM_RUN=1) and replayed.
 fn synthetic_compute_package(tail: bool) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-    let dxil = std::fs::read(dxil_dir().expect("F85 DXIL fixtures required").join("cs_order.dxil")).unwrap();
+    let Some(dxil_dir) = dxil_dir() else {
+        eprintln!("skipped: F85 DXIL fixtures not found (set F85_DXIL_DIR)");
+        return;
+    };
+    let dxil = std::fs::read(dxil_dir.join("cs_order.dxil")).unwrap();
     let _pool = victory_metal::Pool::new();
     let dir = std::env::temp_dir().join(format!("t3-framepkg-{}-{}", std::process::id(), u8::from(tail)));
     let _ = std::fs::remove_dir_all(&dir);
@@ -767,7 +771,10 @@ fn synthetic_draw_package_replays_pixel_identical() {
     use victory_metal::render::{ColorDesc, DepthStencilDesc, RenderPipelineDesc};
     use victory_metal::sys::{WMTPixelFormat as P, WMTScissorRect, WMTViewport};
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-    let dir_dxil = dxil_dir().expect("F85 DXIL fixtures required");
+    let Some(dir_dxil) = dxil_dir() else {
+        eprintln!("skipped: F85 DXIL fixtures not found (set F85_DXIL_DIR)");
+        return;
+    };
     let _pool = victory_metal::Pool::new();
     let dir = std::env::temp_dir().join(format!("t3-framepkg-draw-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1055,7 +1062,11 @@ fn synthetic_draw_package_replays_pixel_identical() {
 #[test]
 fn cap_reached_mid_run_stops_at_the_last_whole_run() {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-    let dxil = std::fs::read(dxil_dir().expect("F85 DXIL fixtures required").join("cs_order.dxil")).unwrap();
+    let Some(dxil_dir) = dxil_dir() else {
+        eprintln!("skipped: F85 DXIL fixtures not found (set F85_DXIL_DIR)");
+        return;
+    };
+    let dxil = std::fs::read(dxil_dir.join("cs_order.dxil")).unwrap();
     let _pool = victory_metal::Pool::new();
     let dir = std::env::temp_dir().join(format!("t3-framepkg-cap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1105,6 +1116,9 @@ fn cap_reached_mid_run_stops_at_the_last_whole_run() {
 }
 
 fn rect_dir() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("F37_DXIL_DIR") {
+        return Some(std::path::PathBuf::from(p));
+    }
     let default = std::path::Path::new(r"Z:\Users\aoody743\Documents\GTA VI\metal-backend\flash\F37");
     default.join("rect_gs_a.dxil").exists().then(|| default.to_path_buf())
 }
@@ -1120,7 +1134,10 @@ fn synthetic_rect_draw_package_replays_pixel_identical() {
     use victory_metal::render::{ColorDesc, DepthStencilDesc, RenderPipelineDesc};
     use victory_metal::sys::{WMTPixelFormat as P, WMTScissorRect, WMTViewport};
     const K_RECT: usize = 0x7e57_2001;
-    let fixtures = rect_dir().expect("F37 rectangle fixtures required");
+    let Some(fixtures) = rect_dir() else {
+        eprintln!("skipped: F37 rectangle fixtures not found (set F37_DXIL_DIR)");
+        return;
+    };
     let read = |n: &str| std::fs::read(fixtures.join(n)).unwrap();
     let _pool = victory_metal::Pool::new();
     let dir = std::env::temp_dir().join(format!("t3-framepkg-rect-{}", std::process::id()));
@@ -1259,6 +1276,7 @@ fn the_frame_is_chosen_by_number_or_by_time() {
 /// empty twins.
 #[test]
 fn package_textures_go_through_stencil_twins() {
+    victory_metal::require_metal!();
     use crate::backend::metal_depth::StencilTwin;
     use victory_metal::sys::WMTPixelFormat as P;
     // 16 × 16: every plane a whole number of the layout's 256-byte steps.

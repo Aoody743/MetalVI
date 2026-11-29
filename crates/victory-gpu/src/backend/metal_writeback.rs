@@ -227,6 +227,7 @@ impl Tiler {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode(
         &self,
         device: &Device,
@@ -322,6 +323,55 @@ impl Tiler {
             });
         }
         cb.compute(&steps)
+    }
+}
+
+impl MetalBackend {
+    /// Whether [`Self::writeback_all`] has anything to write back now (the
+    /// execution timeline adds a writeback command buffer only then).
+    pub(crate) fn writeback_wanted(&self) -> bool {
+        const UNORDERED: u32 = 4;
+        writeback_enabled()
+            && self
+                .textures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .flatten()
+                .any(|t| t.desc.flags & UNORDERED != 0 && wants_writeback(&t.desc))
+    }
+
+    /// After a submission's dispatches: the whitelisted textures shaders
+    /// can write (UNORDERED) written back into title memory, all their
+    /// subresources (F44). Textures the CPU fills are never written back:
+    /// that would put a stale copy over the title's data.
+    pub(crate) fn writeback_all(&self, cb: &CommandBuffer) -> Result<()> {
+        const UNORDERED: u32 = 4;
+        if !writeback_enabled() {
+            return Ok(());
+        }
+        let candidates: Vec<(usize, std::sync::Arc<MetalTexture>)> = self
+            .textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(&k, t)| t.as_ref().map(|t| (k, t.clone())))
+            .filter(|(_, t)| t.desc.flags & UNORDERED != 0 && wants_writeback(&t.desc))
+            .collect();
+        for (key, tex) in candidates {
+            let (memory, _) = crate::resource::texture_memory(key as crate::object::This)
+                .ok_or_else(|| Error(format!("Metal writeback: missing backing for {key:#x}")))?;
+            let subresources: Vec<(u32, u32)> =
+                (0..tex.slices.max(1)).flat_map(|s| (0..tex.mips.max(1)).map(move |m| (s, m))).collect();
+            let resource = WritebackResource { texture: &tex, va: memory as u64, subresources: &subresources };
+            // SAFETY: the texture is held (Arc) through the submission, which
+            // is waited for before the title's fences are signalled; remaps
+            // keep wrappers showing their old pages (re-wrapping is off).
+            if !unsafe { self.writeback(cb, &resource) }? {
+                return Err(Error(format!("Metal writeback: requested texture {key:#x} was not encoded")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -664,54 +714,5 @@ FILL(fill_u, uint)
                 println!("{side}x{side}f{format} {swizzle:?}: {size} bytes match");
             }
         }
-    }
-}
-
-impl MetalBackend {
-    /// Whether [`Self::writeback_all`] has anything to write back now (the
-    /// execution timeline adds a writeback command buffer only then).
-    pub(crate) fn writeback_wanted(&self) -> bool {
-        const UNORDERED: u32 = 4;
-        writeback_enabled()
-            && self
-                .textures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .flatten()
-                .any(|t| t.desc.flags & UNORDERED != 0 && wants_writeback(&t.desc))
-    }
-
-    /// After a submission's dispatches: the whitelisted textures shaders
-    /// can write (UNORDERED) written back into title memory, all their
-    /// subresources (F44). Textures the CPU fills are never written back:
-    /// that would put a stale copy over the title's data.
-    pub(crate) fn writeback_all(&self, cb: &CommandBuffer) -> Result<()> {
-        const UNORDERED: u32 = 4;
-        if !writeback_enabled() {
-            return Ok(());
-        }
-        let candidates: Vec<(usize, std::sync::Arc<MetalTexture>)> = self
-            .textures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter_map(|(&k, t)| t.as_ref().map(|t| (k, t.clone())))
-            .filter(|(_, t)| t.desc.flags & UNORDERED != 0 && wants_writeback(&t.desc))
-            .collect();
-        for (key, tex) in candidates {
-            let (memory, _) = crate::resource::texture_memory(key as crate::object::This)
-                .ok_or_else(|| Error(format!("Metal writeback: missing backing for {key:#x}")))?;
-            let subresources: Vec<(u32, u32)> =
-                (0..tex.slices.max(1)).flat_map(|s| (0..tex.mips.max(1)).map(move |m| (s, m))).collect();
-            let resource = WritebackResource { texture: &tex, va: memory as u64, subresources: &subresources };
-            // SAFETY: the texture is held (Arc) through the submission, which
-            // is waited for before the title's fences are signalled; remaps
-            // keep wrappers showing their old pages (re-wrapping is off).
-            if !unsafe { self.writeback(cb, &resource) }? {
-                return Err(Error(format!("Metal writeback: requested texture {key:#x} was not encoded")));
-            }
-        }
-        Ok(())
     }
 }

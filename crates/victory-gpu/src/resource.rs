@@ -827,7 +827,7 @@ pub(crate) extern "system" fn allocation_info(
 /// device is the buffer. (The device is a read-only static: writing the
 /// value over it would fault.)
 fn return_buffer(first: *mut AllocationInfo, second: This) -> *mut AllocationInfo {
-    if first as usize == crate::device::device() as usize {
+    if std::ptr::addr_eq(first, crate::device::device()) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::info!("a struct-returning device method was called with the device first"));
         second as *mut AllocationInfo

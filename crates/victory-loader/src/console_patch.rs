@@ -201,11 +201,12 @@ pub fn insertq_body(dst: Reg, src: Reg, len: u8, idx: u8) -> Vec<u8> {
     let ones = field_ones(len);
     let mask = ones.checked_shl(idx as u32).unwrap_or(0);
     let not_mask = !mask;
-    let mut t = Vec::new();
-    t.push(0x9C); // pushfq
-    t.push(0x50); // push rax
-    t.push(0x51); // push rcx
-    t.push(0x52); // push rdx
+    let mut t = vec![
+        0x9C, // pushfq
+        0x50, // push rax
+        0x51, // push rcx
+        0x52, // push rdx
+    ];
     movq_gpr_from_xmm(0, dst, &mut t); // movq rax, xmm_dst
     movq_gpr_from_xmm(2, src, &mut t); // movq rdx, xmm_src
     movabs(1, not_mask, &mut t);
@@ -535,7 +536,7 @@ mod tests {
     fn decode_all(bytes: &[u8]) -> Vec<iced_x86::Instruction> {
         let mut decoder = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE);
         let ins: Vec<_> = decoder.iter().collect();
-        let consumed: usize = ins.iter().map(|i| i.len() as usize).sum();
+        let consumed: usize = ins.iter().map(|i| i.len()).sum();
         assert_eq!(consumed, bytes.len(), "undecoded bytes: {bytes:02x?}");
         ins
     }

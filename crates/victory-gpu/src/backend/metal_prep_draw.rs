@@ -228,7 +228,7 @@ pub(crate) fn build(m: &MetalBackend, i: &DrawInput<'_>, g: Arc<MetalGraphics>, 
             DrawKindIn::Indexed { count, instances, first, base, first_instance } => {
                 let (_, width) = index_format(index.format).ok_or(No(DrawDrop::IndexBuffer))?;
                 let first_byte = u64::from(first) * width;
-                if index.address == 0 || index.address % width != 0 || first_byte + u64::from(count) * width > u64::from(index.size) {
+                if index.address == 0 || !index.address.is_multiple_of(width) || first_byte + u64::from(count) * width > u64::from(index.size) {
                     return Err(No(DrawDrop::IndexBuffer));
                 }
                 let at = (index.address + first_byte) as *const u8;
@@ -259,7 +259,7 @@ pub(crate) fn build(m: &MetalBackend, i: &DrawInput<'_>, g: Arc<MetalGraphics>, 
             DrawKindIn::Indexed { count, instances, first, base, first_instance } => {
                 let (index_type, width) = index_format(index.format).ok_or(No(DrawDrop::IndexBuffer))?;
                 let first_byte = u64::from(first) * width;
-                if index.address == 0 || index.address % width != 0 || first_byte + u64::from(count) * width > u64::from(index.size) {
+                if index.address == 0 || !index.address.is_multiple_of(width) || first_byte + u64::from(count) * width > u64::from(index.size) {
                     return Err(No(DrawDrop::IndexBuffer));
                 }
                 let (buffer, offset) = m.chunks().resident_window(index.address, u64::from(index.size)).ok_or(No(DrawDrop::IndexBuffer))?;
@@ -275,7 +275,7 @@ pub(crate) fn build(m: &MetalBackend, i: &DrawInput<'_>, g: Arc<MetalGraphics>, 
             DrawKindIn::Indexed { count, instances, first, base, first_instance } => {
                 let (index_type, width) = index_format(index.format).ok_or(No(DrawDrop::IndexBuffer))?;
                 let first_byte = u64::from(first) * width;
-                if index.address == 0 || index.address % width != 0 || first_byte + u64::from(count) * width > u64::from(index.size) {
+                if index.address == 0 || !index.address.is_multiple_of(width) || first_byte + u64::from(count) * width > u64::from(index.size) {
                     return Err(No(DrawDrop::IndexBuffer));
                 }
                 let (buffer, view_offset) = m.chunks().window_buffer(index.address, u64::from(index.size)).ok_or(No(DrawDrop::IndexBuffer))?;

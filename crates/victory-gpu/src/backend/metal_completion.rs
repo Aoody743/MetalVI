@@ -89,6 +89,15 @@ pub(super) fn enqueue(cb: &CommandBuffer, ops: &[Arc<MetalOp>], work: bool, labe
     Ok(ticket)
 }
 
+pub(super) fn submit(cb: &CommandBuffer, ops: &[Arc<MetalOp>], work: bool, label: &'static str) -> Result<()> {
+    static SYNC: OnceLock<bool> = OnceLock::new();
+    if *SYNC.get_or_init(|| std::env::var("VICTORY_METAL_SYNC").as_deref() == Ok("1")) {
+        let _permit = QUEUE.acquire(work::reservation(ops), || {})?;
+        return complete_checked(cb, ops, work, label);
+    }
+    enqueue(cb, ops, work, label)?.recv().map_err(|_| stopped("completion worker lost result"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,13 +157,4 @@ mod tests {
         assert_eq!(unsafe { victory_metal::sys::MTLCommandBuffer_status(next.handle()) },
             victory_metal::sys::WMTCommandBufferStatus::WMTCommandBufferStatusNotEnqueued);
     }
-}
-
-pub(super) fn submit(cb: &CommandBuffer, ops: &[Arc<MetalOp>], work: bool, label: &'static str) -> Result<()> {
-    static SYNC: OnceLock<bool> = OnceLock::new();
-    if *SYNC.get_or_init(|| std::env::var("VICTORY_METAL_SYNC").as_deref() == Ok("1")) {
-        let _permit = QUEUE.acquire(work::reservation(ops), || {})?;
-        return complete_checked(cb, ops, work, label);
-    }
-    enqueue(cb, ops, work, label)?.recv().map_err(|_| stopped("completion worker lost result"))?
 }

@@ -152,6 +152,7 @@ fn spread_table(bits: &[u32], out: &mut [u32; 256]) {
 /// Why the kernel cannot handle a subresource. Returned alongside `None` so
 /// the caller can list unsupported cases with a reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum Unsupported {
     /// Pipe/bank XOR mode (`_T` / `_X`): addressing depends on the GPU pipe
     /// and bank configuration, which victory-formats does not model;
@@ -862,6 +863,7 @@ mod tests {
     use super::*;
     use victory_formats::texture::{Desc, Dimension};
 
+    #[allow(clippy::too_many_arguments)]
     fn desc(
         dim: Dimension,
         w: u32,
@@ -1086,6 +1088,7 @@ mod gpu_tests {
 
     #[test]
     fn gpu_detile_matches_cpu() {
+        victory_metal::require_metal!();
         let _pool = Pool::new();
         let device = Device::first().expect("Device::first");
         let queue = device.new_queue(4).expect("new_queue");

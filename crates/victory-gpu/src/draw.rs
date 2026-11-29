@@ -2515,7 +2515,7 @@ impl State {
                         }
                     };
                     let first_byte = u64::from(first) * index_width;
-                    if v.address == 0 || v.address % index_width != 0 || first_byte + u64::from(count) * index_width > u64::from(v.size) {
+                    if v.address == 0 || !v.address.is_multiple_of(index_width) || first_byte + u64::from(count) * index_width > u64::from(v.size) {
                         return Err(DrawDrop::IndexBuffer);
                     }
                     let Some((buffer, view_offset)) = m.chunks().resident_window(v.address, u64::from(v.size)) else {
@@ -2549,7 +2549,7 @@ impl State {
                         }
                     };
                     let first_byte = u64::from(first) * index_width;
-                    if v.address == 0 || v.address % index_width != 0 || first_byte + u64::from(count) * index_width > u64::from(v.size) {
+                    if v.address == 0 || !v.address.is_multiple_of(index_width) || first_byte + u64::from(count) * index_width > u64::from(v.size) {
                         return Err(DrawDrop::IndexBuffer);
                     }
                     let Some((buffer, view_offset)) = m.chunks().window_buffer(v.address, u64::from(v.size)) else {
@@ -2657,7 +2657,7 @@ impl State {
                     _ => return None,
                 };
                 let first_byte = u64::from(first) * width;
-                if v.address == 0 || v.address % width != 0 || first_byte + u64::from(count) * width > u64::from(v.size) {
+                if v.address == 0 || !v.address.is_multiple_of(width) || first_byte + u64::from(count) * width > u64::from(v.size) {
                     return None;
                 }
                 let at = (v.address + first_byte) as *const u8;
@@ -2773,6 +2773,7 @@ impl State {
     /// one-view tables or root descriptors, the heap slots it reads
     /// refreshed. `limit`: the guarded dispatch's thread count.
     #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
     fn metal_stage_of(
         &self,
         m: &crate::backend::metal::MetalBackend,

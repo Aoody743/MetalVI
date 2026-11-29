@@ -232,10 +232,12 @@ fn twin_case(format: u32) {
 
 #[test]
 fn stencil_twin_16_bit_classes_draw_equal() {
+    victory_metal::require_metal!();
     twin_case(118);
 }
 
 #[test]
 fn stencil_twin_32_bit_classes_draw_equal() {
+    victory_metal::require_metal!();
     twin_case(19);
 }

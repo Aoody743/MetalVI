@@ -19,7 +19,11 @@ fn dxil_dir() -> Option<std::path::PathBuf> {
 #[test]
 fn direct_and_indirect_dispatches_sharing_buffers_run_in_order() {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-    let dxil = std::fs::read(dxil_dir().expect("F85 DXIL fixtures required").join("cs_order.dxil")).unwrap();
+    let Some(dxil_dir) = dxil_dir() else {
+        eprintln!("skipped: F85 DXIL fixtures not found (set F85_DXIL_DIR)");
+        return;
+    };
+    let dxil = std::fs::read(dxil_dir.join("cs_order.dxil")).unwrap();
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
     let params = [RootParam::Constants { register: 0, space: 0, num: 4 }, RootParam::Uav { register: 0, space: 1 }];
@@ -113,6 +117,7 @@ fn a_host_phase_older_than_the_limit_is_stuck() {
 /// does not deadlock on the textures lock it still held (2026-11-28 freezes).
 #[test]
 fn texture_for_refills_a_dirty_partial_texture_without_deadlock() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let backend: &'static MetalBackend = Box::leak(Box::new(MetalBackend::new().unwrap()));
     let texture = backend.device.new_texture(&victory_metal::texture::TextureDescriptor {
@@ -154,6 +159,7 @@ fn texture_for_refills_a_dirty_partial_texture_without_deadlock() {
 /// waits for it to complete; with none in flight it does not wait.
 #[test]
 fn wiring_waits_for_the_command_buffer_in_flight() {
+    victory_metal::require_metal!();
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
@@ -213,6 +219,7 @@ fn wiring_waits_for_the_command_buffer_in_flight() {
 /// views inside it later resolve to it and wire nothing (no new span).
 #[test]
 fn a_reported_section_view_is_prewired_and_views_inside_wire_nothing() {
+    victory_metal::require_metal!();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();

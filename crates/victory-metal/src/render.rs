@@ -388,7 +388,7 @@ impl Device {
             out.src_alpha_blend_factor = sys::WMTBlendFactor(c.src_alpha);
             out.dst_alpha_blend_factor = sys::WMTBlendFactor(c.dst_alpha);
             out.alpha_blend_operation = sys::WMTBlendOperation(c.op_alpha);
-            out.write_mask = c.write_mask.into();
+            out.write_mask = c.write_mask;
         }
         info.alpha_to_coverage_enabled = desc.alpha_to_coverage;
         info.rasterization_enabled = true;

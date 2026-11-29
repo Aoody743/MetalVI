@@ -265,6 +265,7 @@ pub struct Encoding<'a> {
     pub ring: &'a mut RingSlice,
 }
 
+#[allow(clippy::type_complexity)]
 pub enum Work {
     /// Only waits, signals or writes.
     None,
@@ -566,6 +567,7 @@ type Encoded = (
 );
 
 /// What the completion thread finishes for one command buffer.
+#[allow(clippy::type_complexity)]
 struct Flight {
     seq: u64,
     cb: CommandBuffer,
@@ -854,13 +856,11 @@ impl Timeline {
                             }
                         }
                         let _exit = Exit(inner.clone(), q);
-                        let mut done = 0u64;
-                        for flight in crx {
+                        for (done, flight) in (0u64..).zip(crx) {
                             if exits_after == Some(done) {
                                 return;
                             }
                             inner.complete(q, flight);
-                            done += 1;
                             let _ = progress.send(Msg::Progress);
                         }
                     })

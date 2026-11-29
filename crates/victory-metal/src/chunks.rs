@@ -849,6 +849,7 @@ mod span_tests {
     /// and each resolves to its own bytes.
     #[test]
     fn views_of_one_region_share_spans() {
+        crate::require_metal!();
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Ok(device) = Device::first() else { return };
         let mut chunks = Chunks::sparse(&device).unwrap();
@@ -874,6 +875,7 @@ mod span_tests {
     /// to its host address; addresses outside every wrapper map to nothing.
     #[test]
     fn title_va_of_inverts_window() {
+        crate::require_metal!();
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Ok(device) = Device::first() else { return };
         let mut chunks = Chunks::sparse(&device).unwrap();
@@ -931,6 +933,7 @@ mod span_tests {
     /// title addresses.
     #[test]
     fn remapped_title_views_read_through_the_section_view() {
+        crate::require_metal!();
         use std::sync::atomic::Ordering::SeqCst;
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile};
@@ -1034,6 +1037,7 @@ mod span_tests {
     /// no direct span is ever made.
     #[test]
     fn ranges_across_discontiguous_pages_are_wrapped_at_their_mirror() {
+        crate::require_metal!();
         use std::sync::atomic::Ordering::SeqCst;
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE, SEC_COMMIT};
@@ -1088,6 +1092,7 @@ mod span_tests {
     /// returns until the wiring is committed; aliased spans say so.
     #[test]
     fn spans_and_chunk_wraps_are_wired_inside_the_gate() {
+        crate::require_metal!();
         use std::sync::Mutex;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         static CALLS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
@@ -1133,6 +1138,7 @@ mod span_tests {
     /// buffer, and making them wires nothing more (no gate call).
     #[test]
     fn views_in_a_prewired_range_wire_nothing_more() {
+        crate::require_metal!();
         use std::sync::atomic::{AtomicU32, Ordering};
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         static GATES: AtomicU32 = AtomicU32::new(0);

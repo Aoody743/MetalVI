@@ -12,6 +12,7 @@ use victory_metal::texture::TextureDescriptor;
 
 #[test]
 fn depth_writing_pipeline_without_a_depth_target_draws_with_depth_off() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
     let texture = backend

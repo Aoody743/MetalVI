@@ -726,6 +726,7 @@ fn wine_gpu_readback() {
 
 #[test]
 fn clamps_oversized_dispatch_groups() {
+    crate::require_metal!();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
     let translator = IndirectTranslator::new(&device).unwrap();
@@ -799,11 +800,13 @@ fn check_work_clamp_counted<const N: usize>(kind: IndirectKind, input: [u32; N],
 
 #[test]
 fn counted_dispatch_clamp() {
+    crate::require_metal!();
     check_work_clamp(IndirectKind::Dispatch, [9, 8, 2, 0, 2, 2, 1, 0], [9, 3, 1, 0, 0, 2, 2, 1, 0, 0]);
 }
 
 #[test]
 fn trace_counted_dispatch_before_and_after_clamp() {
+    crate::require_metal!();
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
@@ -839,6 +842,7 @@ fn trace_counted_dispatch_before_and_after_clamp() {
 /// indices of each under the old 512 budget, framepkg-f000941-32).
 #[test]
 fn counted_draw_clamp() {
+    crate::require_metal!();
     let n = DRAW_INPUTS_PER_RECORD;
     check_work_clamp(IndirectKind::Draw, [300, 4000, 7, 9, 3, 1, 0, 2], [300, n / 300, 7, 9, 0, 3, 1, 0, 2, 0]);
     // Under the budget: as asked (168 x 10, the light volumes), not counted.
@@ -863,6 +867,7 @@ fn record_budget_defaults_and_bounds() {
 
 #[test]
 fn counted_index_clamp() {
+    crate::require_metal!();
     check_work_clamp(IndirectKind::DrawIndexed { index_capacity: 10, index_type: 1 },
         [18, 2, 3, u32::MAX, 4, 3, 1, 0, 0, 0], [7, 2, 3, u32::MAX, 4, 3, 1, 0, 0, 0]);
 }
@@ -871,6 +876,7 @@ fn counted_index_clamp() {
 /// title's 34-81 meshlet groups are drawn whole, more are cut.
 #[test]
 fn counted_mesh_clamp() {
+    crate::require_metal!();
     let m = MESH_GROUPS_PER_RECORD;
     check_work_clamp_counted(IndirectKind::TitleMesh1D, [81, 1, 1, 4, 1, 1], [81, 1, 1, 0, 0, 4, 1, 1, 0, 0], 0);
     check_work_clamp(IndirectKind::TitleMesh1D, [m + 16, 1, 1, 4, 1, 1], [m, 1, 1, 0, 0, 4, 1, 1, 0, 0]);
@@ -882,6 +888,7 @@ fn counted_mesh_clamp() {
 /// instances) are drawn whole while the instances fit the mesh budget.
 #[test]
 fn instanced_rectangles_fit_the_mesh_budget() {
+    crate::require_metal!();
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
@@ -915,6 +922,7 @@ fn instanced_rectangles_fit_the_mesh_budget() {
 /// segment covers is clamped.
 #[test]
 fn bounded_rectangles_are_segmented_in_vertex_order() {
+    crate::require_metal!();
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
@@ -975,6 +983,7 @@ fn bounded_rectangles_are_segmented_in_vertex_order() {
 
 #[test]
 fn translates_and_clamps_indirect_rectangles() {
+    crate::require_metal!();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
     let translator = IndirectTranslator::new(&device).unwrap();
@@ -1049,6 +1058,7 @@ fn translates_and_clamps_indirect_rectangles() {
 /// every group writes `group * 7 + thread + 1` at its own place.
 #[test]
 fn segmented_dispatch_writes_what_the_whole_dispatch_writes() {
+    crate::require_metal!();
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(4).unwrap();
@@ -1111,6 +1121,7 @@ fn segmented_dispatch_writes_what_the_whole_dispatch_writes() {
 /// segment gets the old clamp, the others nothing.
 #[test]
 fn multi_row_dispatches_keep_the_old_clamp_when_segmented() {
+    crate::require_metal!();
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();

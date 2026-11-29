@@ -190,7 +190,7 @@ impl GeometryConfig {
             _ => return None,
         };
         let mut args = [0; 20];
-        for (out, value) in args.chunks_exact_mut(4).zip(args_words) {
+        for (out, value) in args.as_chunks_mut::<4>().0.iter_mut().zip(args_words) {
             out.copy_from_slice(&value.to_le_bytes());
         }
         let mut info = [0; 24];
@@ -202,7 +202,7 @@ impl GeometryConfig {
         // groups[1] = instances and args[1] = instances. Passing `instances`
         // here causes MSC's object shader to spawn `instances^2` mesh groups
         // and hit Metal Code=8 OOM.
-        for (out, value) in info[4..16].chunks_exact_mut(2).zip([
+        for (out, value) in info[4..16].as_chunks_mut::<2>().0.iter_mut().zip([
             self.max_input_primitives, stride, self.max_input_primitives, 1, stride / 3, 3,
         ]) {
             out.copy_from_slice(&(value as u16).to_le_bytes());
@@ -238,7 +238,7 @@ pub struct VertexBufferEntry {
 /// Serialize the GPU addresses and draw-time buffer sizes and strides.
 pub fn vertex_table_bytes(entries: &[VertexBufferEntry; VERTEX_TABLE_SLOTS]) -> [u8; VERTEX_TABLE_SLOTS * 16] {
     let mut bytes = [0; VERTEX_TABLE_SLOTS * 16];
-    for (out, entry) in bytes.chunks_exact_mut(16).zip(entries) {
+    for (out, entry) in bytes.as_chunks_mut::<16>().0.iter_mut().zip(entries) {
         out[..8].copy_from_slice(&entry.address.to_le_bytes());
         out[8..12].copy_from_slice(&entry.length.to_le_bytes());
         out[12..].copy_from_slice(&entry.stride.to_le_bytes());
@@ -736,7 +736,7 @@ mod tests {
         let b = b"shader b";
         let ha = dxil_hash(a);
         assert_eq!(BoundsPolicy::parse_list("# nothing\n\nxyz\n"), BoundsPolicy::All);
-        let p = BoundsPolicy::parse_list(&format!("# verified\n{}  # by prefix\n", &ha[..20].to_uppercase()));
+        let p = BoundsPolicy::parse_list(&format!("# verified\n{}  # by prefix\n", ha[..20].to_uppercase()));
         assert!(!p.bounds_check(a));
         assert!(p.bounds_check(b));
         assert!(BoundsPolicy::All.bounds_check(a));

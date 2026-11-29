@@ -1003,7 +1003,7 @@ impl MetalBackend {
         ring_need(ops).0 * size_of::<DescriptorEntry>()
     }
 
-    fn run_batch_with(&self, ops: &[Arc<MetalOp>], mut ext: Option<&mut External>) -> bool {
+    fn run_batch_with(&self, ops: &[Arc<MetalOp>], ext: Option<&mut External>) -> bool {
         let _split = super::metal_split::scope(super::metal_split::B::Encode);
         let external = ext.is_some();
         // Encoding for the timeline: no lane guard of `run` sets this
@@ -1038,7 +1038,7 @@ impl MetalBackend {
         use victory_metal::{Compute, msc, sys};
         fn describe_fault_ops(ops: &[Arc<MetalOp>]) -> Vec<String> {
             let peek_u32s = |va: u64, n: usize| -> Option<Vec<u32>> {
-                if va == 0 || va % 4 != 0 || n == 0 {
+                if va == 0 || !va.is_multiple_of(4) || n == 0 {
                     return None;
                 }
                 let bytes = n * 4;
@@ -1409,7 +1409,7 @@ impl MetalBackend {
                         i += 1;
                     }
                     cb_dispatches = cb_dispatches.saturating_add(in_pass);
-                    ok = encoded("compute pass", cb.compute(&steps), || String::new());
+                    ok = encoded("compute pass", cb.compute(&steps), String::new);
                     depth_sync.colour_may_change();
                 }
                 MetalOp::DispatchIndirect(c) => {
@@ -1481,7 +1481,7 @@ impl MetalBackend {
                                     steps.push(Compute::DispatchIndirect { arguments: rec.buffer, offset: rec.offset });
                                 }
                                 if !steps.is_empty() {
-                                    ok = encoded("indirect compute pass", cb.compute(&steps), || String::new());
+                                    ok = encoded("indirect compute pass", cb.compute(&steps), String::new);
                                     depth_sync.colour_may_change();
                                 }
                             }
@@ -2002,7 +2002,7 @@ impl MetalBackend {
         let encoded_at = started.elapsed();
         metal_phase::here(Phase::ResidencyCommit);
         self.commit_residency();
-        if let Some(x) = ext.as_deref_mut() {
+        if let Some(x) = ext {
             // The timeline commits it; this is reported once it completed.
             x.done = Some(Deferred { counter: clamp_counter.take(), traces: std::mem::take(&mut indirect_traces), batch });
             // (`_idle` ends the phase: left at "residency commit", the label
@@ -2834,7 +2834,7 @@ impl Census {
                 }
             }
         }
-        if self.pipelines.is_power_of_two() || self.pipelines % 256 == 0 {
+        if self.pipelines.is_power_of_two() || self.pipelines.is_multiple_of(256) {
             let pipeline_attempts = self.made + self.pipeline_failed;
             tracing::info!(
                 pipelines = self.pipelines,
@@ -3030,7 +3030,7 @@ mod inflight {
 
     /// Up to `n` dwords of title memory at `va`, when committed.
     fn peek(va: u64, n: usize) -> Option<Vec<u32>> {
-        if va == 0 || va % 4 != 0 {
+        if va == 0 || !va.is_multiple_of(4) {
             return None;
         }
         let bytes = n * 4;

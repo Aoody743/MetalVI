@@ -136,7 +136,7 @@ impl IndirectTrace {
     /// The command buffer that wrote this trace must have completed successfully.
     pub unsafe fn completed_records(&self) -> impl Iterator<Item = IndirectTraceRecord> + '_ {
         let bytes = unsafe { std::slice::from_raw_parts(self.ptr, self.count as usize * TRACE_BYTES) };
-        bytes.chunks_exact(TRACE_BYTES).map(|bytes| {
+        bytes.as_chunks::<TRACE_BYTES>().0.iter().map(|bytes| {
             let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
             IndirectTraceRecord {
                 raw_count: word(0),
@@ -288,7 +288,7 @@ impl IndirectTranslator {
             budget.mesh_groups,
         ];
         let mut options = [0; OPTION_WORDS * 4];
-        for (dst, value) in options.chunks_exact_mut(4).zip(values) {
+        for (dst, value) in options.as_chunks_mut::<4>().0.iter_mut().zip(values) {
             dst.copy_from_slice(&value.to_le_bytes());
         }
         let output = device.private_buffer(outputs * RECORD_BYTES)?;
@@ -352,7 +352,7 @@ const OPTION_WORDS: usize = 14;
 mod tests;
 
 fn valid_window(buffer: &Buffer, offset: u64, bytes: u64) -> bool {
-    offset % 4 == 0
+    offset.is_multiple_of(4)
         && offset
             .checked_add(bytes)
             .is_some_and(|end| end <= buffer.len)

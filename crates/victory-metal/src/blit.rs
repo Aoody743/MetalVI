@@ -119,6 +119,7 @@ impl BlitEncoder {
 
     /// `copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:
     /// sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:`
+    #[allow(clippy::too_many_arguments)]
     pub fn copy_from_buffer_to_texture(
         &mut self,
         src: &Buffer,
@@ -150,6 +151,7 @@ impl BlitEncoder {
 
     /// `copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:
     /// toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:`
+    #[allow(clippy::too_many_arguments)]
     pub fn copy_from_texture_to_buffer(
         &mut self,
         src: &Texture,
