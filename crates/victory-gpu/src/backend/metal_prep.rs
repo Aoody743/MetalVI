@@ -685,7 +685,7 @@ pub(crate) fn remapped(at: u64, len: u64) {
     if let Some(last) = q.last_mut()
         && last.0.checked_add(last.1) == Some(at)
     {
-        last.1 += len;
+        last.1 = last.1.saturating_add(len);
     } else if q.len() < 4096 {
         q.push((at, len));
     } else {
