@@ -11588,7 +11588,7 @@ impl<'a> Lower<'a> {
         } else if self.s.mesh.is_some() || self.s.threads.is_none() {
             1 << 11
         } else {
-            1 << 14
+            compute_loop_budget()
         };
         let total = match self.budget {
             Some(g) => g,
@@ -11808,3 +11808,15 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 #[cfg(test)]
 #[path = "lower_tests.rs"]
 mod tests;
+
+/// A compute thread's back edges across all its loops before every loop
+/// is cut short: 16,384, or `VICTORY_LOOP_BUDGET_COMPUTE` (diagnostics, read
+/// at translation: a lower budget ends a runaway dispatch inside the hang
+/// check so its SLOT_DIAG counters name the loop; the translation cache
+/// must be warmed with the same value).
+fn compute_loop_budget() -> u32 {
+    static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("VICTORY_LOOP_BUDGET_COMPUTE").ok().and_then(|v| v.parse().ok()).filter(|&b: &u32| b >= 64).unwrap_or(1 << 14)
+    })
+}
