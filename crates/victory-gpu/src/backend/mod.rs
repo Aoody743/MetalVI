@@ -3,7 +3,6 @@
 //! parts that touch Metal go through victory-metal (Windows/Wine only).
 
 // Not wired into the frame path yet (P1-4): kept compiled and tested.
-#[allow(dead_code)]
 pub mod metal_map;
 #[allow(dead_code)]
 pub mod metal_views;
@@ -15,6 +14,8 @@ pub mod metal_heap;
 pub mod metal;
 #[cfg(any(windows, test))]
 mod metal_budget;
+#[cfg(any(windows, test))]
+mod metal_phase;
 #[cfg(windows)]
 #[allow(dead_code)]
 pub mod metal_texture;
@@ -36,7 +37,6 @@ pub mod metal_writeback;
 #[allow(dead_code)]
 pub mod metal_copy;
 // P2: graphics pipeline state → Metal descriptions (F7).
-#[allow(dead_code)]
 pub mod metal_render_map;
 #[cfg(windows)]
 pub mod metal_warm;
@@ -46,8 +46,19 @@ pub mod metal_ambient;
 // P8: pipeline binary archive (VICTORY_METAL_ARCHIVE).
 #[cfg(windows)]
 pub(crate) mod metal_archive;
+// Metal pipelines made ahead of their first use (VICTORY_METAL_PREBUILD_THREADS).
+#[cfg(windows)]
+pub(crate) mod metal_prebuild;
 // Stage 3: the execution timeline behind the title's queues (opt-in).
 #[cfg(windows)]
 pub mod metal_exec;
 #[cfg(windows)]
 pub mod metal_slot_cache;
+// mem-mirrors: mirror span eviction, batched wiring, slow-commit log.
+#[cfg(windows)]
+pub(crate) mod metal_mirrors;
+// P5: texture ownership, judge only (VICTORY_METAL_TEXOWN=shadow).
+#[cfg(windows)]
+pub(crate) mod metal_texown;
+// Plan v3 S3 "D": the frame split (VICTORY_METAL_FRAME_SPLIT).
+pub(crate) mod metal_split;

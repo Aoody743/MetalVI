@@ -54,6 +54,14 @@ unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// The directory's and the faults buffer's (GPU address, bytes), if made
+/// (read only, for the frame package: these addresses are this backend's).
+pub(crate) fn own_ranges() -> Option<[(u64, u64); 2]> {
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.as_ref()?;
+    Some([(st.directory.0.gpu_address, st.directory.0.len), (st.faults.0.gpu_address, st.faults.0.len)])
+}
+
 /// What a dispatch binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -84,6 +92,21 @@ impl MetalBackend {
     /// slots after the `count` slots of view heap `heap`. `None` if the
     /// backend cannot hold them; the dispatch is then dropped.
     pub(crate) fn memory_ready(&self, heap: usize, count: u32, addresses: &[u64], constants: &[u32]) -> Option<Ready> {
+        self.memory_ready_with(heap, addresses, constants, |first, made, entries| self.memory_run(heap, count, first, made, entries))
+    }
+
+    /// As [`Self::memory_ready`], the numbered views written by `run`
+    /// (`first`: the run is new, write its null view; then the views from
+    /// number `made + 1` on), which gives the run's first slot; `key` names
+    /// the heap in the table of what each heap has (the P1 binding layer's
+    /// heaps have their own, `metal_prep`).
+    pub(crate) fn memory_ready_with(
+        &self,
+        heap: usize,
+        addresses: &[u64],
+        constants: &[u32],
+        run: impl FnOnce(bool, u32, &[DescriptorEntry]) -> Option<u32>,
+    ) -> Option<Ready> {
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let directory = self.own_buffer(MEMORY_PAGES as usize * 8)?;
@@ -114,7 +137,7 @@ impl MetalBackend {
         }
         let made = st.heaps.get(&heap).copied();
         let entries: Vec<DescriptorEntry> = st.views.iter().skip(made.unwrap_or(0) as usize).map(|v| v.entry).collect();
-        let base = self.memory_run(heap, count, made.is_none(), made.unwrap_or(0), &entries)?;
+        let base = run(made.is_none(), made.unwrap_or(0), &entries)?;
         st.heaps.insert(heap, st.views.len() as u32);
         Some(Ready { directory: st.directory.0.gpu_address, faults: st.faults.0.gpu_address, base })
     }
@@ -172,6 +195,9 @@ impl MetalBackend {
         if st.views.len() as u32 >= COPIES {
             static FULL: std::sync::Once = std::sync::Once::new();
             FULL.call_once(|| tracing::warn!(COPIES, "Metal: title memory by address: every view number is taken; further pages read 0"));
+            // The structure builder's stages would store into pages that
+            // drop the stores from here on: none runs any more.
+            crate::pipeline::builder_off("title memory by address has no view numbers left");
             return;
         }
         let window = address & !(WINDOW - 1);
@@ -185,7 +211,8 @@ impl MetalBackend {
             st.refused += 1;
             return;
         }
-        let Some((span, offset)) = self.chunks().window_buffer(start, len) else {
+        // Views are kept for good (and keep the span).
+        let Some((span, offset)) = crate::backend::metal_mirrors::forever(|| self.chunks().window_buffer(start, len)) else {
             st.refused += 1;
             return;
         };

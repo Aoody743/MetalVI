@@ -24,11 +24,32 @@ pub mod ir;
 pub mod sampler;
 pub mod sys;
 pub mod texture;
+#[cfg(test)]
+mod residency_lock_tests;
+#[cfg(all(test, windows))]
+mod geometry_cache_tests;
 
 use core::ffi::c_void;
 use std::fmt;
 
 use sys::obj_handle_t;
+
+/// First line of a test that needs Metal: without victorymetal.dll (Windows
+/// itself, CI) the test prints a `skipped:` line and returns; under a Wine
+/// with victorymetal installed it runs. `require_metal!(value)` returns
+/// `value` instead, for tests that return a `Result`.
+#[macro_export]
+macro_rules! require_metal {
+    () => {
+        $crate::require_metal!(())
+    };
+    ($skipped:expr) => {
+        if !$crate::sys::available() {
+            eprintln!("skipped: needs Metal (victorymetal.dll not loadable)");
+            return $skipped;
+        }
+    };
+}
 
 /// A failure reported by Metal (its `NSError` description) or a null result.
 #[derive(Debug, Clone)]
@@ -223,7 +244,7 @@ impl Device {
         // SAFETY: info is valid for the call; the caller guarantees the memory.
         let buffer = Object::adopt(unsafe { sys::MTLDevice_newBuffer(self.handle(), &mut info) })
             .ok_or_else(|| Error(format!("newBufferWithBytesNoCopy({at:p}, {len:#x}) refused")))?;
-        Ok(Buffer { object: buffer, gpu_address: info.gpu_address, len })
+        Ok(Buffer { object: buffer, gpu_address: info.gpu_address, len, clones: None })
     }
 
     /// Allocates a Metal-owned buffer in private storage.
@@ -237,7 +258,7 @@ impl Device {
         // SAFETY: a live device; null memory requests a Metal-owned allocation.
         let object = Object::adopt(unsafe { sys::MTLDevice_newBuffer(self.handle(), &mut info) })
             .ok_or_else(|| Error(format!("newBufferWithLength({len:#x}) refused")))?;
-        Ok(Buffer { object, gpu_address: info.gpu_address, len })
+        Ok(Buffer { object, gpu_address: info.gpu_address, len, clones: None })
     }
 
     /// Creates a Metal-owned shared buffer initialized with a copy of `bytes`.
@@ -275,7 +296,7 @@ impl Device {
         }
         // SAFETY: the owned buffer has len bytes and cannot alias the input slice.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), info.memory.ptr.cast(), bytes.len()) };
-        Ok((Buffer { object, gpu_address: info.gpu_address, len }, info.memory.ptr.cast()))
+        Ok((Buffer { object, gpu_address: info.gpu_address, len, clones: None }, info.memory.ptr.cast()))
     }
 
     /// A compute pipeline from MSL source (runtime compiled: tests and our
@@ -340,11 +361,25 @@ pub struct Buffer {
     /// Where the GPU sees its first byte (not the CPU address).
     pub gpu_address: u64,
     pub len: u64,
+    /// Counts this value's clones once [`Buffer::tracked`] (Rust side only:
+    /// Metal's own references, such as a command buffer's, are not in it).
+    clones: Option<std::sync::Arc<()>>,
 }
 
 impl Buffer {
     pub fn handle(&self) -> obj_handle_t {
         self.object.handle()
+    }
+
+    /// Starts counting clones ([`Buffer::cloned_elsewhere`]).
+    pub fn tracked(mut self) -> Self {
+        self.clones = Some(std::sync::Arc::new(()));
+        self
+    }
+
+    /// Whether a clone of this (tracked) value is alive somewhere else.
+    pub fn cloned_elsewhere(&self) -> bool {
+        self.clones.as_ref().is_some_and(|c| std::sync::Arc::strong_count(c) > 1)
     }
 }
 
@@ -402,7 +437,7 @@ impl Queue {
         // SAFETY: a live queue.
         let cb = Object::retain(unsafe { sys::MTLCommandQueue_commandBuffer(self.0.handle()) })
             .ok_or(Error("commandBuffer".into()))?;
-        Ok(CommandBuffer(cb, Default::default()))
+        Ok(CommandBuffer(cb, Default::default(), Default::default()))
     }
 }
 
@@ -432,8 +467,11 @@ pub enum Compute<'a> {
     WaitFence(&'a events::Fence),
 }
 
+/// A command buffer, what was encoded into it (a diagnostic), and the
+/// fence that orders its encoders when [`CommandBuffer::serialize_encoders`]
+/// set one.
 #[derive(Clone)]
-pub struct CommandBuffer(Object, std::sync::Arc<std::sync::Mutex<EncodedWork>>);
+pub struct CommandBuffer(Object, std::sync::Arc<std::sync::Mutex<EncodedWork>>, std::sync::Arc<std::sync::Mutex<Option<events::Fence>>>);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncodedWork {
@@ -455,6 +493,25 @@ impl CommandBuffer {
     }
     pub fn handle(&self) -> obj_handle_t {
         self.0.handle()
+    }
+
+    /// Orders every later encoder of this command buffer (compute passes,
+    /// render passes, blits, resolves made through this crate) after the one
+    /// before it: each waits for `fence` first and updates it last. Metal
+    /// does not order encoders of one command buffer over memory it does not
+    /// track (memory reached by GPU address, untracked buffers): a render
+    /// pass then a compute pass, a compute pass then a render pass, and two
+    /// render passes ran out of order every time in
+    /// `exec::tests::render_then_compute_in_one_command_buffer` and
+    /// `compute_then_render_and_render_then_render` (compute then compute
+    /// ran in order).
+    pub fn serialize_encoders(&self, fence: events::Fence) {
+        *self.2.lock().unwrap_or_else(|e| e.into_inner()) = Some(fence);
+    }
+
+    /// The fence [`CommandBuffer::serialize_encoders`] set.
+    pub(crate) fn serial_fence(&self) -> Option<events::Fence> {
+        self.2.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Encodes a compute pass: the steps become winemetal's command chain
@@ -575,6 +632,11 @@ impl CommandBuffer {
                     indirect_args_offset: offset,
                 }),
             });
+        }
+        if let Some(fence) = self.serial_fence() {
+            let op = |type_| sys::wmtcmd_compute_fence_op { type_, reserved: [0; 3], next: null_next(), fence: fence.handle() };
+            chain.insert(0, Box::new(op(sys::WMTComputeCommandType::WMTComputeCommandWaitForFence)));
+            chain.push(Box::new(op(sys::WMTComputeCommandType::WMTComputeCommandUpdateFence)));
         }
         for i in 1..chain.len() {
             let next = chain[i].as_base();

@@ -342,6 +342,7 @@ fn force_runs_held_segment() {
 /// Eight rounds chained across the two queues by fences and a tag, with
 /// independent work in each round: (final memory, bottom-of-pipe writes in
 /// the order they ran, fence values, stats).
+#[allow(clippy::type_complexity)]
 fn chained_workload(sync: bool) -> (Vec<u32>, Vec<(usize, u32)>, [u64; 2], Stats) {
     let _pool = Pool::new();
     let g = Gpu::new();
@@ -633,6 +634,63 @@ fn in_flight_budget_blocks_the_encoder_only() {
     assert_eq!(s.max_in_flight[0], 2);
     assert!(s.budget_stalls > 0);
     assert!(submitted * 2 < all);
+    // The frame split's causes: the count budget held the queue, for a
+    // measurable time, and every stretch ended (none is left open).
+    let c = Blocked::InFlightBuffers as usize;
+    println!("blocked: {:?}", s.blocked);
+    assert!(s.blocked.stretches[c] > 0 && s.blocked.ns[c] > 0);
+    assert!(s.blocked.checks[c] >= s.blocked.stretches[c]);
+    assert!(s.blocked.ns[c] < all.as_nanos() as u64);
+    assert!(s.encode_ns >= s.callback_ns);
+}
+
+/// The `completed` hook sees every command buffer's GPU interval, on both
+/// queues (the frame split's GPU busy under `VICTORY_METAL_EXEC=1`).
+#[test]
+#[ignore = "requires Metal"]
+fn completed_hook_sees_gpu_intervals() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(200_000);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let hooks = Hooks { completed: Box::new(move |q, start, end| lock(&s2).push((q, start, end))), ..Hooks::default() };
+    let t = Timeline::new(g.device.clone(), cfg(false), hooks).unwrap();
+    for q in [0, 1, 0] {
+        t.submit(q, vec![Segment::new("spin", Work::Compute(vec![g.spin_item(&spin, 0, 1)])).write(None, || {})]).unwrap();
+    }
+    assert!(t.drain(SECOND).unwrap(), "everything ran");
+    let seen = lock(&seen).clone();
+    let s = t.stats();
+    assert_eq!(seen.len() as u64, s.committed.iter().sum::<u64>());
+    assert_eq!(seen.iter().filter(|i| i.0 == 1).count() as u64, s.committed[1]);
+    assert!(seen.iter().all(|&(_, a, b)| b >= a && b > 0), "{seen:?}");
+    let busy: u64 = seen.iter().map(|&(_, a, b)| b - a).sum();
+    assert_eq!(busy, s.gpu_ns.iter().sum::<u64>());
+}
+
+/// Blocked stretches: one per change of cause, time summed when the cause
+/// changes or the queue moves; repeated checks of one cause are one stretch.
+#[test]
+fn blocked_clock_counts_stretches() {
+    let mut c = BlockedCounts::default();
+    let mut k = BlockedClock::default();
+    let t0 = Instant::now();
+    let ms = |n| t0 + Duration::from_millis(n);
+    k.block(Blocked::InFlightBuffers, ms(0), &mut c);
+    k.block(Blocked::InFlightBuffers, ms(5), &mut c);
+    k.block(Blocked::Ring, ms(10), &mut c);
+    k.end(ms(14), &mut c);
+    k.end(ms(20), &mut c);
+    k.block(Blocked::InFlightBuffers, ms(30), &mut c);
+    k.end(ms(31), &mut c);
+    let (b, r) = (Blocked::InFlightBuffers as usize, Blocked::Ring as usize);
+    assert_eq!(c.stretches[b], 2);
+    assert_eq!(c.checks[b], 3);
+    assert_eq!(c.ns[b], 11_000_000);
+    assert_eq!((c.stretches[r], c.checks[r], c.ns[r]), (1, 1, 4_000_000));
+    assert!(!k.is_open());
+    assert_eq!(Blocked::ALL.map(Blocked::name)[5], "commit_gate");
 }
 
 // Fault injection.
@@ -851,8 +909,11 @@ fn stuck_producer(stop_from_outside: bool) {
     .unwrap();
     t.submit(0, vec![Segment::new("consumer", Work::Compute(vec![g.add(2, 0, 10)])).wait_fence(F1, 1)]).unwrap();
     // The consumer is committed with a GPU wait on the stuck producer's signal.
+    // (Committed, not only encoded: `gpu_fence_waits` counts at encoding, and
+    // a stop between encoding and commit drops the consumer, which then never
+    // finishes: the old flake "consumer still waiting" with committed [0, 2].)
     let start = Instant::now();
-    while t.stats().gpu_fence_waits == 0 {
+    while t.stats().gpu_fence_waits == 0 || t.stats().committed[0] == 0 {
         assert!(start.elapsed() < Duration::from_secs(2), "consumer never committed: {:?}", t.stats());
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -950,6 +1011,12 @@ fn gpu_idle_waits_and_holds_commits() {
     drop(idle);
     assert!(t.drain(SECOND).unwrap(), "everything ran");
     assert_eq!(g.get(2), 16);
+    // The held commit counts as a commit-gate stretch of about 30 ms.
+    let s = t.counters();
+    let c = Blocked::CommitGate as usize;
+    assert_eq!(s.blocked.stretches[c], 1, "{:?}", s.blocked);
+    assert!(s.blocked.ns[c] >= 20_000_000 && s.commit_gate_ns == s.blocked.ns[c], "{:?}", s.blocked);
+    assert!(s.intervals.is_empty() && !t.stats().intervals.is_empty());
     // Nothing in flight: idle at once.
     assert!(t.gpu_idle(SECOND).idle());
     assert!(t.stopped().is_none());
@@ -989,4 +1056,572 @@ fn fault_gpu_idle_bounded() {
     drop(idle);
     drop(t);
     never.signal(1);
+}
+
+/// Run V0 R3: a drain before a present was stopped after 5 s while the
+/// encoder thread encoded one 4,772-op batch (2.8 s) with nothing in
+/// flight. Encoding and host work longer than the drain's GPU timeout are
+/// not a hang: the drain waits for them and everything runs.
+#[test]
+#[ignore = "requires Metal"]
+fn drain_waits_for_a_slow_encoder() {
+    let _pool = Pool::new();
+    let g: &'static Gpu = Box::leak(Box::new(Gpu::new()));
+    g.set(0, 1);
+    let t = g.timeline(cfg(false));
+    t.submit(0, vec![
+        Segment::new("slow host work", Work::Host(Box::new(|| {
+            std::thread::sleep(Duration::from_millis(600));
+            true
+        }))),
+        Segment::new("slow encoding", Work::Encode {
+            ring_bytes: 0,
+            groups: 1,
+            encode: Box::new(move |e| {
+                std::thread::sleep(Duration::from_millis(600));
+                let a = args(2, 0, 5);
+                e.cb.compute(&[
+                    crate::Compute::Pipeline { pipeline: &g.add, threads_per_group: [1; 3] },
+                    crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+                    crate::Compute::Bytes { bytes: &a, index: 1 },
+                    crate::Compute::Dispatch { groups: [1; 3] },
+                ])
+            }),
+        }),
+        Segment::new("after", Work::Compute(vec![g.add(1, 0, 1)])),
+    ])
+    .unwrap();
+    let start = Instant::now();
+    let drained = t.drain(Duration::from_millis(200));
+    let took = start.elapsed();
+    println!("drain behind 1.2 s of encoder work: {drained:?} after {took:?}");
+    assert!(drained.unwrap(), "everything ran");
+    assert!(took >= Duration::from_millis(1000), "the drain waited for the encoder ({took:?})");
+    assert!(t.stopped().is_none());
+    assert_eq!((g.get(1), g.get(2)), (2, 6));
+}
+
+/// A committed command buffer that never completes is still found by the
+/// drain (here before the completion thread's own, longer, hang timeout).
+#[test]
+#[ignore = "requires Metal"]
+fn fault_drain_finds_a_gpu_stall() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let never = SharedEvent::new(&g.device).unwrap();
+    let n2 = never.clone();
+    let t = g.timeline(Config { hang_ms: 10_000, ..cfg(false) });
+    t.submit(0, vec![Segment::new("stuck", Work::Encode {
+        ring_bytes: 0,
+        groups: 0,
+        encode: Box::new(move |e| {
+            e.cb.encode_wait(&n2, 1);
+            Ok(())
+        }),
+    })])
+    .unwrap();
+    let start = Instant::now();
+    let drained = t.drain(Duration::from_millis(300));
+    let took = start.elapsed();
+    println!("drain on a stuck GPU: {drained:?} after {took:?}");
+    let e = drained.unwrap_err().to_string();
+    assert!(e.contains("no GPU progress"), "{e}");
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(2), "{took:?}");
+    t.stop("test");
+    never.signal(1);
+    drop(t);
+}
+
+/// The backstop: a timeline that makes no progress at all (here host work
+/// that does not return) ends a drain after `encoder_stall_ms`.
+#[test]
+#[ignore = "requires Metal"]
+fn fault_drain_backstop() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let t = g.timeline(Config { encoder_stall_ms: 300, ..cfg(false) });
+    t.submit(0, vec![Segment::new("stuck host work", Work::Host(Box::new(|| {
+        std::thread::sleep(Duration::from_millis(1200));
+        true
+    })))])
+    .unwrap();
+    let start = Instant::now();
+    let drained = t.drain(Duration::from_millis(100));
+    let took = start.elapsed();
+    println!("drain behind host work that does not return: {drained:?} after {took:?}");
+    let e = drained.unwrap_err().to_string();
+    assert!(e.contains("made no progress"), "{e}");
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(1100), "{took:?}");
+    drop(t);
+}
+
+/// Measurement (PACK-C): whether a command buffer's measured GPU time
+/// (`GPUEndTime - GPUStartTime`, what the fuse checks) includes the time it
+/// sat at an event wait at its start. Once with a CPU signal 100 ms after
+/// commit, once with the other queue signalling after ~30 one-group spin
+/// dispatches. Prints both; asserts only that the work ran.
+#[test]
+#[ignore = "requires Metal"]
+fn event_wait_time_in_gpu_time() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let q0 = g.device.new_queue(4).unwrap();
+    let q1 = g.device.new_queue(4).unwrap();
+    let encode_add = |cb: &crate::CommandBuffer, dst: u32| {
+        let a = args(dst, 0, 1);
+        cb.compute(&[
+            crate::Compute::Pipeline { pipeline: &g.add, threads_per_group: [1, 1, 1] },
+            crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+            crate::Compute::Bytes { bytes: &a, index: 1 },
+            crate::Compute::Dispatch { groups: [1, 1, 1] },
+        ])
+        .unwrap();
+    };
+    g.set(0, 40);
+    // CPU signal.
+    let ev = SharedEvent::new(&g.device).unwrap();
+    let cb = q1.command_buffer().unwrap();
+    cb.encode_wait(&ev, 1);
+    encode_add(&cb, 1);
+    cb.commit();
+    std::thread::sleep(Duration::from_millis(100));
+    ev.signal(1);
+    cb.wait().unwrap();
+    let cpu_wait_gpu = cb.gpu_time_ns();
+    assert_eq!(g.get(1), 41);
+    // GPU signal from the other queue after ~30 ms of spin.
+    let ev2 = SharedEvent::new(&g.device).unwrap();
+    let producer = q0.command_buffer().unwrap();
+    let a = args(512, 9, MUL);
+    let mut steps = vec![
+        crate::Compute::Pipeline { pipeline: &spin.pso, threads_per_group: [SPIN_THREADS, 1, 1] },
+        crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+        crate::Compute::Bytes { bytes: &a, index: 1 },
+    ];
+    for k in 0..30 {
+        if k > 0 {
+            steps.push(crate::Compute::Barrier);
+        }
+        steps.push(crate::Compute::Dispatch { groups: [1, 1, 1] });
+    }
+    producer.compute(&steps).unwrap();
+    producer.encode_signal(&ev2, 1);
+    let consumer = q1.command_buffer().unwrap();
+    consumer.encode_wait(&ev2, 1);
+    encode_add(&consumer, 2);
+    producer.commit();
+    consumer.commit();
+    producer.wait().unwrap();
+    consumer.wait().unwrap();
+    assert_eq!(g.get(2), 41);
+    let (ps, pe) = producer.gpu_interval_ns();
+    let (cs, ce) = consumer.gpu_interval_ns();
+    println!(
+        "EVENTWAIT cpu-signalled after 100 ms: consumer GPU time {cpu_wait_gpu} ns; gpu-signalled: producer {} ns [{ps}..{pe}], consumer {} ns [{cs}..{ce}] (consumer start - producer start {} ns)",
+        producer.gpu_time_ns(), consumer.gpu_time_ns(), cs as i64 - ps as i64
+    );
+}
+
+/// Measurement (PACK-C): whether two compute encoders of one command buffer
+/// that share an untracked buffer, with no fence between them, run in
+/// order. The first spins (~1 ms) and then writes the round number; the
+/// second copies it. Prints the stale count without and with a fence;
+/// asserts only that the fenced order holds.
+#[test]
+#[ignore = "requires Metal"]
+fn untracked_encoders_in_one_command_buffer() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let src = format!(
+        "#include <metal_stdlib>
+using namespace metal;
+kernel void late_write(device uint *o [[buffer(0)]], constant uint &round [[buffer(1)]], uint t [[thread_position_in_grid]]) {{
+  uint v = round + t;
+  for (uint i = 0; i < {}u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  o[64 + t] = v;
+  if (t == 0) {{ o[0] = round; }}
+}}
+kernel void copy0(device uint *o [[buffer(0)]]) {{ o[1] = o[0]; }}",
+        spin.iterations
+    );
+    let lib = g.device.library_msl(&src).unwrap();
+    let late = g.device.compute_pipeline_from_library(&lib, "late_write").unwrap();
+    let copy = g.device.compute_pipeline_from_library(&lib, "copy0").unwrap();
+    let queue = g.device.new_queue(4).unwrap();
+    let fence = crate::events::Fence::new(&g.device).unwrap();
+    let mut stale = [0u32; 2];
+    for fenced in [false, true] {
+        for round in 1..=40u32 {
+            g.set(0, 0);
+            g.set(1, 0);
+            let r = round.to_le_bytes();
+            let cb = queue.command_buffer().unwrap();
+            let mut a = vec![
+                crate::Compute::Pipeline { pipeline: &late, threads_per_group: [SPIN_THREADS, 1, 1] },
+                crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+                crate::Compute::Bytes { bytes: &r, index: 1 },
+                crate::Compute::Dispatch { groups: [1, 1, 1] },
+            ];
+            let mut b = vec![
+                crate::Compute::Pipeline { pipeline: &copy, threads_per_group: [1, 1, 1] },
+                crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+                crate::Compute::Dispatch { groups: [1, 1, 1] },
+            ];
+            if fenced {
+                a.push(crate::Compute::UpdateFence(&fence));
+                b.insert(0, crate::Compute::WaitFence(&fence));
+            }
+            cb.compute(&a).unwrap();
+            cb.compute(&b).unwrap();
+            cb.commit();
+            cb.wait().unwrap();
+            assert_eq!(g.get(0), round);
+            if g.get(1) != round {
+                stale[usize::from(fenced)] += 1;
+            }
+        }
+    }
+    println!("UNTRACKED encoders: stale copies without fence {}/40, with fence {}/40 (spin {} ns)", stale[0], stale[1], spin.ns);
+    assert_eq!(stale[1], 0);
+}
+
+/// Measurement (PACK-C): a tiny command buffer on one queue committed while
+/// another queue's command buffer fills the GPU (many groups of the ~1 ms
+/// spin, scaled to ~40 ms): how long the tiny one's measured GPU time is
+/// (the fuse checks that time). Prints; asserts only that both ran.
+#[test]
+#[ignore = "requires Metal"]
+fn small_command_buffer_beside_a_full_gpu() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let q0 = g.device.new_queue(4).unwrap();
+    let q1 = g.device.new_queue(4).unwrap();
+    let big = |groups: u64| {
+        let cb = q0.command_buffer().unwrap();
+        let a = args(256, 3, MUL);
+        cb.compute(&[
+            crate::Compute::Pipeline { pipeline: &spin.pso, threads_per_group: [SPIN_THREADS, 1, 1] },
+            crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+            crate::Compute::Bytes { bytes: &a, index: 1 },
+            // All groups write the same 32 words (the value does not matter).
+            crate::Compute::Dispatch { groups: [groups, 1, 1] },
+        ])
+        .unwrap();
+        cb
+    };
+    // Calibrate upward from 64 groups (4x a step while under 10 ms), then
+    // scale to ~40 ms (at most 4x, at most 65,535 groups).
+    let mut groups = 64u64;
+    let mut ns64;
+    loop {
+        let cb = big(groups);
+        cb.commit();
+        cb.wait().unwrap();
+        ns64 = cb.gpu_time_ns().max(1);
+        assert!(ns64 < 60_000_000, "{groups} groups: {ns64} ns");
+        if ns64 >= 10_000_000 || groups * 4 > 65_535 {
+            break;
+        }
+        groups *= 4;
+    }
+    let groups = ((groups as f64 * 40_000_000.0 / ns64 as f64) as u64).clamp(groups / 4, (groups * 4).min(65_535));
+    let mut lines = Vec::new();
+    for round in 0..3 {
+        let cb = big(groups);
+        let small = q1.command_buffer().unwrap();
+        let a = args(10 + round, 0, 1);
+        small
+            .compute(&[
+                crate::Compute::Pipeline { pipeline: &g.add, threads_per_group: [1, 1, 1] },
+                crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+                crate::Compute::Bytes { bytes: &a, index: 1 },
+                crate::Compute::Dispatch { groups: [1, 1, 1] },
+            ])
+            .unwrap();
+        cb.commit();
+        std::thread::sleep(Duration::from_millis(2));
+        small.commit();
+        cb.wait().unwrap();
+        small.wait().unwrap();
+        let (bs, be) = cb.gpu_interval_ns();
+        let (ss, se) = small.gpu_interval_ns();
+        lines.push(format!("big {} ns, small {} ns (small starts {} ns after big, ends {} ns after big ends)",
+            be - bs, se - ss, ss as i64 - bs as i64, se as i64 - be as i64));
+    }
+    println!("BESIDE full GPU: 64 groups {ns64} ns, {groups} groups: {lines:?}");
+}
+
+/// Measurement (PACK-C): a render pass whose fragments add to an untracked
+/// buffer (after a short spin), then a compute encoder of the same command
+/// buffer that copies the sum, with no fence between them (as `run_batch`
+/// encodes a draw followed by a dispatch). Prints how often the copy saw
+/// an unfinished sum, and in a later command buffer for reference.
+#[test]
+#[ignore = "requires Metal"]
+fn render_then_compute_in_one_command_buffer() {
+    use crate::render::{PassColor, Render, RenderPass};
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let src = "#include <metal_stdlib>
+using namespace metal;
+struct V { float4 p [[position]]; };
+vertex V vs(uint id [[vertex_id]]) { V v; float2 uv = float2((id << 1) & 2, id & 2); v.p = float4(uv * 2.0 - 1.0, 0, 1); return v; }
+fragment float4 fs(V in [[stage_in]], device atomic_uint *p [[buffer(0)]], constant uint &iters [[buffer(1)]]) {
+  uint v = uint(in.p.x) * 7u + uint(in.p.y);
+  for (uint i = 0; i < iters; ++i) { v = v * 1664525u + 1013904223u; }
+  atomic_fetch_add_explicit(&p[0], 1u, memory_order_relaxed);
+  return float4(float(v & 255u) / 255.0, 0, 0, 1);
+}
+kernel void copy0(device uint *o [[buffer(0)]]) { o[1] = o[0]; }";
+    let lib = g.device.library_msl(src).unwrap();
+    let pso = g.device.render_pipeline(&lib, "vs", &lib, "fs", crate::sys::WMTPixelFormat::WMTPixelFormatRGBA8Unorm, 1).unwrap();
+    let copy = g.device.compute_pipeline_from_library(&lib, "copy0").unwrap();
+    const SIDE: u32 = 128;
+    let target = g.device.new_texture(&crate::texture::TextureDescriptor {
+        pixel_format: crate::sys::WMTPixelFormat::WMTPixelFormatRGBA8Unorm,
+        width: SIDE,
+        height: SIDE,
+        usage: crate::sys::WMTTextureUsage(4 | 1),
+        options: crate::sys::WMTResourceOptions(0x20),
+        ..Default::default()
+    })
+    .unwrap();
+    let queue = g.device.new_queue(4).unwrap();
+    let iters = 20_000u32.to_le_bytes();
+    let mut stale = [0u32; 2];
+    let mut seen = Vec::new();
+    let mut gpu = 0u64;
+    for fenced in [false, true] {
+        for _ in 0..30 {
+            g.set(0, 0);
+            g.set(1, 0);
+            let cb = queue.command_buffer().unwrap();
+            let pass = RenderPass {
+                colors: [Some(PassColor { texture: &target, level: 0, slice: 0, load: crate::sys::WMTLoadAction::WMTLoadActionClear, store: crate::sys::WMTStoreAction::WMTStoreActionStore, clear: [0.0; 4] }), None, None, None, None, None, None, None],
+                width: SIDE,
+                height: SIDE,
+                samples: 1,
+                array_length: 1,
+                ..Default::default()
+            };
+            cb.render_pass_with(&pass, &[
+                Render::Pipeline { pipeline: &pso },
+                Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 },
+                Render::FragmentBytes { bytes: &iters, index: 1 },
+                Render::Draw { primitive_type: crate::sys::WMTPrimitiveType::WMTPrimitiveTypeTriangle, vertex_start: 0, vertex_count: 3, instance_count: 1, base_instance: 0 },
+            ])
+            .unwrap();
+            let steps = [
+                crate::Compute::Pipeline { pipeline: &copy, threads_per_group: [1, 1, 1] },
+                crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+                crate::Compute::Dispatch { groups: [1, 1, 1] },
+            ];
+            if fenced {
+                // Reference: the copy in a command buffer after the first completed.
+                cb.commit();
+                cb.wait().unwrap();
+                let cb2 = queue.command_buffer().unwrap();
+                cb2.compute(&steps).unwrap();
+                cb2.commit();
+                cb2.wait().unwrap();
+            } else {
+                cb.compute(&steps).unwrap();
+                cb.commit();
+                cb.wait().unwrap();
+                gpu = gpu.max(cb.gpu_time_ns());
+            }
+            assert_eq!(g.get(0), SIDE * SIDE);
+            if g.get(1) != SIDE * SIDE {
+                stale[usize::from(fenced)] += 1;
+                if !fenced {
+                    seen.push(g.get(1));
+                }
+            }
+        }
+    }
+    println!("RENDER->COMPUTE one command buffer: stale {}/30 (values {seen:?}), next command buffer {}/30; longest buffer {gpu} ns", stale[0], stale[1]);
+}
+
+/// Measurement (PACK-C): the other orders of one command buffer's encoders
+/// over an untracked buffer, without a fence: compute then render (the
+/// render pass's one fragment copies what a spinning dispatch wrote last),
+/// and render then render (the second pass copies the first pass's sum).
+/// Prints the stale counts; asserts only that the work ran.
+#[test]
+#[ignore = "requires Metal"]
+fn compute_then_render_and_render_then_render() {
+    use crate::render::{PassColor, Render, RenderPass};
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let src = format!("#include <metal_stdlib>
+using namespace metal;
+struct V {{ float4 p [[position]]; }};
+vertex V vs(uint id [[vertex_id]]) {{ V v; float2 uv = float2((id << 1) & 2, id & 2); v.p = float4(uv * 2.0 - 1.0, 0, 1); return v; }}
+fragment float4 sum(V in [[stage_in]], device atomic_uint *p [[buffer(0)]]) {{
+  uint v = uint(in.p.x) * 7u + uint(in.p.y);
+  for (uint i = 0; i < 20000u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  atomic_fetch_add_explicit(&p[0], 1u, memory_order_relaxed);
+  return float4(float(v & 255u) / 255.0, 0, 0, 1);
+}}
+fragment float4 copy(V in [[stage_in]], device uint *p [[buffer(0)]]) {{ p[1] = p[0]; return float4(1); }}
+kernel void late(device uint *o [[buffer(0)]], constant uint &r [[buffer(1)]], uint t [[thread_position_in_grid]]) {{
+  uint v = r + t;
+  for (uint i = 0; i < {}u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  o[64 + t] = v;
+  if (t == 0) {{ o[0] = r; }}
+}}", spin.iterations);
+    let lib = g.device.library_msl(&src).unwrap();
+    let fmt = crate::sys::WMTPixelFormat::WMTPixelFormatRGBA8Unorm;
+    let sum = g.device.render_pipeline(&lib, "vs", &lib, "sum", fmt, 1).unwrap();
+    let copy = g.device.render_pipeline(&lib, "vs", &lib, "copy", fmt, 1).unwrap();
+    let late = g.device.compute_pipeline_from_library(&lib, "late").unwrap();
+    let texture = |side: u32| g.device.new_texture(&crate::texture::TextureDescriptor {
+        pixel_format: fmt, width: side, height: side, usage: crate::sys::WMTTextureUsage(4 | 1), options: crate::sys::WMTResourceOptions(0x20), ..Default::default()
+    }).unwrap();
+    let (big, one) = (texture(128), texture(1));
+    fn pass(t: &crate::texture::Texture, side: u32) -> RenderPass<'_> {
+        let mut p = RenderPass { width: side, height: side, samples: 1, array_length: 1, ..Default::default() };
+        p.colors[0] = Some(PassColor { texture: t, level: 0, slice: 0, load: crate::sys::WMTLoadAction::WMTLoadActionClear, store: crate::sys::WMTStoreAction::WMTStoreActionStore, clear: [0.0; 4] });
+        p
+    }
+    let draw = || Render::Draw { primitive_type: crate::sys::WMTPrimitiveType::WMTPrimitiveTypeTriangle, vertex_start: 0, vertex_count: 3, instance_count: 1, base_instance: 0 };
+    let queue = g.device.new_queue(4).unwrap();
+    let mut stale = [0u32; 2];
+    for round in 1..=30u32 {
+        // Compute, then render.
+        g.set(0, 0);
+        g.set(1, 0);
+        let r = round.to_le_bytes();
+        let cb = queue.command_buffer().unwrap();
+        cb.compute(&[
+            crate::Compute::Pipeline { pipeline: &late, threads_per_group: [SPIN_THREADS, 1, 1] },
+            crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+            crate::Compute::Bytes { bytes: &r, index: 1 },
+            crate::Compute::Dispatch { groups: [1, 1, 1] },
+        ]).unwrap();
+        cb.render_pass_with(&pass(&one, 1), &[Render::Pipeline { pipeline: &copy }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+        cb.commit();
+        cb.wait().unwrap();
+        assert_eq!(g.get(0), round);
+        stale[0] += u32::from(g.get(1) != round);
+        // Render, then render.
+        g.set(0, 0);
+        g.set(1, 0);
+        let cb = queue.command_buffer().unwrap();
+        cb.render_pass_with(&pass(&big, 128), &[Render::Pipeline { pipeline: &sum }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+        cb.render_pass_with(&pass(&one, 1), &[Render::Pipeline { pipeline: &copy }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+        cb.commit();
+        cb.wait().unwrap();
+        assert_eq!(g.get(0), 128 * 128);
+        stale[1] += u32::from(g.get(1) != 128 * 128);
+    }
+    println!("ENCODER ORDER one command buffer: compute->render stale {}/30, render->render stale {}/30", stale[0], stale[1]);
+}
+
+/// `CommandBuffer::serialize_encoders`: with the serial fence the same
+/// encoder orders run in order (render then compute, compute then render,
+/// render then render), and a blit fill then a compute copy.
+#[test]
+#[ignore = "requires Metal"]
+fn serialized_encoders_run_in_order() {
+    use crate::render::{PassColor, Render, RenderPass};
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let spin = g.spin(1_000_000);
+    let src = format!("#include <metal_stdlib>
+using namespace metal;
+struct V {{ float4 p [[position]]; }};
+vertex V vs(uint id [[vertex_id]]) {{ V v; float2 uv = float2((id << 1) & 2, id & 2); v.p = float4(uv * 2.0 - 1.0, 0, 1); return v; }}
+fragment float4 sum(V in [[stage_in]], device atomic_uint *p [[buffer(0)]]) {{
+  uint v = uint(in.p.x) * 7u + uint(in.p.y);
+  for (uint i = 0; i < 20000u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  atomic_fetch_add_explicit(&p[0], 1u, memory_order_relaxed);
+  return float4(float(v & 255u) / 255.0, 0, 0, 1);
+}}
+fragment float4 copy(V in [[stage_in]], device uint *p [[buffer(0)]]) {{ p[1] = p[0]; return float4(1); }}
+kernel void copy0(device uint *o [[buffer(0)]]) {{ o[1] = o[0]; }}
+kernel void late(device uint *o [[buffer(0)]], constant uint &r [[buffer(1)]], uint t [[thread_position_in_grid]]) {{
+  uint v = r + t;
+  for (uint i = 0; i < {}u; ++i) {{ v = v * 1664525u + 1013904223u; }}
+  o[64 + t] = v;
+  if (t == 0) {{ o[0] = r; }}
+}}", spin.iterations);
+    let lib = g.device.library_msl(&src).unwrap();
+    let fmt = crate::sys::WMTPixelFormat::WMTPixelFormatRGBA8Unorm;
+    let sum = g.device.render_pipeline(&lib, "vs", &lib, "sum", fmt, 1).unwrap();
+    let rcopy = g.device.render_pipeline(&lib, "vs", &lib, "copy", fmt, 1).unwrap();
+    let ccopy = g.device.compute_pipeline_from_library(&lib, "copy0").unwrap();
+    let late = g.device.compute_pipeline_from_library(&lib, "late").unwrap();
+    let texture = |side: u32| g.device.new_texture(&crate::texture::TextureDescriptor {
+        pixel_format: fmt, width: side, height: side, usage: crate::sys::WMTTextureUsage(4 | 1), options: crate::sys::WMTResourceOptions(0x20), ..Default::default()
+    }).unwrap();
+    let (big, one) = (texture(128), texture(1));
+    fn pass(t: &crate::texture::Texture, side: u32) -> RenderPass<'_> {
+        let mut p = RenderPass { width: side, height: side, samples: 1, array_length: 1, ..Default::default() };
+        p.colors[0] = Some(PassColor { texture: t, level: 0, slice: 0, load: crate::sys::WMTLoadAction::WMTLoadActionClear, store: crate::sys::WMTStoreAction::WMTStoreActionStore, clear: [0.0; 4] });
+        p
+    }
+    let draw = || Render::Draw { primitive_type: crate::sys::WMTPrimitiveType::WMTPrimitiveTypeTriangle, vertex_start: 0, vertex_count: 3, instance_count: 1, base_instance: 0 };
+    let render_sum = |cb: &CommandBuffer| cb.render_pass_with(&pass(&big, 128), &[Render::Pipeline { pipeline: &sum }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+    let render_copy = |cb: &CommandBuffer| cb.render_pass_with(&pass(&one, 1), &[Render::Pipeline { pipeline: &rcopy }, Render::FragmentBuffer { buffer: &g.buf, offset: 0, index: 0 }, draw()]).unwrap();
+    let compute_copy = |cb: &CommandBuffer| cb.compute(&[
+        crate::Compute::Pipeline { pipeline: &ccopy, threads_per_group: [1, 1, 1] },
+        crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+        crate::Compute::Dispatch { groups: [1, 1, 1] },
+    ]).unwrap();
+    let queue = g.device.new_queue(4).unwrap();
+    let mut stale = [0u32; 4];
+    for round in 1..=20u32 {
+        let fresh = || {
+            let cb = queue.command_buffer().unwrap();
+            cb.serialize_encoders(crate::events::Fence::new(&g.device).unwrap());
+            g.set(0, 0);
+            g.set(1, 0);
+            cb
+        };
+        let finish = |cb: CommandBuffer, want: u32, k: usize, stale: &mut [u32; 4]| {
+            cb.commit();
+            cb.wait().unwrap();
+            assert_eq!(g.get(0), want, "order {k}");
+            stale[k] += u32::from(g.get(1) != want);
+        };
+        // Render, then compute.
+        let cb = fresh();
+        render_sum(&cb);
+        compute_copy(&cb);
+        finish(cb, 128 * 128, 0, &mut stale);
+        // Compute, then render.
+        let cb = fresh();
+        let r = round.to_le_bytes();
+        cb.compute(&[
+            crate::Compute::Pipeline { pipeline: &late, threads_per_group: [SPIN_THREADS, 1, 1] },
+            crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+            crate::Compute::Bytes { bytes: &r, index: 1 },
+            crate::Compute::Dispatch { groups: [1, 1, 1] },
+        ]).unwrap();
+        render_copy(&cb);
+        finish(cb, round, 1, &mut stale);
+        // Render, then render.
+        let cb = fresh();
+        render_sum(&cb);
+        render_copy(&cb);
+        finish(cb, 128 * 128, 2, &mut stale);
+        // Render (spinning, on word 2), blit fill of word 0, compute copy.
+        let cb = fresh();
+        render_sum(&cb);
+        {
+            let mut blit = cb.blit_encoder().unwrap();
+            blit.fill_buffer(&g.buf, 0, 4, (round & 0x7f) as u8);
+            blit.finish();
+        }
+        compute_copy(&cb);
+        let want = u32::from_le_bytes([(round & 0x7f) as u8; 4]);
+        finish(cb, want, 3, &mut stale);
+    }
+    println!("SERIALIZED encoders: stale render->compute {}, compute->render {}, render->render {}, render->blit->compute {} (of 20 each)", stale[0], stale[1], stale[2], stale[3]);
+    assert_eq!(stale, [0; 4]);
 }

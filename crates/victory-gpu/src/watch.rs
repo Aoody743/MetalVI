@@ -126,17 +126,23 @@ pub(crate) fn should_skip_d3d12_host(
     metal_draw: Option<&str>,
     metal_present: Option<&str>,
     cuts: Option<&str>,
+    metal_alone: bool,
 ) -> bool {
-    // Opt-in only. Metal draws are still recorded only for draws the D3D12
-    // path prepared (its descriptor mirroring among them), so skipping that
-    // work drops every draw on both paths and the title stalls on its first
-    // screen (runs metal85-87). The other switches no longer turn it on.
+    // Explicit `1`/`0` decide. Unset: on only when the D3D12 path has
+    // nothing left to do for Metal (`metal_alone`: the independent layer on
+    // and draws going to Metal alone, stage O). Before that layer, Metal
+    // draws were recorded only for draws the D3D12 path prepared, so the
+    // cuts dropped every draw (runs metal85-87, H2).
     let _ = (metal, metal_draw, metal_present);
-    cuts == Some("1")
+    match cuts {
+        Some("1") => true,
+        Some(v) if !v.is_empty() => false,
+        _ => metal_alone,
+    }
 }
 
 /// Whether D3D12-only host copies, descriptor mirroring, and write-watch
-/// tracking are skipped: only with `VICTORY_METAL_CPU_CUTS=1`, for when Metal
+/// tracking are skipped: `VICTORY_METAL_CPU_CUTS=1`, or unset while Metal
 /// no longer depends on the D3D12 path (see `should_skip_d3d12_host`).
 pub(crate) fn skip_d3d12_host() -> bool {
     static SKIP: LazyLock<bool> = LazyLock::new(|| {
@@ -146,6 +152,7 @@ pub(crate) fn skip_d3d12_host() -> bool {
             val("VICTORY_METAL_DRAW").as_deref(),
             val("VICTORY_METAL_PRESENT").as_deref(),
             val("VICTORY_METAL_CPU_CUTS").as_deref(),
+            crate::draw::metal_draws_alone(),
         );
         if skip {
             tracing::info!("Metal CPU cuts active: skipping D3D12 host copies, descriptor mirroring, and write-watch guards");
@@ -351,6 +358,8 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    // Our copy landed there (P5 judge; nothing unless it is on).
+    crate::backend::metal_texown::note(crate::backend::metal_texown::Kind::HostCopy, at, len);
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     if !j.kept || len == 0 {
         return;
@@ -417,6 +426,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         let page = j.found[k] / PAGE;
         j.written.insert(page, now);
     }
+    crate::backend::metal_texown::note_pages(j.found[..count].iter().map(|&at| at / PAGE), PAGE);
     true
 }
 
@@ -498,9 +508,12 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     j.asked += 1;
     let now = j.asked;
     let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
+    let pages = pages.collect::<Vec<_>>();
+    for &page in &pages {
         j.written.insert(page, now);
     }
+    // What the write watch or the guards found written (P5 judge).
+    crate::backend::metal_texown::note_pages(pages, PAGE);
     Some((
         now,
         j.written
@@ -828,6 +841,8 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // The kernel writes there next (P5 judge; nothing unless it is on).
+    crate::backend::metal_texown::note(crate::backend::metal_texown::Kind::Kernel, at, len);
     if has_guards() && !skip_d3d12_host() {
         // The length is the title's (`fread`'s size times count, saturated).
         open(&mut guards(), at, at.saturating_add(len));
@@ -1059,6 +1074,8 @@ pub(crate) fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading>
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
     note_range_changed(at, len);
+    // New pages under it (P5 judge; nothing unless it is on).
+    crate::backend::metal_texown::note(crate::backend::metal_texown::Kind::Remap, at, len);
     if !skip_d3d12_host() {
         // A placed texture there arrives, goes or changes with no descriptor
         // written.
@@ -1750,12 +1767,15 @@ mod mapping_tests {
     #[test]
     fn metal_host_skip_gate_matrix() {
         use super::should_skip_d3d12_host;
-        assert!(!should_skip_d3d12_host(None, None, None, None));
-        assert!(!should_skip_d3d12_host(Some("compute"), None, None, None));
-        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), None, None));
-        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("0"), None));
-        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("1"), None));
-        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("1"), Some("0")));
-        assert!(should_skip_d3d12_host(None, None, None, Some("1")));
+        assert!(!should_skip_d3d12_host(None, None, None, None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), None, None, None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), None, None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("0"), None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("1"), None, false));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), Some("1"), Some("0"), false));
+        assert!(should_skip_d3d12_host(None, None, None, Some("1"), false));
+        // Unset follows whether Metal draws alone; an explicit value wins.
+        assert!(should_skip_d3d12_host(Some("compute"), Some("1"), None, None, true));
+        assert!(!should_skip_d3d12_host(Some("compute"), Some("1"), None, Some("0"), true));
     }
 }

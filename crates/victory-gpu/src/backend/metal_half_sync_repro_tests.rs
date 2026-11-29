@@ -163,6 +163,7 @@ fn run(backend: &MetalBackend, shader: &victory_shader::emit::HostShader, thread
 
 #[test]
 fn half_sync_timeouts_are_counted_and_absent_with_both_halves() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
     let shader = victory_shader::emit::translate_native(&program()).expect("translate");
@@ -188,6 +189,7 @@ fn half_sync_timeouts_are_counted_and_absent_with_both_halves() {
 
 #[test]
 fn a_missing_half_times_out_at_every_other_site() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
     let shader = victory_shader::emit::translate_native(&program()).expect("translate");
@@ -211,6 +213,7 @@ fn a_missing_half_times_out_at_every_other_site() {
 
 #[test]
 fn a_loop_cut_by_the_budget_reports_its_header_and_counter() {
+    victory_metal::require_metal!();
     use victory_shader::emit::{DIAG_LOOP_BUDGET, DIAG_LOOPS};
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
@@ -253,6 +256,7 @@ const BIT_LOOP: &[u32] = &[
 
 #[test]
 fn the_light_bit_loop_runs_once_a_set_bit() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
     let shader = victory_shader::emit::translate_native(&program_of(BIT_LOOP, false)).expect("translate");
@@ -301,6 +305,7 @@ const BIT_LOOP_64: &[u32] = &[
 
 #[test]
 fn the_light_bit_loop_runs_once_a_set_bit_in_two_halves() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
     let shader = victory_shader::emit::translate_native(&program_of(BIT_LOOP_64, true)).expect("translate");
@@ -364,6 +369,7 @@ fn early_out_loop_case(live: &[u32]) -> Vec<(u32, u32, u64)> {
 /// `ir::loop_beyond` all 128 threads ran it to the budget, 9.4 ms here).
 #[test]
 fn an_early_out_over_a_loop_is_taken_by_the_whole_wave() {
+    victory_metal::require_metal!();
     let bad = early_out_loop_case(&[0, 64]);
     assert!(bad.is_empty(), "(live, threads cut, timeouts): {bad:?}");
 }
@@ -374,6 +380,7 @@ fn an_early_out_over_a_loop_is_taken_by_the_whole_wave() {
 /// wave: they went round until the budget (108 threads cut).
 #[test]
 fn an_early_out_over_a_loop_with_some_lanes_left() {
+    victory_metal::require_metal!();
     let bad = early_out_loop_case(&[10, 32, 40]);
     assert!(bad.is_empty(), "(live, threads cut, timeouts): {bad:?}");
 }
@@ -444,6 +451,7 @@ const COUNTING_LOOP: &[u32] = &[
 
 #[test]
 fn a_per_lane_loop_with_lds_inside_runs_in_both_halves_together() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
     let shader = victory_shader::emit::translate_native(&program_of(LDS_LOOP, true)).expect("translate");

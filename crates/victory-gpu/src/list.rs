@@ -144,6 +144,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
+    let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Record);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -159,7 +160,10 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 #[cfg(windows)]
 fn metal_ordered(this: This) {
     if crate::backend::metal::mode() == crate::backend::metal::Mode::Compute && !this.is_null() {
-        with_state(this, |_, s| s.metal_since_barrier = false);
+        with_state(this, |_, s| {
+            s.metal_since_barrier = false;
+            s.metal_draw_since_barrier = false;
+        });
     }
 }
 
@@ -980,6 +984,15 @@ extern "system" fn copy_texture_region(
             } else {
                 read_back(list, dst, x, y, z, src, source_box)
             };
+            // The GPU writes the title's buffer when the list runs (P5
+            // judge, live for a few frames; nothing unless it is on).
+            if made.is_ok()
+                && crate::backend::metal_texown::on()
+                && let Some(bytes) = dst.footprint.bytes()
+                && let Some(at) = crate::resource::buffer_bytes(dst.resource).map(|(data, _)| data as usize + dst.footprint.offset as usize)
+            {
+                crate::backend::metal_texown::note(crate::backend::metal_texown::Kind::GpuWrite, at, bytes as usize);
+            }
             if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {

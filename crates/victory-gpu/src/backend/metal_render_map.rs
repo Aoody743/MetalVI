@@ -667,11 +667,10 @@ pub fn map_vertex_descriptor(
             notes.push(
                 "vertex DXGI_FORMAT has no Metal vertex format equivalent; attribute format is None and offset/stride use a conservative 4-byte estimate",
             );
-            if let Some(r) = row {
-                if !r.4.is_empty() {
+            if let Some(r) = row
+                && !r.4.is_empty() {
                     notes.push(r.4);
                 }
-            }
         }
 
         let slot = el.input_slot as usize;

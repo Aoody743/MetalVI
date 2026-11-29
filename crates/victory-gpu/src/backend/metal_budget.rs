@@ -15,19 +15,33 @@ pub(crate) struct Budgets {
     pub(crate) span: u64,
 }
 
+/// The startup sample for opt-in device-aware sizing. The device may omit either query.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkingSet {
+    pub(crate) recommended: Option<u64>,
+    pub(crate) startup_allocated: Option<u64>,
+}
+
 impl Budgets {
     pub(crate) fn new(
-        recommended: Option<u64>,
-        startup_allocated: u64,
+        working_set: Option<WorkingSet>,
         prewire_override: Option<u64>,
         span_override: Option<u64>,
     ) -> Self {
-        let (allowance, prewire_max) = match recommended {
+        let Some(working_set) = working_set else {
+            return Self {
+                prewire: prewire_override.unwrap_or(MAX_PREWIRE),
+                span: span_override.unwrap_or(MAX_SPAN),
+            };
+        };
+
+        let (allowance, prewire_max) = match working_set.recommended {
             // Keep half the recommendation in reserve for growth and other uses of unified
             // memory. Charge the startup sample once, before either class of wrapper exists.
-            Some(bytes) if bytes != 0 => {
-                ((bytes / 2).saturating_sub(startup_allocated), MAX_PREWIRE)
-            }
+            Some(bytes) if bytes != 0 => (
+                (bytes / 2).saturating_sub(working_set.startup_allocated.unwrap_or(0)),
+                MAX_PREWIRE,
+            ),
             _ => (FALLBACK_SPAN, 0),
         };
 
@@ -51,6 +65,45 @@ impl Budgets {
 mod tests {
     use super::*;
 
+    fn sample(recommended: u64, startup_allocated: u64) -> Option<WorkingSet> {
+        Some(WorkingSet {
+            recommended: Some(recommended),
+            startup_allocated: Some(startup_allocated),
+        })
+    }
+
+    #[test]
+    fn default_policy_uses_independent_legacy_caps_and_overrides() {
+        assert_eq!(
+            Budgets::new(None, None, None),
+            Budgets {
+                prewire: 32768 * MIB,
+                span: 6144 * MIB
+            }
+        );
+        assert_eq!(
+            Budgets::new(None, Some(0), None),
+            Budgets {
+                prewire: 0,
+                span: 6144 * MIB
+            }
+        );
+        assert_eq!(
+            Budgets::new(None, Some(40000 * MIB), None),
+            Budgets {
+                prewire: 40000 * MIB,
+                span: 6144 * MIB
+            }
+        );
+        assert_eq!(
+            Budgets::new(None, None, Some(0)),
+            Budgets {
+                prewire: 32768 * MIB,
+                span: 0
+            }
+        );
+    }
+
     #[test]
     fn representative_hosts_use_the_reported_working_set() {
         // Illustrative recommendations, in MiB, with 512 MiB allocated at startup.
@@ -63,7 +116,7 @@ mod tests {
             (64, 49152, 17920, 6144),
         ] {
             assert_eq!(
-                Budgets::new(Some(recommended_mib * MIB), 512 * MIB, None, None),
+                Budgets::new(sample(recommended_mib * MIB, 512 * MIB), None, None),
                 Budgets {
                     prewire: prewire_mib * MIB,
                     span: span_mib * MIB
@@ -76,15 +129,19 @@ mod tests {
     #[test]
     fn missing_or_zero_recommendation_budgets_only_on_demand_wrappers() {
         for recommended in [None, Some(0)] {
+            let working_set = Some(WorkingSet {
+                recommended,
+                startup_allocated: None,
+            });
             assert_eq!(
-                Budgets::new(recommended, 0, None, None),
+                Budgets::new(working_set, None, None),
                 Budgets {
                     prewire: 0,
                     span: 512 * MIB
                 }
             );
             assert_eq!(
-                Budgets::new(recommended, 0, Some(256 * MIB), None),
+                Budgets::new(working_set, Some(256 * MIB), None),
                 Budgets {
                     prewire: 256 * MIB,
                     span: 256 * MIB
@@ -94,9 +151,22 @@ mod tests {
     }
 
     #[test]
+    fn disabling_prewire_gives_spans_the_allowance_up_to_the_span_ceiling() {
+        for (recommended_mib, expected_span_mib) in [(5120, 2048), (49152, 6144)] {
+            assert_eq!(
+                Budgets::new(sample(recommended_mib * MIB, 512 * MIB), Some(0), None),
+                Budgets {
+                    prewire: 0,
+                    span: expected_span_mib * MIB
+                }
+            );
+        }
+    }
+
+    #[test]
     fn byte_arithmetic_preserves_headroom_and_saturates_at_zero() {
         assert_eq!(
-            Budgets::new(Some(11), 2, None, None),
+            Budgets::new(sample(11, 2), None, None),
             Budgets {
                 prewire: 2,
                 span: 1
@@ -104,7 +174,7 @@ mod tests {
         );
         for allocated in [3, 4, u64::MAX] {
             assert_eq!(
-                Budgets::new(Some(6), allocated, None, None),
+                Budgets::new(sample(6, allocated), None, None),
                 Budgets {
                     prewire: 0,
                     span: 0
@@ -112,7 +182,7 @@ mod tests {
             );
         }
         assert_eq!(
-            Budgets::new(Some(u64::MAX), 0, None, None),
+            Budgets::new(sample(u64::MAX, 0), None, None),
             Budgets {
                 prewire: 32 * 1024 * MIB,
                 span: 6 * 1024 * MIB
@@ -121,8 +191,20 @@ mod tests {
     }
 
     #[test]
+    fn missing_startup_allocation_uses_the_available_recommendation() {
+        let working_set = Some(WorkingSet {
+            recommended: Some(8 * 1024 * MIB),
+            startup_allocated: None,
+        });
+        assert_eq!(
+            Budgets::new(working_set, None, None),
+            Budgets::new(sample(8 * 1024 * MIB, 0), None, None)
+        );
+    }
+
+    #[test]
     fn explicit_caps_take_precedence_and_reserve_space_from_automatic_peers() {
-        let recommended = Some(8 * 1024 * MIB);
+        let working_set = sample(8 * 1024 * MIB, 0);
         for (prewire_override, span_override, prewire_mib, span_mib) in [
             (Some(3072), None, 3072, 1024),
             (None, Some(1024), 3072, 1024),
@@ -134,8 +216,7 @@ mod tests {
         ] {
             assert_eq!(
                 Budgets::new(
-                    recommended,
-                    0,
+                    working_set,
                     prewire_override.map(|mib| mib * MIB),
                     span_override.map(|mib| mib * MIB),
                 ),

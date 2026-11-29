@@ -18,6 +18,7 @@ fn dxil_dir() -> Option<std::path::PathBuf> {
 
 #[test]
 fn concurrent_auxiliary_submissions_complete() {
+    victory_metal::require_metal!();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
@@ -51,6 +52,7 @@ fn concurrent_auxiliary_submissions_complete() {
 
 #[test]
 fn depth_stencil_copy_keeps_only_depth() {
+    victory_metal::require_metal!();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
@@ -135,6 +137,7 @@ fn entry_bytes(entry: &DescriptorEntry) -> &[u8] {
 
 #[test]
 fn gpu_float_row_then_title_copy_preserves_order_and_guards() {
+    victory_metal::require_metal!();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
@@ -340,6 +343,7 @@ fn static_sampler_r8_draw_and_compute_repro() {
         pso,
         dss,
         depth_write: false,
+        stencil_write: false,
         raster: [0, 0, 0, 1],
         bias: [0.0; 3],
         stages: vec![(vs.top_level.clone(), STAGE_VERTEX), (top.clone(), STAGE_FRAGMENT)],
@@ -411,6 +415,7 @@ fn static_sampler_r8_draw_and_compute_repro() {
             stencil_ref: 0,
             primitive: 3, // Triangle
             kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+            after_barrier: false,
         };
         let clear = MetalClear {
             target: att.clone(),
@@ -466,6 +471,7 @@ fn missing_event_stops_submission() { run_order_probe(Some("event")); }
 
 #[test]
 fn large_direct_dispatch_is_not_rejected() {
+    victory_metal::require_metal!();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     const GROUPS: u64 = 4097;
     const BYTES: usize = 32 * 1024;
@@ -507,7 +513,7 @@ fn fused_capture_and_present() {
     super::fuse::stop();
     let before = super::STOPPED_ENDPOINTS.load(Ordering::Relaxed);
     backend.capture(std::ptr::null(), "fused");
-    assert!(!backend.present_metal(std::ptr::null()));
+    assert!(!backend.present_metal(&[std::ptr::null()]));
     assert_eq!(super::STOPPED_ENDPOINTS.load(Ordering::Relaxed) - before, 2);
 }
 
@@ -522,7 +528,11 @@ fn budget_boundary_preserves_order() { run_order_probe(Some("split-time")); }
 fn measured_fuse_stops_batch_before_next_operation() { run_order_probe(Some("measured-time")); }
 
 fn run_order_probe(fault: Option<&'static str>) {
-    let dxil = std::fs::read(dxil_dir().expect("F85 DXIL fixtures required").join("cs_order.dxil")).unwrap();
+    let Some(dxil_dir) = dxil_dir() else {
+        eprintln!("skipped: F85 DXIL fixtures not found (set F85_DXIL_DIR)");
+        return;
+    };
+    let dxil = std::fs::read(dxil_dir.join("cs_order.dxil")).unwrap();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();

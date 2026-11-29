@@ -221,6 +221,7 @@ fn check(format: F, fragment: &str, expected: fn(u32, u32) -> [u8; 4]) {
 
 #[test]
 fn hardware_whole_and_region_keep_msaa_source() {
+    crate::require_metal!();
     check(F::WMTPixelFormatBGRA8Unorm, "draw_unorm", |x, y| {
         [0, (46 + y * 8) as u8, (22 + x * 8) as u8, 255]
     });
@@ -228,6 +229,7 @@ fn hardware_whole_and_region_keep_msaa_source() {
 
 #[test]
 fn compute_averages_all_float_samples() {
+    crate::require_metal!();
     check(F::WMTPixelFormatR32Float, "draw_float", |x, y| {
         ((x + y * 16 + 6) as f32).to_le_bytes()
     });
@@ -235,6 +237,7 @@ fn compute_averages_all_float_samples() {
 
 #[test]
 fn compute_selects_sample_zero_unsigned() {
+    crate::require_metal!();
     check(F::WMTPixelFormatR32Uint, "draw_uint", |x, y| {
         (1000 + x + y * 16).to_le_bytes()
     });
@@ -242,6 +245,7 @@ fn compute_selects_sample_zero_unsigned() {
 
 #[test]
 fn compute_selects_sample_zero_signed() {
+    crate::require_metal!();
     check(F::WMTPixelFormatR32Sint, "draw_sint", |x, y| {
         (-1000 + x as i32 - y as i32 * 16).to_le_bytes()
     });
@@ -249,6 +253,7 @@ fn compute_selects_sample_zero_signed() {
 
 #[test]
 fn fragment_depth_averages_all_samples() {
+    crate::require_metal!();
     check(F::WMTPixelFormatDepth32Float, "draw_depth", |x, y| {
         ((7 + x + y) as f32 / 32.0).to_le_bytes()
     });

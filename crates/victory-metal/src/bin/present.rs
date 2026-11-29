@@ -8,6 +8,9 @@
 //! binary declares no extra windows-sys features and links no user32 import
 //! library.
 
+// Hand-written Win32 declarations keep the Win32 names and shapes.
+#![allow(clippy::upper_case_acronyms, clippy::missing_transmute_annotations, clippy::manual_c_str_literals)]
+
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     match run() {

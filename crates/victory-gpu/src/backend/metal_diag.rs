@@ -19,6 +19,13 @@ static BUDGET_REPORTS: AtomicU64 = AtomicU64::new(0);
 /// GPU time of the last completed command buffer (for tests).
 #[cfg(test)]
 pub(crate) static LAST_GPU_NS: AtomicU64 = AtomicU64::new(0);
+/// GPU time of every completed command buffer, summed, and how many (the
+/// frame-package replay's `VICTORY_FRAMEPKG_TIMING`; two relaxed adds per
+/// command buffer).
+pub(crate) static GPU_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GPU_BUFFERS: AtomicU64 = AtomicU64::new(0);
+/// Render passes `run_batch` encoded (draw runs, clears, rectangle clears).
+pub(crate) static RENDER_PASSES: AtomicU64 = AtomicU64::new(0);
 /// The last non-empty counts reported (for tests).
 #[cfg(test)]
 pub(crate) static LAST: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
@@ -102,7 +109,7 @@ pub(crate) fn report(label: &str, command: usize, describe: impl FnOnce() -> Str
         if n < 64 || n.is_power_of_two() {
             // per loop: index, threads cut, header offset, the header's scalar joins
             let mut loops = Vec::new();
-            for &(d, n) in counts.iter().filter(|c| c.0 >= DIAG_LOOPS && (c.0 - DIAG_LOOPS) % DIAG_LOOP_DWORDS == 0) {
+            for &(d, n) in counts.iter().filter(|c| c.0 >= DIAG_LOOPS && (c.0 - DIAG_LOOPS).is_multiple_of(DIAG_LOOP_DWORDS)) {
                 let at = |i: u32| get(d + i);
                 let values: Vec<String> = (2..DIAG_LOOP_DWORDS).map(|i| format!("{:#x}", at(i))).collect();
                 loops.push(format!("loop{}:{n}@{:#x}[{}]", (d - DIAG_LOOPS) / DIAG_LOOP_DWORDS, at(1), values.join(" ")));

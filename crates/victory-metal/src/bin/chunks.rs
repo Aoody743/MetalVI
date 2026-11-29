@@ -74,7 +74,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("CreateFileMapping".into());
     }
     let base = hole(PAGES);
-    if base % (2 << 20) != 0 {
+    if !base.is_multiple_of(2 << 20) {
         println!("note: base {base:#x} not chunk aligned (chunks start below it)");
     }
     // Title-like layout: section pages mapped one view per 64 KiB page.

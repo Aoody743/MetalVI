@@ -61,6 +61,28 @@ shaders and emulates the one instruction.
    partly working builder wrote garbage bounds into title memory and crashed
    the title.
 
+## On the Metal path (2026-11-29)
+
+- `VICTORY_RT_BUILDER=on|off` (default off; the older `VICTORY_BVH_BUILDER=1`
+  still asks when the new switch is unset). `VICTORY_RT_RESOLVE=0` leaves the
+  1,000 hit-shading programs (`CS_RaytracingResolve_*`) out even with the
+  builder on; unset, they follow the builder.
+- All 52 builder programs translate with the Metal settings and MSC 4.0.3
+  converts them (`survey` with `SURVEY_METAL=1 SURVEY_SPILLED=1`).
+- All or none on Metal too: the builder runs only when every builder pipeline
+  also has a Metal pipeline, and it is turned off for the rest of the run
+  when the Metal path drops one of its dispatches, when a command buffer with
+  one of its indirect dispatches had records clamped (none of its programs
+  has a group base, so an indirect dispatch is cut at
+  `VICTORY_METAL_INDIRECT_GROUPS` groups, default 32), or when title memory
+  by address runs out of view numbers. What is already recorded still runs.
+- `VICTORY_BVH_QUARANTINE` has no effect there: Metal's title memory by
+  address is zero copy, the stores land in title memory.
+- The node test (`image_bvh(64)_intersect_ray`) is checked through MSC and
+  Metal against `bvh.rs` (`backend/metal_rt_builder_tests.rs`), as is the
+  builder's `PrefixSum256` against a CPU prefix sum.
+- Not yet seen in a game run; no frame package holds builder dispatches yet.
+
 ## Known gaps
 
 - With `VICTORY_BVH_BUILDER=1` the builder still stays off in a real run: a few

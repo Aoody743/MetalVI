@@ -158,6 +158,7 @@ fn twin_case(format: u32) {
         pso,
         dss,
         depth_write: false,
+        stencil_write: false,
         raster: [0; 4],
         bias: [0.0; 3],
         stages: Vec::new(),
@@ -189,6 +190,7 @@ fn twin_case(format: u32) {
         stencil_ref: 5,
         primitive: 3,
         kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+        after_barrier: false,
     };
     let clear = |target, color, depth, stencil| {
         Arc::new(MetalOp::Clear(MetalClear { target, color, depth, stencil, has_stencil: stencil.is_some(), rects: Vec::new() }))
@@ -232,10 +234,12 @@ fn twin_case(format: u32) {
 
 #[test]
 fn stencil_twin_16_bit_classes_draw_equal() {
+    victory_metal::require_metal!();
     twin_case(118);
 }
 
 #[test]
 fn stencil_twin_32_bit_classes_draw_equal() {
+    victory_metal::require_metal!();
     twin_case(19);
 }

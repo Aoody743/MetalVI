@@ -109,7 +109,7 @@ pub(crate) fn run_metal_checked(ops: &MetalOps) -> bool {
             }
             texture.refresh();
         }
-        return m.run(&ops.commands);
+        return crate::backend::metal::package::run(m, &ops.commands);
     }
     true
 }
@@ -512,7 +512,7 @@ pub(crate) extern "system" fn create(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(?desc, "command queue");
+    tracing::info!(?desc, "command queue");
     let queue = Box::new(Queue {
         object: if crate::device::newer() {
             Object::new(&NEWER_FUNCTIONS)
@@ -550,14 +550,25 @@ pub(crate) extern "system" fn create_x(
     let Some(&x) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(desc = ?x, "console command queue");
+    // Info (a handful per run): which queues the title makes, and on which
+    // engine or pipe. The execution timeline maps queues by `kind` only
+    // (COMPUTE = 2 to its async compute queue); V0 never committed anything
+    // there, so the title's async compute may come as another kind on a
+    // compute engine.
+    tracing::info!(desc = ?x, "console command queue");
     let desc = QueueDesc {
         kind: x.kind,
         priority: 0,
         flags: x.flags,
         nodes: 1,
     };
-    create(this, &desc, iid, out)
+    let hr = create(this, &desc, iid, out);
+    // The frame split's per-queue counts name the engine or pipe.
+    // SAFETY: `out` is the title's out pointer; read only if it is set.
+    if hr == S_OK && !out.is_null() && let made = unsafe { *out } && !made.is_null() {
+        crate::backend::metal_split::queue_made(made as usize, x.kind, x.engine_or_pipe, x.queue);
+    }
+    hr
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -583,6 +594,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Submit);
     // Metal ops run with their lists, after the same waits (held below, or
     // at once when nothing holds the submission). Without a host GPU they
     // run now.
@@ -598,8 +610,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Stage 3 (`VICTORY_METAL_EXEC=1`): the execution timeline orders
         // and runs it; this thread does not wait.
         if !this.is_null() && crate::backend::metal_exec::on() {
-            crate::backend::metal_exec::execute(queue(this).kind, lists);
+            crate::backend::metal_exec::execute(this as usize, queue(this).kind, lists);
             return;
+        }
+        // The frame split's per-queue counts (Metal ops are counted on the
+        // timeline path only: here they are gathered later, per part).
+        if !this.is_null() {
+            crate::backend::metal_split::executed(this as usize, queue(this).kind, lists.len(), 0);
         }
         if cuts() && !this.is_null() {
             submit_cut(this, lists);
@@ -670,12 +687,52 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+/// One present plane, 0x48 bytes (the title passes an array of them): frame
+/// token, the plane's resources, then source rectangles, placement, colour
+/// space, scale filter, extended descriptions and flags (unused here).
+/// Series S presents two: its scene (1920x1080, black in menus) and its UI
+/// (3840x2160) over it; Series X draws its UI into a single plane.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    _source_rects: *const u8,
+    _placement: *const u8,
+    _color_space: u32,
+    _scale_filter: u32,
+    _extended_count: u32,
+    _extended: *const u8,
+    _flags: u32,
+}
+const _: () = assert!(std::mem::size_of::<Plane>() == 0x48);
+
+/// Most planes composited at a present (the console shows up to three).
+const MAX_PLANES: usize = 4;
+
+/// The first resource of each of the `planes` planes at `params`, bottom
+/// plane first (planes with no resource are skipped).
+///
+/// # Safety
+/// `params` points at `planes` planes, each listing `count` resources.
+#[cfg_attr(not(windows), allow(dead_code))]
+unsafe fn plane_resources(planes: u32, params: *const Plane) -> Vec<This> {
+    let mut out = Vec::new();
+    if params.is_null() {
+        return out;
+    }
+    for i in 0..(planes as usize).min(MAX_PLANES) {
+        // SAFETY: i < planes (the caller's array).
+        let plane = unsafe { &*params.add(i) };
+        if plane.count > 0 && !plane.resources.is_null() {
+            // SAFETY: the plane lists `count` > 0 resources.
+            let resource = unsafe { *plane.resources };
+            if !resource.is_null() {
+                out.push(resource);
+            }
+        }
+    }
+    out
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -698,6 +755,10 @@ extern "system" fn marker(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
+    }
+    let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Submit);
+    if !this.is_null() {
+        crate::backend::metal_split::fence_call(this as usize, queue(this).kind, false);
     }
     #[cfg(windows)]
     if !this.is_null() && crate::backend::metal_exec::on() {
@@ -728,6 +789,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
+    }
+    let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Submit);
+    if !this.is_null() {
+        crate::backend::metal_split::fence_call(this as usize, queue(this).kind, true);
     }
     #[cfg(windows)]
     if !this.is_null() && crate::backend::metal_exec::on() {
@@ -841,7 +906,9 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-/// T8: present-to-present times, p50/p95/max every 64 frames.
+/// T8: present-to-present times, p50/p95/max every 64 frames. `ms` lists
+/// the 64 times in order (whole milliseconds), so `metal_run_report.py`
+/// can take percentiles and stalls over any stretch of frames.
 fn frame_interval(frame: u64) {
     use std::sync::Mutex;
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -859,6 +926,7 @@ fn frame_interval(frame: u64) {
     }
     times.push(ms);
     if times.len() >= 64 {
+        let ms = times.iter().map(|t| format!("{t:.0}")).collect::<Vec<_>>().join(",");
         times.sort_by(f64::total_cmp);
         let at = |p: f64| times[((times.len() - 1) as f64 * p) as usize];
         tracing::info!(
@@ -866,12 +934,14 @@ fn frame_interval(frame: u64) {
             p50_ms = format!("{:.1}", at(0.5)),
             p95_ms = format!("{:.1}", at(0.95)),
             max_ms = format!("{:.1}", at(1.0)),
+            ms,
             "T8 present-to-present over the last 64 frames"
         );
         times.clear();
     }
 }
 
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -881,6 +951,27 @@ pub(crate) fn presented() -> u64 {
 /// shortcut: one plane, no scaling or placement, the source expected in
 /// the common state.
 extern "system" fn present(
+    this: This,
+    planes: u32,
+    plane_parameters: *const Plane,
+    parameters: *const u8,
+) -> HRESULT {
+    let hr = {
+        let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Present);
+        present_frame(this, planes, plane_parameters, parameters)
+    };
+    // The frame split: one frame ends with its present.
+    if crate::backend::metal_split::on() {
+        #[cfg(windows)]
+        let timeline = crate::backend::metal_exec::split_counters();
+        #[cfg(not(windows))]
+        let timeline = None;
+        crate::backend::metal_split::frame(FRAMES.load(Ordering::Relaxed), timeline);
+    }
+    hr
+}
+
+fn present_frame(
     _: This,
     planes: u32,
     plane_parameters: *const Plane,
@@ -913,6 +1004,10 @@ extern "system" fn present(
     #[cfg(windows)]
     release_held(forces());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    victory_metal::chunks::tick();
+    #[cfg(windows)]
+    crate::backend::metal::package::frame_presented(frame);
     frame_interval(frame);
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -960,7 +1055,7 @@ extern "system" fn present(
     if crate::backend::metal_draw::draws_on()
         && let every = crate::backend::metal_draw::capture_every()
         && every > 0
-        && frame % every == 0
+        && frame.is_multiple_of(every)
         && planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
         && let Some(plane) = unsafe { plane_parameters.as_ref() }
@@ -971,6 +1066,11 @@ extern "system" fn present(
         // SAFETY: the plane lists `count` resources.
         let resource = unsafe { *plane.resources };
         m.capture(resource, &format!("frame{frame:06}"));
+        // The planes over it (Series S: the UI), as the window shows them.
+        // SAFETY: the title passes `planes` plane descriptions.
+        for (i, &over) in unsafe { plane_resources(planes, plane_parameters) }.iter().enumerate().skip(1) {
+            m.capture(over, &format!("frame{frame:06}-plane{i}"));
+        }
         // What wrote the presented texture since the last capture.
         let writes = std::mem::take(&mut *crate::backend::metal_draw::WRITES.lock().unwrap_or_else(|e| e.into_inner()));
         let mine = writes.iter().find(|(r, _)| *r == resource as usize).map_or([0; 9], |(_, n)| *n);
@@ -997,6 +1097,9 @@ extern "system" fn present(
         }
         // And the largest targets Metal drew into since the last capture.
         let mut drawn = std::mem::take(&mut *crate::backend::metal_draw::DRAWN_TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+        // In first-draw order before the sort: kept so `metal_pass_diff.py`
+        // can name the first pass that differs.
+        let first_drawn = drawn.clone();
         drawn.sort_by_key(|&(_, area)| std::cmp::Reverse(area));
         #[cfg(feature = "diagnostics")]
         if std::env::var("VICTORY_METAL_SCENE_FRAME").ok().and_then(|v| v.parse().ok()) == Some(frame) {
@@ -1013,6 +1116,8 @@ extern "system" fn present(
         }
         for (k, (r, _)) in drawn.into_iter().take(6).enumerate() {
             m.capture(r as This, &format!("frame{frame:06}-rt{k}"));
+            let order = first_drawn.iter().position(|&(t, _)| t == r).unwrap_or(usize::MAX);
+            tracing::info!(frame, rt = k, resource = r, order, targets = first_drawn.len(), "Metal capture: a render target's place in the draw order");
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -1026,14 +1131,11 @@ extern "system" fn present(
     // the D3D12 present is skipped when it shows.
     #[cfg(windows)]
     if crate::backend::metal_present::present_on()
-        && planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
         && let Some(m) = crate::backend::metal::backend()
-        // SAFETY: the plane lists `count` resources.
-        && m.present_metal(unsafe { *plane.resources })
+        // SAFETY: the title passes `planes` plane descriptions.
+        && let resources = unsafe { plane_resources(planes, plane_parameters) }
+        && !resources.is_empty()
+        && m.present_metal(&resources)
     {
         return S_OK;
     }
@@ -1139,6 +1241,7 @@ extern "system" fn copy_page_mappings(
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
+    let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Remap);
     // Stage 3: nothing in flight may read pages being remapped.
     #[cfg(windows)]
     crate::backend::metal_exec::drain(false, "page mapping");
@@ -1235,6 +1338,34 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// PresentX planes come 0x48 bytes apart: the second plane's resource (the
+    /// Series S UI over its black scene plane) is found, planes without a
+    /// resource are skipped, and the bottom plane stays first.
+    #[test]
+    fn present_planes_are_read_at_their_stride() {
+        let scene = 0x1000usize as This;
+        let ui = 0x2000usize as This;
+        let blank = |token, count, resources: *const This| Plane {
+            token,
+            count,
+            resources,
+            _source_rects: std::ptr::null(),
+            _placement: std::ptr::null(),
+            _color_space: 0,
+            _scale_filter: 0,
+            _extended_count: 0,
+            _extended: std::ptr::null(),
+            _flags: 0,
+        };
+        let planes = [blank(7, 1, &scene), blank(7, 0, std::ptr::null()), blank(7, 1, &ui)];
+        // SAFETY: three planes, each listing what its count says.
+        assert_eq!(unsafe { plane_resources(3, planes.as_ptr()) }, vec![scene, ui]);
+        // SAFETY: as above; only the first plane is read.
+        assert_eq!(unsafe { plane_resources(1, planes.as_ptr()) }, vec![scene]);
+        // SAFETY: no planes.
+        assert!(unsafe { plane_resources(2, std::ptr::null()) }.is_empty());
+    }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
     /// Another test may switch layouts while this one runs, so the queue's

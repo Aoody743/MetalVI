@@ -2,8 +2,10 @@
 using namespace metal;
 
 struct Options {
-    // 13 words (52 bytes), in the order of `values` in indirect.rs.
-    uint kind, stride, max_count, has_count, index_capacity, object_stride, mesh_threads, groups, inputs, trace, segments, segment_groups, first;
+    // 14 words (56 bytes), in the order of `values` in indirect.rs.
+    // `groups` (non-zero: bounded) is the dispatch budget, `mesh_groups`
+    // the mesh draw and rectangle segment budget, `inputs` the draw budget.
+    uint kind, stride, max_count, has_count, index_capacity, object_stride, mesh_threads, groups, inputs, trace, segments, segment_groups, first, mesh_groups;
 };
 
 struct Record {
@@ -81,7 +83,7 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
                 if (opts.kind == 12 && (result.words[1] != 1 || result.words[2] != 1)) {
                     result = {};
                 } else {
-                    uint remaining = opts.groups;
+                    uint remaining = opts.kind == 2 ? opts.groups : opts.mesh_groups;
                     for (uint axis = 0; axis < 3; ++axis) {
                         result.words[axis] = min(result.words[axis], remaining);
                         remaining /= max(1u, result.words[axis]);
@@ -90,8 +92,8 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
             } else if (opts.kind == 11) {
                 // This segment's whole rectangles: at most `groups` object
                 // groups of `object_stride` vertices per draw.
-                uint instances = min(result.words[1], opts.groups);
-                uint chunk = (opts.groups / max(instances, 1u)) * opts.object_stride;
+                uint instances = min(result.words[1], opts.mesh_groups);
+                uint chunk = (opts.mesh_groups / max(instances, 1u)) * opts.object_stride;
                 chunk -= chunk % 3;
                 ulong total = ulong(result.words[0] - result.words[0] % 3);
                 ulong covered = min(total, ulong(chunk) * ulong(segs));
@@ -103,10 +105,18 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
                 // Counted once per record: what no segment covers.
                 if (seg == 0 && (instances != original.words[1] || covered != ulong(original.words[0])))
                     atomic_fetch_add_explicit(clamped, 1u, memory_order_relaxed);
-            } else {
-                uint instances = min(result.words[1], opts.inputs);
-                result.words[1] = instances;
-                result.words[0] = min(result.words[0], opts.inputs / max(instances, 1u));
+            } else if (ulong(result.words[0]) * ulong(result.words[1]) > ulong(opts.inputs)) {
+                // Whole instances first: a record over the budget keeps its
+                // full vertex/index count and drops instances (cutting the
+                // count drew a part of every instance: slivers of each
+                // light volume). Only a count over the budget by itself is
+                // cut, to one instance.
+                if (result.words[0] >= opts.inputs) {
+                    result.words[0] = opts.inputs;
+                    result.words[1] = min(result.words[1], 1u);
+                } else {
+                    result.words[1] = opts.inputs / result.words[0];
+                }
             }
             if (opts.kind != 11 && !(opts.kind == 2 && segs > 1)) {
                 bool changed = false;

@@ -3,7 +3,7 @@
 > 由 `metal-backend/tools/switches.py` 自动生成；扫描基线：`13a642e (13a642e531a6ab84b30e463ee9cc5fcfe00454ef)`。
 > 本表只做静态源码扫描：未设置时的默认值依据代码模式推断，推断不出的条目标记为“未判定”，需人工核对。注释/语义取自开关所在位置上方的源码注释。
 
-开关总数：**189**；按分组统计见下。脚本自身变量见文末单独一节。
+开关总数：**192**（含 d-split 手工补录 3 个）；按分组统计见下。脚本自身变量见文末单独一节。
 
 ## 分组计数
 
@@ -12,7 +12,7 @@
 | Metal | 84 |
 | shaders | 32 |
 | audio | 4 |
-| diagnostics | 31 |
+| diagnostics | 34 |
 | memory | 18 |
 | loader | 5 |
 | formats | 2 |
@@ -189,6 +189,14 @@
 | `VICTORY_STACKS` | 未设置：走 else 分支（提前返回，功能不启用） [let Ok/Some else] | Reads `VICTORY_STACKS` and, if set, starts a thread that prints every thread's stack at each listed time (seconds from now). | crates/victory-loader/src/stacks.rs:109 | direct |
 | `VICTORY_TRAP_LOG` | 未设置：走 else 分支（提前返回，功能不启用） [let Ok/Some else] | In a child process of the next test: calls an unimplemented import that traps, with the crash log where `VICTORY_TRAP_LOG` says. | crates/victory-loader/src/thunks.rs:160 | direct |
 | `VICTORY_WRITE_LOG` | 未设置：开启（=0 关闭） [is_none_or(v != "0")] | Thread id (low 32 bits), milliseconds since the first note (high 32). | crates/victory-loader/src/writelog.rs:66 | direct |
+| `VICTORY_METAL_FRAME_SPLIT` | 未设置：关闭（`1`：超过阈值的帧各一行 + 每 64 帧汇总；`all`：每帧一行） [match/as_deref] | 帧时间拆分（plan v3 S3 "D"）：present 到 present 的墙钟拆成游戏 CPU、后端各桶（标题线程 `t_*`、时间线线程 `e_*`）、GPU 忙（含 EXEC=1 的时间线命令缓冲）、时间线阻塞原因（`b_*`）、residency commit 各步（`res_*`），以及按标题队列的提交计数。格式见文末“帧时间拆分日志格式”。（d-split 手工补录） | crates/victory-gpu/src/backend/metal_split.rs | direct |
+| `VICTORY_METAL_EXEC` | 未设置：开（2026-11-29 起；录帧包时和单元测试里为关）；`0`：关 | 执行时间线：每个标题队列对应一个 Metal 队列，栅栏和标签用 `MTLSharedEvent`，完成线程，不在标题线程上等待 GPU。（手工补录） | crates/victory-gpu/src/backend/metal_exec.rs | direct |
+| `VICTORY_METAL_PREP` | 未设置：`on`（2026-11-29 起；录帧包时和单元测试里为 `off`）；`off` / `shadow` / `on` | 独立准备层：直接由标题的描述符写入和根状态构建 Metal 绑定、分发和绘制；`shadow` 仍用旧路径出画面，逐项比对并计数不一致。（手工补录） | crates/victory-gpu/src/backend/metal_prep.rs | direct |
+| `VICTORY_METAL_INFLIGHT_MS` | 未设置：200（2026-11-29 前为 50） | 时间线每个队列在途的估计 GPU 时间上限（ms）；`VICTORY_METAL_INFLIGHT`（默认 2）是在途命令缓冲数。熔断仍按实测时间限制每个命令缓冲。（手工补录） | crates/victory-metal/src/exec/mod.rs | direct |
+| `VICTORY_METAL_HOST_DRAWS` | 未设置：主机录制照旧；`0`：PREP=on 时绘制只走 Metal，不做 D3D12 主机准备和主机绘制（O1） | 和 `VICTORY_METAL_CPU_CUTS=1` 一起用时画面正确。（手工补录） | crates/victory-gpu/src/draw.rs | direct |
+| `VICTORY_METAL_ARCHIVE_READONLY` | 未设置：关；`1`：归档只查不加不存，`VICTORY_METAL_ARCHIVE` 可用 `;` 分隔多个文件 | 用于离线由帧包重放（单线程）建好的归档；`VICTORY_METAL_ARCHIVE_TRACE=1` 打印每次加入，并让 `replay_package` 在结束时保存归档。（手工补录） | crates/victory-metal/src/archive.rs | direct |
+| `VICTORY_METAL_FRAME_SPLIT_MS` | 未设置：1000 [unwrap_or] | 帧时间拆分里算“停顿帧”的阈值（毫秒），超过就打 `frame split stall` 行。（d-split 手工补录） | crates/victory-gpu/src/backend/metal_split.rs | direct |
+| `VICTORY_METAL_RESIDENCY_LOG_MS` | 未设置：1000 [unwrap_or] | 一次 residency commit（映射闸 + IN_FLIGHT + 时间线空闲 + commit()）总时长超过它就打 `slow residency commit (by step)`，分步给出毫秒。常开。（d-split 手工补录） | crates/victory-gpu/src/backend/metal.rs | direct |
 
 ## memory
 
@@ -252,6 +260,16 @@
 | `VICTORY_WINDOW_TAILS` | 未设置：关闭（=1 开启） [is_some/ok_and(v == "1")] | address ever asked for in the cell is memory the host zeroed and nothing reads (513 of run 65's 782 windows were asked for that way, 2,052 MB; of all windows' 3,236 MB, 1,988 MB were ever copied). With this on, the window is the cell's t… | crates/victory-gpu/src/shadow.rs:3765 | direct |
 | `VICTORY_RANGE_REMAP` | 未设置：关闭（=1 开启） [is_some/ok_and(v == "1")] | never gave up are "reserved, never committed", and a thread reading them in place takes an access violation: run 71 in `Layout::detile`, run 74 in the hash before it, both under `Staging::refresh_now`, which had asked whether the texture… | crates/victory-gpu/src/watch.rs:886 | direct |
 | `VICTORY_DSTORAGE_RETRIES` | 未设置：12 [unwrap_or] | A page the title has just made, or a view the host refuses for a moment (commit or address space short while a load maps many at once), can come right a little later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, defa… | crates/victory-hle/src/modules/dstorage.rs:1031 | direct |
+
+## 帧时间拆分日志格式（`VICTORY_METAL_FRAME_SPLIT`，d-split 手工补录）
+
+解析：`metal-backend/tools/frame_split.py <运行目录>`。所有行都是 `Metal: frame split <种类> k=v ...`，时间单位毫秒（一位小数）。
+
+- `stall`：墙钟超过 `VICTORY_METAL_FRAME_SPLIT_MS` 的帧；`frame`：`=all` 时其余每帧；`summary`：每 64 帧的合计（`frames=64`）。
+- 键：`frame frames wall_ms game_cpu_ms backend_ms dominant behind stalls`；`t_<桶>_ms`、`e_<桶>_ms`（桶：record submit encode wait gpu_wait residency compile texture remap present）；`o_ms`（其他线程）；`gpu_ms gpu_union_ms gpu_pct gpu_buffers`；`e_core_ms e_host_ms committed=[q0,q1] budget_stalls`；`b_<原因>_ms b_<原因>_n`（原因：inflight_cbs inflight_ns ring host_idle held commit_gate）；`res_gate_ms res_inflight_ms res_timeline_ms res_commit_ms res_n`。
+- `game_cpu = wall - backend`，`backend` 是标题线程在后端内时间的并集；`t_*`/`e_*` 是线程独占时间之和（嵌套的作用域只算到最内层）。`dominant` 取 `game_cpu` 与 `t_*` 中最大者；`behind` 取 `e_*`、`e_core`、`b_*`、GPU 并集中最大者。
+- `queues`（随 summary 一起）：`q=<队列地址>:kind=<D3D12 类型>:eop=<引擎/管道>/<队列号>:tl=<时间线队列>:exec=:lists=:ops=:sig=:wait=`，累计值。
+- 常开：`Metal: slow residency commit (by step) total_ms gate_ms in_flight_ms timeline_ms commit_ms slowest adds mb frame`；`Metal: execution timeline` 行新增 `blocked_ms` / `blocked_n`（按原因，累计）。
 
 ## T8 测试脚本自身变量（不属于 victory-fork 运行时开关）
 

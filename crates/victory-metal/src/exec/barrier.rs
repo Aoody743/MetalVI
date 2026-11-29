@@ -78,6 +78,7 @@ impl Dispatch {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum ComputeItem {
     Dispatch(Dispatch),
     /// The title's barrier: later dispatches see earlier ones' writes.

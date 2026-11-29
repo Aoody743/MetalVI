@@ -190,7 +190,7 @@ impl GeometryConfig {
             _ => return None,
         };
         let mut args = [0; 20];
-        for (out, value) in args.chunks_exact_mut(4).zip(args_words) {
+        for (out, value) in args.as_chunks_mut::<4>().0.iter_mut().zip(args_words) {
             out.copy_from_slice(&value.to_le_bytes());
         }
         let mut info = [0; 24];
@@ -202,7 +202,7 @@ impl GeometryConfig {
         // groups[1] = instances and args[1] = instances. Passing `instances`
         // here causes MSC's object shader to spawn `instances^2` mesh groups
         // and hit Metal Code=8 OOM.
-        for (out, value) in info[4..16].chunks_exact_mut(2).zip([
+        for (out, value) in info[4..16].as_chunks_mut::<2>().0.iter_mut().zip([
             self.max_input_primitives, stride, self.max_input_primitives, 1, stride / 3, 3,
         ]) {
             out.copy_from_slice(&(value as u16).to_le_bytes());
@@ -238,7 +238,7 @@ pub struct VertexBufferEntry {
 /// Serialize the GPU addresses and draw-time buffer sizes and strides.
 pub fn vertex_table_bytes(entries: &[VertexBufferEntry; VERTEX_TABLE_SLOTS]) -> [u8; VERTEX_TABLE_SLOTS * 16] {
     let mut bytes = [0; VERTEX_TABLE_SLOTS * 16];
-    for (out, entry) in bytes.chunks_exact_mut(16).zip(entries) {
+    for (out, entry) in bytes.as_chunks_mut::<16>().0.iter_mut().zip(entries) {
         out[..8].copy_from_slice(&entry.address.to_le_bytes());
         out[8..12].copy_from_slice(&entry.length.to_le_bytes());
         out[12..].copy_from_slice(&entry.stride.to_le_bytes());
@@ -500,6 +500,36 @@ fn encode_vertex_inputs<T>(inputs: &[VertexInput<'_>], use_elements: impl FnOnce
     use_elements(&elements)
 }
 
+/// The feature flags (`SFI0`) of a DXIL container, if it has them.
+fn feature_flags(container: &[u8]) -> Option<u64> {
+    let u32_at = |at: usize| container.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if container.get(..4)? != b"DXBC" {
+        return None;
+    }
+    (0..u32_at(28)? as usize).find_map(|i| {
+        let at = u32_at(32 + 4 * i)? as usize;
+        (container.get(at..at + 4)? == b"SFI0")
+            .then(|| container.get(at + 8..at + 16).map(|b| u64::from_le_bytes(b.try_into().unwrap())))
+            .flatten()
+    })
+}
+
+/// Why DXIL is kept from Metal Shader Converter, which would end the whole
+/// process on it (it aborts instead of returning an error), or `None`.
+///
+/// Doubles (`SFI0` bit 0): Apple GPUs have none, and MSC 4.0.3 aborts on a
+/// wave sum of them ("Fatal: Unhandled LLVM type for getMinMaxConstants";
+/// 6871d6e4…, 926c46ba…, a10179ab…, 5dc3b259…, 6f225b64… translated with
+/// doubles on). The Metal host translates without them
+/// (`victory_shader::emit::set_metal_host`): only a translation made with
+/// other settings (a stale cache) gets here.
+pub fn refused_before_conversion(dxil: &[u8]) -> Option<&'static str> {
+    if feature_flags(dxil).is_some_and(|f| f & 1 != 0) {
+        return Some("the shader uses doubles (MSC aborts the process on wave sums of them)");
+    }
+    None
+}
+
 fn convert_impl(
     dxil: &[u8],
     stage: Stage,
@@ -508,6 +538,9 @@ fn convert_impl(
     inputs: &[RawInput],
     geometry: bool,
 ) -> Result<(Converted, Vec<u8>, [u32; 4])> {
+    if let Some(why) = refused_before_conversion(dxil) {
+        return Err(Error(format!("Metal Shader Converter not asked: {why}")));
+    }
     let raw: Vec<RawParam> = params
         .iter()
         .map(|p| match *p {
@@ -617,6 +650,27 @@ impl Device {
             .ok_or_else(|| error_text(err, "newLibraryWithData"))
     }
 
+    /// A library from metallib bytes, shared: the same bytes give the same
+    /// library object (kept by BLAKE3 of the bytes). victorymetal keeps the
+    /// specialized functions of a geometry pipeline by library object, so
+    /// pipelines that share a vertex shader specialize its object function
+    /// once. Up to 4096 libraries are kept; then the set starts over.
+    pub fn library_shared(&self, metallib: &[u8]) -> Result<Object> {
+        type Kept = std::collections::HashMap<(sys::obj_handle_t, [u8; 32]), Object>;
+        static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+        let key = (self.handle(), *blake3::hash(metallib).as_bytes());
+        if let Some(lib) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|k| k.get(&key)) {
+            return Ok(lib.clone());
+        }
+        let lib = self.library(metallib)?;
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = kept.get_or_insert_with(Kept::new);
+        if kept.len() >= 4096 {
+            kept.clear();
+        }
+        Ok(kept.entry(key).or_insert(lib).clone())
+    }
+
     /// A compute pipeline from a translated compute shader, with the root
     /// signature `params` (and static samplers). Returns the pipeline and
     /// what the conversion says (threadgroup size, top-level layout).
@@ -655,12 +709,34 @@ mod tests {
     }
 
     #[test]
+    fn doubles_are_kept_from_the_converter() {
+        // A container with one part, SFI0 holding `flags`.
+        let container = |flags: u64| {
+            let mut c = b"DXBC".to_vec();
+            c.resize(28, 0);
+            c.extend(1u32.to_le_bytes());
+            c.extend(36u32.to_le_bytes());
+            c.extend(b"SFI0");
+            c.extend(8u32.to_le_bytes());
+            c.extend(flags.to_le_bytes());
+            c
+        };
+        assert_eq!(feature_flags(&container(0x4001)), Some(0x4001));
+        assert!(refused_before_conversion(&container(0x4001)).is_some());
+        assert!(refused_before_conversion(&container(0x4000)).is_none());
+        assert!(refused_before_conversion(b"not a container").is_none());
+        let mut cut = container(1);
+        cut.truncate(40);
+        assert!(refused_before_conversion(&cut).is_none());
+    }
+
+    #[test]
     fn bounds_policy_lists() {
         let a = b"shader a";
         let b = b"shader b";
         let ha = dxil_hash(a);
         assert_eq!(BoundsPolicy::parse_list("# nothing\n\nxyz\n"), BoundsPolicy::All);
-        let p = BoundsPolicy::parse_list(&format!("# verified\n{}  # by prefix\n", &ha[..20].to_uppercase()));
+        let p = BoundsPolicy::parse_list(&format!("# verified\n{}  # by prefix\n", ha[..20].to_uppercase()));
         assert!(!p.bounds_check(a));
         assert!(p.bounds_check(b));
         assert!(BoundsPolicy::All.bounds_check(a));
