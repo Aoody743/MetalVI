@@ -82,7 +82,7 @@ fn program_of(body: &[u32], wave64: bool) -> NativeProgram {
             user_data: 4,
             slot: 1,
         }],
-        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | u32::from(body == LDS_LOOP) << 15, threads: [64, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | u32::from(body == LDS_LOOP || body.starts_with(PAST_LDS)) << 15, threads: [64, 1, 1] }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     }
 }
@@ -228,6 +228,43 @@ fn a_raised_stop_word_ends_half_sync_waits() {
     eprintln!("REPRO stop word in half-sync waits: timeouts {} -> {}, GPU {:.3} ms -> {:.3} ms", waits.timeouts, stopped.timeouts, waits.ms, stopped.ms);
     assert_eq!(stopped.timeouts, 0, "stopped waits leave before the poll limit");
     assert!(stopped.ms < waits.ms / 4.0, "stopped {:.3} ms vs {:.3} ms", stopped.ms, waits.ms);
+}
+
+/// Each lane writes 63 past the program's 512 bytes of LDS (`ds_write_b32`
+/// at 512 + 4 * (lane & 15)): on the console a dropped write; on the host,
+/// without the bound, the dwords the half-wave sync counters and exchange
+/// slots live in (a1bf269d5b19f025's prefix sums of groups past the first).
+const PAST_LDS: &[u32] = &[
+    0x3614_008F, // v_and_b32 v10, 15, v0
+    0x3414_1482, // v_lshlrev_b32 v10, 2, v10
+    0x7E16_02BF, // v_mov_b32 v11, 63
+    0xD834_0200, 0x0000_0B0A, // ds_write_b32 v10, v11 offset:512
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+];
+
+/// Writes past the allocation are dropped, as on the console: the halves'
+/// sync counters and exchange slots keep their values, so the reduction
+/// after them gives the console's answer with no half-wave sync timeout.
+#[test]
+fn writes_past_the_lds_allocation_leave_the_half_sync_slots_alone() {
+    victory_metal::require_metal!();
+    let _pool = victory_metal::Pool::new();
+    victory_shader::emit::set_host_max_wave(32);
+    let mut body = PAST_LDS.to_vec();
+    body.extend_from_slice(BODY);
+    let shader = victory_shader::emit::translate_native(&program_of(&body, true)).expect("translate");
+    assert!(shader.root_uavs.contains(&victory_shader::emit::SLOT_DIAG), "no half_sync was emitted: {:?}", shader.root_uavs);
+    let backend = MetalBackend::new().unwrap();
+    for live in [10u32, 40, 64] {
+        let r = run(&backend, &shader, 64, 4, live);
+        let want = 64u32.saturating_sub(live);
+        eprintln!("REPRO past LDS live={live}: {:?}.. timeouts {} at {:?}, {:.3} ms", &r.out[..4], r.timeouts, r.sites, r.ms);
+        for (t, &got) in r.out.iter().enumerate() {
+            let expect = if (t as u32) < live { want } else { 0 };
+            assert_eq!(got, expect, "live {live}, lane {t}: {:?}", r.out);
+        }
+        assert_eq!(r.timeouts, 0, "live {live}: half-wave sync timed out at {:?}", r.sites);
+    }
 }
 
 #[test]
