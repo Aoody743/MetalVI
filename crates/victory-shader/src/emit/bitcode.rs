@@ -600,7 +600,52 @@ impl Module {
         live
     }
 
+    /// A join whose entries do not name its block's predecessors (one entry
+    /// an edge), if any. DXIL's validator rejects such a module ("PHI node
+    /// entries do not match predecessors") and Metal Shader Converter 4.0.3
+    /// crashed on one (a bus error in InstCombine's `visitPHINode`). Only
+    /// what `write` writes counts: blocks reached from the entry, and the
+    /// joins something reads ([`Self::live`]).
+    pub(crate) fn join_mismatch(&self) -> Option<String> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        let mut reached = vec![false; self.blocks.len()];
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        let mut work = vec![0usize];
+        reached[0] = true;
+        while let Some(b) = work.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+                if !reached[s] {
+                    reached[s] = true;
+                    work.push(s);
+                }
+            }
+        }
+        let live = self.live();
+        for (b, block) in self.blocks.iter().enumerate().filter(|&(b, _)| reached[b]) {
+            let mut want = preds[b].clone();
+            want.sort_unstable();
+            for &i in &block.phis {
+                let Op::Phi(incoming) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if !live[i as usize] {
+                    continue;
+                }
+                let mut have: Vec<usize> = incoming.iter().map(|&(_, q)| q).filter(|&q| reached[q]).collect();
+                have.sort_unstable();
+                if have != want {
+                    return Some(format!("the join {i} of block {b} has entries from {have:?}, its predecessors are {want:?}"));
+                }
+            }
+        }
+        None
+    }
+
     pub fn write(&self) -> Vec<u8> {
+        debug_assert_eq!(self.join_mismatch(), None);
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -1221,6 +1266,37 @@ mod tests {
             let live = m.live();
             assert_eq!(live, live_by_passes(&m), "{regs} regs x {stages} stages");
         }
+    }
+
+    /// A join that names a block which no longer branches to it (its
+    /// terminator moved on, as a sync loop inserted there moves it) is found.
+    #[test]
+    fn joins_name_their_predecessors() {
+        for (regs, stages) in [(1, 0), (3, 2), (5, 4)] {
+            assert_eq!(synthetic(regs, stages, regs).join_mismatch(), None, "{regs} x {stages}");
+        }
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let (entry, head, body) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(head));
+        let count = m.phi(head, i32t);
+        let one = m.i32(1);
+        let next = m.bin(head, Bin::Add, count, one);
+        let c = m.cmp(head, pred::IULT, next, one);
+        m.terminate(head, Term::CondBr(c, head, body));
+        let _ = m.bin(body, Bin::Add, next, one);
+        m.terminate(body, Term::Ret);
+        let zero = m.i32(0);
+        m.set_phi(count, vec![(zero, entry), (next, head)]);
+        assert_eq!(m.join_mismatch(), None);
+        // `entry`'s terminator moves to a block after it, the join is not told.
+        let after = m.new_block();
+        m.move_term(entry, after);
+        m.terminate(entry, Term::Br(after));
+        m.set_phi(count, vec![(zero, entry), (next, head)]);
+        assert!(m.join_mismatch().is_some_and(|e| e.contains(&format!("predecessors are [{head}, {after}]"))));
+        m.set_phi(count, vec![(zero, after), (next, head)]);
+        assert_eq!(m.join_mismatch(), None);
     }
 
     #[test]

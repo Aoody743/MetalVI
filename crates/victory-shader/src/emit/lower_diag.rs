@@ -4,6 +4,29 @@
 use super::*;
 
 impl Lower<'_> {
+    /// `block`'s terminator moved to `to` (`Module::move_term`): whatever
+    /// named `block` as a predecessor now names `to`. `move_term` sees only
+    /// the joins already filled; a loop counter's are filled last.
+    pub(super) fn moved(&mut self, block: usize, to: usize) {
+        for t in &mut self.tail {
+            if *t == Some(block) {
+                *t = Some(to);
+            }
+        }
+        for (_, incoming) in self.counters.values_mut() {
+            for (_, from) in incoming.iter_mut() {
+                if *from == block {
+                    *from = to;
+                }
+            }
+        }
+        for e in self.edges.values_mut() {
+            if *e == block {
+                *e = to;
+            }
+        }
+    }
+
     /// Adds 1 to each of `dwords` of the diagnostic counters (`shader.rs` `SLOT_DIAG`) in `block`.
     pub(super) fn diag_bump(&mut self, block: usize, dwords: &[u32]) {
         let uav = self.s.root_uav_handle(super::super::shader::SLOT_DIAG);
@@ -62,23 +85,7 @@ impl Lower<'_> {
         }
         self.s.m.terminate(bump, Term::Br(after));
         // whatever named the latch as a predecessor now names `after`
-        for t in &mut self.tail {
-            if *t == Some(latch) {
-                *t = Some(after);
-            }
-        }
-        for (_, incoming) in self.counters.values_mut() {
-            for (_, from) in incoming.iter_mut() {
-                if *from == latch {
-                    *from = after;
-                }
-            }
-        }
-        for e in self.edges.values_mut() {
-            if *e == latch {
-                *e = after;
-            }
-        }
+        self.moved(latch, after);
         self.cur = after;
     }
 
@@ -111,23 +118,7 @@ impl Lower<'_> {
         let stopped = self.s.m.cmp(check, pred::NE, word, zero);
         let abort = self.abort_block();
         self.s.m.terminate(check, Term::CondBr(stopped, abort, after));
-        for t in &mut self.tail {
-            if *t == Some(latch) {
-                *t = Some(after);
-            }
-        }
-        for (_, incoming) in self.counters.values_mut() {
-            for (_, from) in incoming.iter_mut() {
-                if *from == latch {
-                    *from = after;
-                }
-            }
-        }
-        for e in self.edges.values_mut() {
-            if *e == latch {
-                *e = after;
-            }
-        }
+        self.moved(latch, after);
         self.cur = after;
     }
 

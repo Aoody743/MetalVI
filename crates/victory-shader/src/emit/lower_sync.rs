@@ -127,11 +127,9 @@ impl Lower<'_> {
         self.s.m.set_phi(it_phi, it_in);
 
         self.s.op(spin_done, "barrier", Attr::NoDuplicate, void, 80, &[fence_mode]);
-        for t in &mut self.tail {
-            if *t == Some(at) {
-                *t = Some(spin_done);
-            }
-        }
+        // (a loop entered from `at` kept naming it: 926c46bab3b86bd6 and
+        // a10179ab7eda0dc3, which crashed Metal Shader Converter)
+        self.moved(at, spin_done);
         if self.cur == at {
             self.cur = spin_done;
         }
