@@ -537,7 +537,9 @@ pub(crate) fn builder_indirect_budget() -> Option<victory_metal::indirect::Recor
     static BUDGET: std::sync::OnceLock<Option<victory_metal::indirect::RecordBudget>> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         let groups = std::env::var("VICTORY_RT_INDIRECT_GROUPS").ok()?.trim().parse::<u32>().ok()?;
-        Some(victory_metal::indirect::RecordBudget { groups: groups.clamp(1, 1 << 20), ..victory_metal::indirect::record_budget() })
+        // Its own budget for every record (`VICTORY_METAL_INDIRECT_UNCUT` too).
+        let groups = groups.clamp(1, 1 << 20);
+        Some(victory_metal::indirect::RecordBudget { groups, uncut: groups, ..victory_metal::indirect::record_budget() })
     })
 }
 

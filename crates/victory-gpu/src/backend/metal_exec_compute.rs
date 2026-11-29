@@ -253,11 +253,11 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
         }
         if steps.is_empty() { Ok(()) } else { e.cb.compute(&steps) }
     });
-    // A record of more than one row may keep the row budget
-    // (`VICTORY_METAL_INDIRECT_ROWS`; the dispatch budget when off).
+    // A record not cut in segments keeps the uncut budget
+    // (`VICTORY_METAL_INDIRECT_UNCUT`; the dispatch budget when off).
     let per_record = builder_budget.map_or_else(|| {
         let b = victory_metal::indirect::record_budget();
-        b.rows.max(b.groups)
+        b.uncut.max(b.groups)
     }, |b| b.groups);
     let groups = u64::from(max).saturating_mul(u64::from(per_record)).saturating_mul(segments_of(&op));
     // Its command buffer holds it alone: its time is its own (learned as a
@@ -279,7 +279,7 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
                 if records != 0 {
                     static CLAMPED: AtomicU64 = AtomicU64::new(0);
                     let total = CLAMPED.fetch_add(u64::from(records), Ordering::Relaxed) + u64::from(records);
-                    tracing::warn!(records, total, %pipeline, segmented, rows = victory_metal::indirect::record_budget().rows,
+                    tracing::warn!(records, total, %pipeline, segmented, uncut = victory_metal::indirect::record_budget().uncut,
                         "Metal: indirect arguments clamped; not a correctness sample");
                     if builder {
                         crate::pipeline::builder_off("its indirect dispatch was clamped (VICTORY_METAL_INDIRECT_GROUPS)");
