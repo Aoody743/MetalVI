@@ -73,7 +73,73 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Fence>(this)
+    object::release_boxed_with::<Fence>(this, || destroyed(this))
+}
+
+/// The fence's last reference went (its memory is freed next): what
+/// remembers it by address forgets it first, so a fence made later at the
+/// same address starts fresh. Nothing that names it is left (a
+/// [`FenceRef`] would have kept it).
+fn destroyed(this: This) {
+    #[cfg(test)]
+    tests::destroyed(this);
+    #[cfg(windows)]
+    crate::backend::metal_exec::fence_destroyed(this);
+    let _ = this;
+}
+
+/// A counted reference to one of our fences: `AddRef` when made, `Release`
+/// when dropped. Whatever acts on a fence after the title's call returns (a
+/// queue's `Signal` or `Wait` on the execution timeline, a signal a waiting
+/// queue holds, a signal behind work sent to the card) holds one, so the
+/// fence (its memory, and its address as its identity) outlives it.
+// Its users are all Windows code (the backend, queues, the host).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct FenceRef(This);
+
+// SAFETY: the reference count is atomic, the value is atomic and the
+// waiters are behind a mutex; the reference keeps the object alive.
+unsafe impl Send for FenceRef {}
+// SAFETY: as above; every method takes `&self`.
+unsafe impl Sync for FenceRef {}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl FenceRef {
+    /// Takes a new reference to the fence at `this`.
+    ///
+    /// # Safety
+    ///
+    /// `this` is a fence made by [`create`] (a boxed [`Fence`], whose
+    /// `Release` is this module's), and the caller holds one of its
+    /// references for the whole call, so it is not destroyed meanwhile: the
+    /// title's argument during its call, or a `FenceRef` already held.
+    pub(crate) unsafe fn new(this: This) -> Self {
+        object::add_ref(this);
+        FenceRef(this)
+    }
+    /// The fence's address (the execution timeline's `FenceId`).
+    pub(crate) fn address(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        // SAFETY: one of our fences, alive: `self` holds a reference.
+        unsafe { FenceRef::new(self.0) }
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
+
+impl std::fmt::Debug for FenceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FenceRef({:#x})", self.address())
+    }
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
@@ -109,7 +175,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     waiters.push((value, event as usize));
     S_OK
 }
-/// Moves the fence to `value` and sets the events that waited for it.
+/// Moves the fence to `value` and sets the events that waited for it. The
+/// caller holds a reference for the whole call: the title may see the value
+/// (and release its own) before this returns.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -159,6 +227,146 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Destructions of the fences tests watch, from whatever thread drops
+    /// the last reference: (address, watch, value then). A live fence's
+    /// address names it alone, so a watch taken while it lives sees its
+    /// destruction and no other fence's.
+    static WATCHES: Mutex<(u64, Vec<(usize, u64, Option<u64>)>)> = Mutex::new((0, Vec::new()));
+
+    fn watches() -> std::sync::MutexGuard<'static, (u64, Vec<(usize, u64, Option<u64>)>)> {
+        WATCHES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn destroyed(this: This) {
+        // The memory is still there: the value is read through the fence.
+        let value = completed(this);
+        if let Some(w) = watches()
+            .1
+            .iter_mut()
+            .find(|w| w.0 == this as usize && w.2.is_none())
+        {
+            w.2 = Some(value);
+        }
+    }
+
+    /// A watch on the live fence `f` (the caller holds a reference).
+    pub(crate) struct Watch(u64);
+
+    pub(crate) fn watch(f: This) -> Watch {
+        let mut w = watches();
+        w.0 += 1;
+        let id = w.0;
+        w.1.push((f as usize, id, None));
+        Watch(id)
+    }
+
+    impl Watch {
+        /// The fence's value when it was destroyed, if it has been.
+        pub(crate) fn destroyed(&self) -> Option<u64> {
+            watches().1.iter().find(|w| w.1 == self.0).and_then(|w| w.2)
+        }
+    }
+
+    fn new_fence(initial: u64) -> (This, Watch) {
+        let mut f = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut f),
+            S_OK
+        );
+        (f, watch(f))
+    }
+
+    fn title_add_ref(f: This) -> u32 {
+        slot::<extern "system" fn(This) -> u32>(f, 0x08)(f)
+    }
+
+    fn title_release(f: This) -> u32 {
+        slot::<extern "system" fn(This) -> u32>(f, 0x10)(f)
+    }
+
+    // A reference moves to the encoder and completion threads.
+    const _: () = {
+        const fn send_sync<T: Send + Sync>() {}
+        send_sync::<FenceRef>();
+    };
+
+    /// `FenceRef` counts as a reference: the title's release is not the last
+    /// while one is held, and the last of them destroys the fence once.
+    #[test]
+    fn fence_refs_count_as_references() {
+        let (f, watched) = new_fence(0);
+        // SAFETY: a fence just made; the test holds its reference.
+        let kept = unsafe { FenceRef::new(f) };
+        assert_eq!(kept.address(), f as usize);
+        let again = kept.clone();
+        assert_eq!(title_add_ref(f), 4, "the title's, two kept, this one");
+        assert_eq!(title_release(f), 3);
+        drop(again);
+        assert_eq!(title_release(f), 1, "the title let go of its own");
+        assert_eq!(watched.destroyed(), None, "a kept reference holds it");
+        set(f, 7);
+        assert_eq!(completed(f), 7, "still usable through the kept reference");
+        drop(kept);
+        assert_eq!(
+            watched.destroyed(),
+            Some(7),
+            "destroyed by the last reference, before its memory went"
+        );
+    }
+
+    /// MVI-009 U1: the title sees the value (or its event) and releases its
+    /// only reference while the signal's `set` may still be running. A
+    /// queued signal holds a `FenceRef` for the whole of it, so the
+    /// title's release cannot free the fence underneath.
+    #[test]
+    fn title_release_after_completion_waits_for_the_signal() {
+        let (f, watched) = new_fence(0);
+        // SAFETY: as above.
+        let signal = unsafe { FenceRef::new(f) };
+        set(f, 1);
+        // The title polls, sees 1, releases.
+        assert_eq!(completed(f), 1);
+        assert_eq!(title_release(f), 1);
+        assert_eq!(watched.destroyed(), None);
+        // `set` would still be touching the fence here; then its op retires.
+        drop(signal);
+        assert_eq!(watched.destroyed(), Some(1));
+    }
+
+    /// The title releases first (a signal still queued): the fence lives
+    /// until the queued signal retires, and its hook sees the value.
+    #[test]
+    fn early_release_is_destroyed_when_the_queued_signal_retires() {
+        let (f, watched) = new_fence(3);
+        // SAFETY: as above.
+        let queued = unsafe { FenceRef::new(f) };
+        assert_eq!(title_release(f), 1);
+        assert_eq!(watched.destroyed(), None);
+        set(f, 4);
+        drop(queued);
+        assert_eq!(watched.destroyed(), Some(4));
+    }
+
+    /// The destroy hook runs once per fence, before the next fence can be
+    /// given its address: a fence made right after starts from its own
+    /// initial value (and the timeline, told first, from fresh state).
+    #[test]
+    fn destroy_runs_before_the_address_is_reused() {
+        let (a, a_watched) = new_fence(0);
+        set(a, 9);
+        assert_eq!(title_release(a), 0);
+        assert_eq!(a_watched.destroyed(), Some(9));
+        let (b, b_watched) = new_fence(0);
+        assert_eq!(
+            completed(b),
+            0,
+            "its own initial value, at a's address or not"
+        );
+        assert_eq!(b_watched.destroyed(), None, "a's destruction is not b's");
+        assert_eq!(title_release(b), 0);
+        assert_eq!(b_watched.destroyed(), Some(0));
+    }
 
     #[cfg(windows)]
     #[test]
