@@ -25,7 +25,7 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 The game boots, runs its menus, loads into the 3D world and plays the opening cutscene. **The 3D scene now draws and is lit**: the G-buffer is complete (streets, people, cars), and since 2026-11-29 the light volumes draw in full, so characters, grass, trees and buildings are lit. Exposure and bloom are still wrong: night street scenes drown in glow. It is **very slow: about 0.35 fps in 3D on an M1 Max** (Series X profile, new execution timeline and preparation path, stalls included), one frame every ~3 seconds, so the audio runs ahead of the picture. **It is not playable.**
 
-Why it is still slow: the GPU does about 1.2 s of work per 3D frame (the console target is 33 ms), and it is busy only about half the time because work waits on synchronization. Switching off the old D3D12-era machinery freed CPU and memory but did not change the frame time, and it turned the 2D screens before 3D green, so it is opt-in again (`VICTORY_METAL_HOST_DRAWS=0`). The next step is finding which passes cost the most GPU time, with per-pass timing on recorded frames.
+Why it is still slow: the GPU does about 1.2 s of work per 3D frame (the console target is 33 ms), and it is busy only about half the time because work waits on synchronization. Switching off the old D3D12-era machinery freed CPU and memory but did not change the frame time, so it stays opt-in (`VICTORY_METAL_HOST_DRAWS=0`). The next step is finding which passes cost the most GPU time, with per-pass timing on recorded frames.
 
 > ⚠️ **Safety:** experimental Metal paths have frozen whole Macs before (GPU work that ran for seconds; once a kernel panic). Runs now go through a supervisor with a GPU-time fuse, clamped indirect arguments, loop budgets and a hang watch, and none of the recent runs froze the machine. Still, **don't run the full game on a Mac that holds work you care about.**
 
@@ -44,7 +44,7 @@ Measured on an M1 Max (64 GB, macOS 15.7.9), Series X profile.
 | Mesh pipelines over Metal's 32 KiB output limit | ✅ 24 / 24 fit (output reordering, unread components trimmed, clip distances done in the pixel shader for the last one) |
 | Execution timeline (async queues, events, completion threads) | ✅ on by default since 2026-11-29 |
 | Independent preparation path (compute + draws) | ✅ validated in game, on by default since 2026-11-29: shadow mode finds 5 differences in 57,000 draws (timing races), the picture matches, the old preparation calls drop to zero |
-| Turning off the old D3D12-era machinery | 🔄 works, opt-in (`VICTORY_METAL_HOST_DRAWS=0`): draws go to Metal alone, D3D12 host copies, descriptor mirroring and write watch are skipped; as a default it turned the 2D screens before 3D (intro, loading) green, so the host prepare still does something those textures need |
+| Turning off the old D3D12-era machinery | 🔄 works, opt-in (`VICTORY_METAL_HOST_DRAWS=0`): draws go to Metal alone, D3D12 host copies, descriptor mirroring and write watch are skipped. The 2D screens before 3D no longer turn green (a texture's Metal copy is refilled for the draws that read it), but frames are not faster than the default yet |
 | Playable | ❌ not yet |
 
 ## Architecture
