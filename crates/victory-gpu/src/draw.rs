@@ -394,8 +394,9 @@ fn mesh_kept(pipeline: usize) -> bool {
 }
 
 /// Draws go to Metal alone, with no D3D12 host recording (stage O, O1):
-/// `VICTORY_METAL_HOST_DRAWS=0` with `VICTORY_METAL_PREP=on` and Metal
-/// draws on (opt-in: the 2D screens turned green without the host prepare). The independent binding layer builds them from the title's
+/// by default (since 2026-11-29) when `VICTORY_METAL_PREP` is on and Metal
+/// draws are on; `VICTORY_METAL_HOST_DRAWS=1` keeps host recording. The
+/// independent binding layer builds them from the title's
 /// state; the host prepare (descriptor tables, host shadow copies of vertex
 /// and index buffers, resource states) and the host draw are skipped. Off
 /// by default only where the layer is off: there Metal draws still need the record step.
@@ -403,14 +404,21 @@ fn mesh_kept(pipeline: usize) -> bool {
 pub(crate) fn metal_draws_alone() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Opt-in again (`0`): with Metal alone the 2D screens before 3D
-        // (intro, loading) turned all green (runs o1, o1c and every default
-        // run from 108d4b2 on); their textures depend on something the host
-        // prepare does. It also made frames no faster.
-        let on = std::env::var("VICTORY_METAL_HOST_DRAWS").as_deref() == Ok("0")
-            && crate::backend::metal::prep::mode() == crate::backend::metal::prep::Mode::On;
+        // Default again since 2026-11-29: the green 2D screens (runs o1,
+        // o1c) were textures the host prepare used to refill; Metal-alone
+        // draws now queue that check themselves (34f3606, cached per
+        // binding in ed00efc). In game (atex1/atex2): 2D screens right,
+        // 1161/1144 ms a frame vs 1165-1257 with host draws, no safety
+        // stops. `VICTORY_METAL_HOST_DRAWS=1` (any value but `0`) keeps the
+        // D3D12 host recording; unit tests keep it too.
+        let wanted = match std::env::var("VICTORY_METAL_HOST_DRAWS").as_deref() {
+            Ok("0") => true,
+            Ok(v) if !v.trim().is_empty() => false,
+            _ => !cfg!(test),
+        };
+        let on = wanted && crate::backend::metal::prep::mode() == crate::backend::metal::prep::Mode::On;
         if on {
-            tracing::warn!("VICTORY_METAL_HOST_DRAWS=0: draws go to Metal alone (no D3D12 host recording)");
+            tracing::warn!("Metal-alone draws: no D3D12 host recording (VICTORY_METAL_HOST_DRAWS=1 brings it back)");
         }
         on
     }) && crate::backend::metal_draw::draws_on()
