@@ -1142,4 +1142,102 @@ mod tests {
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
     }
+
+    /// DXGI classes: element bytes, block texels, and whether the format
+    /// keeps a separate stencil plane.
+    #[test]
+    fn format_buckets_match_dxgi_classes() {
+        let f = format(70).unwrap(); // BC1
+        assert_eq!((f.bytes, f.block, f.stencil), (8, 4, false));
+        let f = format(76).unwrap(); // BC3
+        assert_eq!((f.bytes, f.block, f.stencil), (16, 4, false));
+        let f = format(79).unwrap(); // BC4
+        assert_eq!((f.bytes, f.block, f.stencil), (8, 4, false));
+        let f = format(82).unwrap(); // BC5
+        assert_eq!((f.bytes, f.block, f.stencil), (16, 4, false));
+        let f = format(28).unwrap(); // R8G8B8A8
+        assert_eq!((f.bytes, f.block, f.stencil), (4, 1, false));
+        let f = format(10).unwrap(); // R16G16B16A16
+        assert_eq!((f.bytes, f.block, f.stencil), (8, 1, false));
+        let f = format(1).unwrap(); // R32G32B32A32
+        assert_eq!((f.bytes, f.block, f.stencil), (16, 1, false));
+        let f = format(61).unwrap(); // R8_UNORM
+        assert_eq!((f.bytes, f.block, f.stencil), (1, 1, false));
+        // Depth/stencil formats keep a second stencil plane.
+        assert!(format(20).unwrap().stencil);
+        assert!(format(45).unwrap().stencil);
+        // Unknown, 12-byte, 1-bit and packed video formats have no layout here.
+        for dxgi in [0, 6, 66, 68, 121] {
+            assert!(format(dxgi).is_none(), "{dxgi}");
+        }
+    }
+
+    /// Swizzle block size in bytes; modes GFX10 does not have report `None`,
+    /// and the pipe/bank XOR modes are flagged.
+    #[test]
+    fn swizzle_block_log2_maps_known_modes() {
+        assert_eq!(Swizzle::LINEAR.block_log2(), Some(0));
+        assert_eq!(Swizzle::SW_256B_S.block_log2(), Some(8));
+        assert_eq!(Swizzle::SW_4KB_S.block_log2(), Some(12));
+        assert_eq!(Swizzle::SW_64KB_D.block_log2(), Some(16));
+        assert_eq!(Swizzle(3).block_log2(), None);
+        assert!(!Swizzle::LINEAR.xor());
+        assert!(Swizzle::SW_64KB_S_T.xor());
+    }
+
+    /// Tiny and non-power-of-two chains keep whole mips, stay inside their
+    /// block cover, and tile back to the same rows.
+    #[test]
+    fn tiny_and_non_power_of_two_layouts_round_trip() {
+        let cases = [
+            desc(1, 1, 1, 4, Swizzle::LINEAR),
+            desc(3, 5, 3, 1, Swizzle::LINEAR),
+            desc(5, 3, 3, 4, Swizzle::SW_256B_S),
+            desc(13, 11, 4, 2, Swizzle::SW_4KB_S),
+            Desc {
+                block: 4,
+                ..desc(7, 5, 3, 16, Swizzle::SW_64KB_D)
+            },
+        ];
+        for d in cases {
+            let l = Layout::new(&d).unwrap();
+            assert!(l.size > 0, "{d:?}");
+            let mut seen = vec![false; l.size as usize];
+            let mut tiled = vec![0u8; l.size as usize];
+            for m in 0..l.mips.len() {
+                let mm = l.mips[m];
+                assert!(mm.width >= 1 && mm.height >= 1, "{d:?} mip {m}");
+                assert!(mm.pitch >= mm.width && mm.rows >= mm.height, "{d:?} mip {m}");
+                let n = d.element_bytes as usize;
+                let active = mm.width as usize * n;
+                let row = active + 7;
+                let plane = row * mm.height as usize + 5;
+                let linear: Vec<u8> = (0..plane * mm.depth as usize)
+                    .map(|i| (i * 31 + m) as u8)
+                    .collect();
+                l.tile(&mut tiled, m as u32, 0, &linear, row, plane)
+                    .unwrap();
+                let mut back = vec![0xcc; linear.len()];
+                l.detile(&tiled, m as u32, 0, &mut back, row, plane)
+                    .unwrap();
+                for z in 0..mm.depth {
+                    let base = z as usize * plane;
+                    for y in 0..mm.height {
+                        let st = base + y as usize * row;
+                        assert_eq!(
+                            back[st..st + active],
+                            linear[st..st + active],
+                            "{d:?} mip {m}"
+                        );
+                        for x in 0..mm.width {
+                            let at = l.offset(m as u32, x, y, 0).unwrap() as usize;
+                            assert!(at + n <= seen.len(), "{d:?} mip {m} ({x},{y})");
+                            assert!(!seen[at], "dup {d:?} mip {m} ({x},{y})");
+                            seen[at] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
