@@ -360,6 +360,8 @@ pub use clip_discard::{last_clip_alias, set_mesh_drop_clip, set_pixel_clip_input
 mod lds_start_impl;
 #[cfg(test)]
 pub(super) use lds_start_impl::{TEST_LDS_START, lds_start};
+#[path = "lower_group.rs"]
+mod group;
 #[path = "lower_diag.rs"]
 mod diag;
 #[path = "tail_lanes.rs"]
@@ -2717,31 +2719,6 @@ impl<'a> Lower<'a> {
     }
 
     /// A component of a compute thread or group id, read in the entry block.
-    /// Whether the program is a compute program that reads its group's
-    /// number in x, with room for a dword of the host's among its user data
-    /// (the host's root signature holds 64 dwords, views included): x then
-    /// counts from the host's first group, so a dispatch can come in parts
-    /// along x.
-    ///
-    /// Programs that also read y or z get it too (since 2026-11-29): the
-    /// host cuts only one-row records (y = z = 1) along x, where y and z
-    /// are 0 in every part, and gives other records whole to the first part
-    /// (base 0). Before, `CS_RayMiss` / `CS_ScreenProbe_RayMiss` and six
-    /// more (they read gid.y) had no base, could not be cut, and ran 32 of
-    /// their 940 / 3,705 groups: the sky's share of GI and reflections was
-    /// written for 1-3% of the rays (CHAR-HANDOFF).
-    fn one_dimensional(&self) -> bool {
-        const MOST: u32 = 20;
-        let reads = |c| self.x.io.inputs.iter().any(|i| i.1 == Input::GroupId(c));
-        let words = self.x.native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
-        let x_only = !reads(1) && !reads(2);
-        matches!(self.x.native.io, StageIo::Cs(_))
-            && reads(0)
-            && (x_only || super::group_base_2d())
-            && words <= MOST
-            && !crate::spill::is_spilled(self.x.native)
-    }
-
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
