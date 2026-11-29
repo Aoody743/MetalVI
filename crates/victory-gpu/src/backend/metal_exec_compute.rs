@@ -174,7 +174,7 @@ fn observer(ops: Vec<Arc<MetalOp>>) -> Box<dyn FnOnce(u64) + Send> {
         // CS_CollectTriangles_Meshlets runaways were never attributed). With
         // two queues completing at once, a count may land on the other
         // queue's segment.
-        super::metal::diag::report("timeline", 0, || describe_ops(&ops.0));
+        crate::backend::metal::diag::report("timeline", 0, || describe_ops(&ops.0));
     })
 }
 
