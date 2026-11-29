@@ -167,6 +167,14 @@ fn observer(ops: Vec<Arc<MetalOp>>) -> Box<dyn FnOnce(u64) + Send> {
     Box::new(move |ns| {
         let ops = ops;
         work::observe(&ops.0, ns);
+        // What its shaders counted (half-wave sync timeouts, loop budget
+        // cuts with the loop's header), named by its ops: before, only the
+        // old path's command buffers read the counters, so a timeline
+        // dispatch's showed up under whichever came next (2026-11-30: the
+        // CS_CollectTriangles_Meshlets runaways were never attributed). With
+        // two queues completing at once, a count may land on the other
+        // queue's segment.
+        super::metal::diag::report("timeline", 0, || describe_ops(&ops.0));
     })
 }
 
