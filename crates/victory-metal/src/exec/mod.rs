@@ -877,12 +877,20 @@ impl Inner {
             (self.hooks.completed)(q, start, end);
             if cb_trace() {
                 let t0 = trace_epoch();
+                // What the command buffer held (M4: GPU time by program).
+                let describes: Vec<Describe> = lock(&self.flying)
+                    .iter()
+                    .find(|f| f.0 == q && f.1 == flight.seq)
+                    .map(|f| f.3.clone())
+                    .unwrap_or_default();
+                let what: Vec<String> = describes.iter().map(|d| d()).collect();
                 eprintln!(
-                    "CBTRACE q={q} seq={} label={} gpu_start_us={} gpu_end_us={} commit_ms={:.3} done_ms={:.3} est_us={} writes={} segs={} chain={}",
+                    "CBTRACE q={q} seq={} label={} gpu_start_us={} gpu_end_us={} commit_ms={:.3} done_ms={:.3} est_us={} writes={} segs={} chain={} what={}",
                     flight.seq, flight.label, start / 1000, end / 1000,
                     flight.committed.saturating_duration_since(t0).as_secs_f64() * 1e3,
                     Instant::now().saturating_duration_since(t0).as_secs_f64() * 1e3,
-                    flight.estimate_ns / 1000, flight.has_writes, flight.done.len(), flight.chain
+                    flight.estimate_ns / 1000, flight.has_writes, flight.done.len(), flight.chain,
+                    what.join(" | ").replace('\n', " ")
                 );
             }
             {
