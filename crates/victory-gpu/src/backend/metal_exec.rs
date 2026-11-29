@@ -112,6 +112,17 @@ fn timeline() -> Option<&'static Timeline> {
                             "Metal: a segment held at a wait on the CPU too long ran with the wait not met (VICTORY_METAL_HELD_FORCE_MS)");
                     }
                 }),
+                // A present's drain ran a segment with waits not met (and
+                // not on the GPU): what and which (the first ones, then
+                // powers of two).
+                forced_unmet: Box::new(|what| {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 32 || n.is_power_of_two() {
+                        tracing::warn!(n, frame = crate::frame::current(), timeline = %what,
+                            "Metal: a present ran a segment with waits not met (forced; VICTORY_METAL_FORCE_WAITS=0 drops GPU waits too)");
+                    }
+                }),
             };
             cfg.max_segments_per_cb = segments_per_cb();
             match Timeline::new(m.device.clone(), cfg, hooks) {

@@ -178,6 +178,13 @@ pub struct Config {
     /// says so. `VICTORY_METAL_HELD_FORCE_MS` is an opt-in diagnostic;
     /// the default (0) preserves the wait.
     pub held_force_ms: u64,
+    /// A forced segment (present drain) keeps the waits that can be GPU
+    /// waits (their signal is committed) and drops only those not met and
+    /// not committed. Before, it dropped every wait, so forced work did not
+    /// even wait for producers already on the GPU (track B: the
+    /// CS_CollectTriangles_Meshlets runaways read a count the forced path
+    /// may read early). `VICTORY_METAL_FORCE_WAITS=0`: the old way.
+    pub force_keeps_gpu_waits: bool,
 }
 
 /// `VICTORY_METAL_FENCE_CHAIN`: `all` (or `1`) turns
@@ -209,6 +216,7 @@ impl Default for Config {
             fence_chain_all: false,
             faults: Faults::default(),
             held_force_ms: 0,
+            force_keeps_gpu_waits: true,
         }
     }
 }
@@ -235,6 +243,7 @@ impl Config {
             hang_ms: env_u64("VICTORY_METAL_HANG_MS", 2000).max(1),
             encoder_stall_ms: env_u64("VICTORY_METAL_ENCODER_STALL_MS", 60_000).max(1),
             held_force_ms: env_u64("VICTORY_METAL_HELD_FORCE_MS", d.held_force_ms),
+            force_keeps_gpu_waits: std::env::var("VICTORY_METAL_FORCE_WAITS").as_deref() != Ok("0"),
             max_segments_per_cb: if per_cb == 0 { usize::MAX } else { per_cb as usize },
             ..d
         }
@@ -267,6 +276,10 @@ pub struct Hooks {
     /// A segment held at a wait on the CPU for [`Config::held_force_ms`] was
     /// run with the wait not met: what it waited for.
     pub held_forced: Box<dyn Fn(&str) + Send + Sync>,
+    /// A forced segment (a present's drain) ran with waits not met and not
+    /// on the GPU: what it holds and what it waited for. GPU waits whose
+    /// signal is committed are kept ([`Config::force_keeps_gpu_waits`]).
+    pub forced_unmet: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -278,6 +291,7 @@ impl Default for Hooks {
             prepare: Box::new(|| true),
             completed: Box::new(|_, _, _| {}),
             held_forced: Box::new(|_| {}),
+            forced_unmet: Box::new(|_| {}),
         }
     }
 }
@@ -1616,12 +1630,18 @@ impl Encoder {
     }
 
     /// The waits' state; in sync mode only waits met on the CPU pass.
+    /// A forced segment (a present's drain) runs now: it keeps the waits
+    /// that can be GPU waits ([`Config::force_keeps_gpu_waits`]; host work
+    /// keeps none) and drops those not met, which [`Hooks::forced_unmet`]
+    /// is told about.
     fn ready(&self, s: &Segment) -> Ready {
-        if s.forced {
+        let keep = s.forced && self.inner.cfg.force_keeps_gpu_waits && !matches!(s.work, Work::Host(_));
+        if s.forced && !keep {
             return Ready::Now(Vec::new());
         }
         let sync = self.inner.cfg.sync;
         let mut gpu = Vec::new();
+        let mut unmet: Vec<String> = Vec::new();
         for w in &s.waits {
             match w {
                 Wait::Fence { fence, value } => {
@@ -1632,11 +1652,14 @@ impl Encoder {
                             return Ready::Held;
                         }
                     };
-                    if event.signaled_value() >= *value {
+                    let signaled = event.signaled_value();
+                    if signaled >= *value {
                         continue;
                     }
                     if !sync && enqueued >= *value {
                         gpu.push((event, *value, false));
+                    } else if s.forced {
+                        unmet.push(format!("fence {fence:#x} >= {value} (signaled {signaled}, enqueued {enqueued})"));
                     } else {
                         return Ready::Held;
                     }
@@ -1654,11 +1677,20 @@ impl Encoder {
                     };
                     if !sync && *ge && rising && enqueued >= *value {
                         gpu.push((event, *value, true));
+                    } else if s.forced {
+                        unmet.push(format!(
+                            "memory {tag:#x} {} {value} (enqueued {enqueued}, rising {rising})",
+                            if *ge { ">=" } else { "==" }
+                        ));
                     } else {
                         return Ready::Held;
                     }
                 }
             }
+        }
+        if !unmet.is_empty() {
+            let what = s.describe.as_ref().map_or_else(|| s.label.to_string(), |d| format!("{}: {}", s.label, d()));
+            (self.inner.hooks.forced_unmet)(&format!("{what}; waits not met: {}", unmet.join(", ")));
         }
         Ready::Now(gpu)
     }
