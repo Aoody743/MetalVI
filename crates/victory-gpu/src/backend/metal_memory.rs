@@ -24,8 +24,18 @@ use victory_metal::Buffer;
 use victory_metal::ir::DescriptorEntry;
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
 
-/// Views that can be numbered (the run of heap slots is one longer).
-pub(crate) const COPIES: u32 = 1024;
+/// Views that can be numbered (the run of heap slots is one longer):
+/// `VICTORY_METAL_MEMORY_VIEWS` (default 1024, 1024..=16384, read once: every
+/// view heap is sized with it). The ray-tracing structure builder used all
+/// 1024 within its first frames in game (11-29 run rtA) and was turned off.
+pub(crate) fn copies() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| parse_copies(std::env::var("VICTORY_METAL_MEMORY_VIEWS").ok().as_deref()))
+}
+
+fn parse_copies(v: Option<&str>) -> u32 {
+    v.and_then(|v| v.trim().parse::<u32>().ok()).map_or(1024, |n| n.clamp(1024, 16384))
+}
 /// A window named around an address (as `crate::memory`).
 const WINDOW: u64 = 4 << 20;
 /// A directory page.
@@ -192,9 +202,9 @@ impl MetalBackend {
         if unsafe { st.directory.1.add(2 * page as usize).read() } != 0 {
             return;
         }
-        if st.views.len() as u32 >= COPIES {
+        if st.views.len() as u32 >= copies() {
             static FULL: std::sync::Once = std::sync::Once::new();
-            FULL.call_once(|| tracing::warn!(COPIES, "Metal: title memory by address: every view number is taken; further pages read 0"));
+            FULL.call_once(|| tracing::warn!(copies = copies(), "Metal: title memory by address: every view number is taken; further pages read 0"));
             // The structure builder's stages would store into pages that
             // drop the stores from here on: none runs any more.
             crate::pipeline::builder_off("title memory by address has no view numbers left");
@@ -230,5 +240,17 @@ impl MetalBackend {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod copies_tests {
+    #[test]
+    fn view_count_switch_parses_and_clamps() {
+        assert_eq!(super::parse_copies(None), 1024);
+        assert_eq!(super::parse_copies(Some("4096")), 4096);
+        assert_eq!(super::parse_copies(Some("10")), 1024);
+        assert_eq!(super::parse_copies(Some("99999")), 16384);
+        assert_eq!(super::parse_copies(Some("many")), 1024);
     }
 }

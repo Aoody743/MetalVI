@@ -169,11 +169,44 @@ Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the con
 | `VICTORY_METAL_PREP=off` / `shadow` | Old preparation path / compare the new one with it (`on` by default) |
 | `VICTORY_METAL_ARCHIVE=1` | Keep compiled pipelines in a Metal binary archive between runs |
 | `VICTORY_METAL_FUSE_MS=<ms>` | Stop GPU submission when a command buffer takes longer (safety) |
+| `VICTORY_METAL_AUTO_BUDGET=1` | Opt in to device-aware caps for title-memory wrappers |
+| `VICTORY_METAL_PREWIRE_CAP_MB=<MiB>` | Override the cap for whole persistent sections wired ahead of use |
+| `VICTORY_METAL_SPAN_CAP_MB=<MiB>` | Override the cap for on-demand title-memory spans |
+| `VICTORY_METAL_PREWIRE_SECTIONS=0` | Disable whole-section prewiring |
 | `VICTORY_DISPLAY_MODE=1920x1080` | Output resolution |
 | `VICTORY_PATCH_MASKED=none` | Keep the masked stores as they are (not recommended under Rosetta) |
 | `VICTORY_NO_HANG_WATCHDOG=1` | Turn off the game's hang watchdog |
 
 All ~190 switches: [docs/switches.md](docs/switches.md).
+
+### Metal title-memory budgets
+
+The default caps are 32 GiB for prewiring and 6 GiB for on-demand spans.
+With `VICTORY_METAL_AUTO_BUDGET=1`, the backend uses half of Metal's reported
+`recommendedMaxWorkingSetSize`, less the `currentAllocatedSize` sampled before
+title-memory wrappers are created at startup, floored at zero. Half of the resulting
+allowance goes to on-demand spans (up to 6 GiB). The rest goes to whole-section
+prewiring (up to 32 GiB). If the allocation query is unavailable, the startup
+deduction is zero. If the recommendation is unavailable or zero, the automatic
+caps are 0 MiB for prewiring and up to 512 MiB for spans.
+
+The overrides accept unsigned integers in MiB (1 MiB = 1,048,576 bytes) and are
+read once at startup. Zero disables new wrappers of that kind. Unset, invalid
+and overflowing values use the selected policy's default. With automatic sizing,
+a valid override reserves its full amount before the other cap is calculated.
+Two valid overrides can exceed the automatic allowance.
+`VICTORY_METAL_PREWIRE_SECTIONS=0` takes precedence over the prewire override
+and makes the full automatic allowance available to on-demand spans up to 6 GiB.
+
+On-demand requests covered by a resident wrapper reuse it. The span cap covers
+new on-demand wrappers, including those over mirrors. Distinct overlapping
+wrappers are charged by their lengths, so the caps can overestimate unique
+physical pages. The recommendation is a performance estimate with no allocation
+guarantee. Other Metal resources and unified-memory use can grow after startup.
+[Apple Metal device memory properties](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize)
+
+Sections skipped at the prewire cap can use on-demand spans. A new span that
+exceeds its cap is refused, which can cause missing resources or dropped draws.
 
 ### Keyboard controls
 | Input | Action |

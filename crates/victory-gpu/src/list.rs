@@ -656,6 +656,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     // A wait recorded and never submitted goes with the recording.
+    #[cfg(windows)]
     VALUE_WAITS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2015,6 +2016,7 @@ pub(crate) fn take_counts() -> (u64, u64) {
 
 /// A GPU wait for a memory value: the list's commands after it run when
 /// the 32 or 64 bits at `address` compare as asked with `reference`.
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
@@ -2023,6 +2025,7 @@ pub(crate) struct ValueWait {
     wide: bool,
 }
 
+#[cfg(any(windows, test))]
 impl ValueWait {
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
@@ -2041,11 +2044,12 @@ impl ValueWait {
     /// 36-49: "between its submissions ... kernel"; 47 of 110 looks at
     /// that thread in run 49 found it in this question).
     /// `VICTORY_WAIT_ASK=1` asks first, as before.
+    #[cfg(windows)]
     pub(crate) fn met(&self) -> bool {
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let met = self.holds();
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
             add(C::WaitChecks, 1);
@@ -2054,6 +2058,7 @@ impl ValueWait {
         met
     }
 
+    #[cfg(windows)]
     fn holds(&self) -> bool {
         let bytes = if self.wide { 8 } else { 4 };
         if self.address == 0 {
@@ -2110,6 +2115,7 @@ impl ValueWait {
 }
 
 /// The waits lists recorded since their last reset, by list.
+#[cfg(windows)]
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
 
 /// The waits of the submitted `lists` that are not met yet (taken from
@@ -2120,6 +2126,7 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 /// buffer and nothing was lit).
 /// shortcut: a wait holds its whole list (and submission) back, not only
 /// the commands after it.
+#[cfg(windows)]
 pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut unmet = Vec::new();
@@ -2155,43 +2162,46 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
     #[cfg(windows)]
-    metal_ordered(this);
-    let wait = ValueWait {
-        address,
-        comparison,
-        reference,
-        wide,
-    };
-    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
-        tracing::info!(
-            address = format_args!("{address:#x}"),
+    {
+        metal_ordered(this);
+        let wait = ValueWait {
+            address,
             comparison,
             reference,
             wide,
-            met = wait.met(),
-            "a list waits for a memory value"
-        );
+        };
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+            tracing::info!(
+                address = format_args!("{address:#x}"),
+                comparison,
+                reference,
+                wide,
+                met = wait.met(),
+                "a list waits for a memory value"
+            );
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(host) = host_list(this) {
+            crate::capture::op(std::ptr::from_ref(host) as usize, || {
+                format!(
+                    "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                    wait.met()
+                )
+            });
+        }
+        // The list is cut here, and the wait stands before what follows.
+        if crate::queue::cuts() {
+            cut(this, wait);
+            return;
+        }
+        VALUE_WAITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((this as usize, wait));
     }
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(host) = host_list(this) {
-        crate::capture::op(std::ptr::from_ref(host) as usize, || {
-            format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
-                wait.met()
-            )
-        });
-    }
-    // The list is cut here, and the wait stands before what follows.
-    #[cfg(windows)]
-    if crate::queue::cuts() {
-        cut(this, wait);
-        return;
-    }
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((this as usize, wait));
+    #[cfg(not(windows))]
+    let _ = (this, address, comparison, reference, wide);
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
     wait_for(this, address, comparison, reference, false);
@@ -2488,5 +2498,90 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[test]
+    fn value_wait_comparisons_respect_width_and_comparison_codes() {
+        let make = |comparison: u32, reference: u64, wide: bool| ValueWait {
+            address: 0x1000,
+            comparison,
+            reference,
+            wide,
+        };
+        let eq32 = make(3, 0xDEAD_0000_0000_0005, false);
+        assert_eq!(eq32.address, 0x1000);
+        // 32-bit waits mask off the upper 32 bits of both value and reference.
+        assert!(eq32.holds_for(0xBEEF_0000_0000_0005));
+        assert!(!eq32.holds_for(0xDEAD_0000_0000_0006));
+
+        // 64-bit waits compare the full 64-bit values.
+        let eq64 = make(3, 0x0000_0001_0000_0005, true);
+        assert!(eq64.holds_for(0x0000_0001_0000_0005));
+        assert!(!eq64.holds_for(0x0000_0002_0000_0005));
+        assert!(make(5, 0x0000_0001_FFFF_FFFF, true).holds_for(0x0000_0002_0000_0000));
+
+        // D3D12 comparison codes 1..=8 (never .. always) and unknown codes.
+        let cases = [
+            (1, [false, false, false]), // never
+            (2, [true, false, false]),  // less
+            (3, [false, true, false]),  // equal
+            (4, [true, true, false]),   // less or equal
+            (5, [false, false, true]),  // greater
+            (6, [true, false, true]),   // not equal
+            (7, [false, true, true]),   // greater or equal
+            (8, [true, true, true]),    // always
+            (0, [true, true, true]),    // unknown counts as met
+            (9, [true, true, true]),    // unknown counts as met
+        ];
+        for (comparison, [lt, eq, gt]) in cases {
+            let w = make(comparison, 10, false);
+            assert_eq!(w.holds_for(9), lt, "code {comparison} lt");
+            assert_eq!(w.holds_for(10), eq, "code {comparison} eq");
+            assert_eq!(w.holds_for(11), gt, "code {comparison} gt");
+        }
+    }
+
+    #[test]
+    fn wait_value_vtable_slots_are_wired_in_both_list_tables() {
+        let (old, new) = (list_table(false), list_table(true));
+        assert_eq!(old[71], wait_value as *const ());
+        assert_eq!(old[72], wait_value64 as *const ());
+        assert_eq!(new[73], wait_value as *const ());
+        assert_eq!(new[74], wait_value64 as *const ());
+        assert_eq!(LIST_FUNCTIONS.0[71], wait_value as *const ());
+        assert_eq!(LIST_FUNCTIONS.0[72], wait_value64 as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[73], wait_value as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[74], wait_value64 as *const ());
+
+        // On Windows, `create_list` initializes a host GPU list via `crate::host::host()`,
+        // so only exercise the no-op non-Windows list path through `create_list`.
+        #[cfg(not(windows))]
+        {
+            let null = std::ptr::null();
+            let mut allocator = null;
+            assert_eq!(
+                create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+                S_OK
+            );
+            let mut list = null;
+            assert_eq!(
+                create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+                S_OK
+            );
+            // SAFETY: `list` is ours; its first field is its vtable pointer.
+            let table = unsafe { *list.cast::<*const *const ()>() };
+            let (slot32, slot64) = if table == NEWER_LIST_FUNCTIONS.0.as_ptr() {
+                (73 * 8, 74 * 8)
+            } else {
+                (71 * 8, 72 * 8)
+            };
+            type WaitFn = extern "system" fn(This, u64, u32, u64);
+            slot::<WaitFn>(list, slot32)(list, 0, 7, 1);
+            slot::<WaitFn>(list, slot64)(list, 0, 7, 1);
+            assert_eq!(reset(list, allocator, null), S_OK);
+            let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+            assert_eq!(release(list), 0);
+            assert_eq!(release(allocator), 0);
+        }
     }
 }

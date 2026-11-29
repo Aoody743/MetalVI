@@ -683,15 +683,16 @@ pub(crate) fn remapped(at: u64, len: u64) {
     }
     let mut q = lock(&REMAPS);
     if let Some(last) = q.last_mut()
-        && last.0 + last.1 == at
+        && last.0.checked_add(last.1) == Some(at)
     {
-        last.1 += len;
+        last.1 = last.1.saturating_add(len);
     } else if q.len() < 4096 {
         q.push((at, len));
     } else {
         // Too many to keep apart: one covering range.
         let lo = q.iter().map(|r| r.0).min().unwrap_or(at).min(at);
-        let hi = q.iter().map(|r| r.0 + r.1).max().unwrap_or(at + len).max(at + len);
+        let end = at.saturating_add(len);
+        let hi = q.iter().map(|r| r.0.saturating_add(r.1)).max().unwrap_or(end).max(end);
         q.clear();
         q.push((lo, hi - lo));
     }
@@ -1412,7 +1413,7 @@ fn read_raw(gpu: &MetalHeap, index: u32) -> Option<DescriptorEntry> {
 
 /// The record step's run of memory views after view heap `heap` against ours.
 fn compare_run(m: &MetalBackend, heap: usize, base: u32, name: &str) {
-    for k in 0..=super::memory::COPIES {
+    for k in 0..=super::memory::copies() {
         let index = base + k;
         let old = lock(&m.heaps).get(&heap).and_then(|h| read_raw(h, index));
         let ours = with(|p| read_raw(p.heaps.get(&heap)?.gpu.as_ref()?, index));
