@@ -865,6 +865,57 @@ fn record_budget_defaults_and_bounds() {
     assert_eq!((b.groups, b.inputs), (32, 1));
 }
 
+/// `VICTORY_METAL_INDIRECT_ROWS`: off by default (the dispatch budget),
+/// `on` the segments' total, a number within the ABI, never below `groups`.
+#[test]
+fn row_budget_parses() {
+    let get = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned());
+    assert_eq!(RecordBudget::parse(|_| None).rows, GROUPS_PER_RECORD);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_ROWS", "off")])).rows, GROUPS_PER_RECORD);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_ROWS", "on")])).rows, ROW_GROUPS_PER_RECORD);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_ROWS", "1")])).rows, ROW_GROUPS_PER_RECORD);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_ROWS", "5000")])).rows, 5000);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_ROWS", "99999999")])).rows, 1 << 20);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_ROWS", "x")])).rows, GROUPS_PER_RECORD);
+    let b = RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_ROWS", "16"), ("VICTORY_METAL_INDIRECT_GROUPS", "64")]));
+    assert_eq!((b.groups, b.rows), (64, 64));
+    assert_eq!(ROW_GROUPS_PER_RECORD, DispatchSegments::DEFAULT.segments * DispatchSegments::DEFAULT.groups);
+}
+
+/// The row budget: a record of more than one row keeps up to `rows`
+/// groups (whole, not cut), one-row records keep the dispatch budget, and
+/// records past the ABI bounds still go (CHAR-1: the two-dimensional
+/// ray-miss and resolve programs kept 32 groups of a 2560x1440 screen).
+#[test]
+fn row_budget_keeps_multi_row_records_whole() {
+    crate::require_metal!();
+    let _pool = Pool::new();
+    let device = Device::first().unwrap();
+    let queue = device.new_queue(1).unwrap();
+    let budget = RecordBudget { rows: ROW_GROUPS_PER_RECORD, ..RecordBudget::DEFAULT };
+    let translator = IndirectTranslator::with_budget(&device, budget).unwrap();
+    let counter = ClampCounter::new(&device).unwrap();
+    // 80 x 45 (a screen of 32-pixel tiles): whole. 1000 x 1: one row, the
+    // dispatch budget. 400 x 400: over the row budget, cut along y. 70000
+    // x 2: cut to the budget (70,000 x 1), then to 65,535 an axis.
+    let src = Shared::new(&device, &[80u32, 45, 1, 1000, 1, 1, 400, 400, 1, 70_000, 2, 1]);
+    let out = Shared::new(&device, &[u32::MAX; 4 * 5]);
+    let cb = queue.command_buffer().unwrap();
+    let source = IndirectSource { dispatch_segments: None, kind: IndirectKind::Dispatch, records: (&src.0, 0), stride: 12, max_count: 4, count: None };
+    let batch = translator.encode_bounded(&device, &cb, &source, &counter).unwrap().unwrap();
+    let mut blit = cb.blit_encoder().unwrap();
+    blit.copy_buffer(&batch.output, 0, &out.0, 0, 4 * RECORD_BYTES);
+    blit.finish();
+    cb.commit();
+    cb.wait().unwrap();
+    let w = out.words();
+    assert_eq!(&w[0..5], &[80, 45, 1, 0, 0]);
+    assert_eq!(&w[5..10], &[32, 1, 1, 0, 0]);
+    assert_eq!(&w[10..15], &[400, ROW_GROUPS_PER_RECORD / 400, 1, 0, 0]);
+    assert_eq!(&w[15..20], &[65_535, 1, 1, 0, 0]);
+    assert_eq!(unsafe { counter.completed_count() }, 3);
+}
+
 #[test]
 fn counted_index_clamp() {
     crate::require_metal!();
