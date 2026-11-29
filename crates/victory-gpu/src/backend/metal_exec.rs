@@ -112,6 +112,16 @@ fn timeline() -> Option<&'static Timeline> {
                             "Metal: a segment held at a wait on the CPU too long ran with the wait not met (VICTORY_METAL_HELD_FORCE_MS)");
                     }
                 }),
+                // A command buffer completed past the fuse (under the stop):
+                // a long frame, not a hang; the run goes on.
+                over_fuse: Box::new(|what, gpu_ns| {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 32 || n.is_power_of_two() {
+                        tracing::warn!(n, frame = crate::frame::current(), gpu_ms = gpu_ns / 1_000_000, timeline = %what,
+                            "Metal: a command buffer completed past the fuse (a long frame; the run goes on)");
+                    }
+                }),
             };
             cfg.max_segments_per_cb = segments_per_cb();
             match Timeline::new(m.device.clone(), cfg, hooks) {

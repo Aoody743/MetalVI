@@ -134,7 +134,9 @@ pub struct Config {
     /// Estimated GPU time in flight per queue; a command buffer estimated
     /// over it runs alone.
     pub in_flight_ns: u64,
-    /// Measured GPU time per command buffer that stops all submission.
+    /// Measured GPU time per command buffer past which it is reported
+    /// ([`Hooks::over_fuse`]); four times it (or none: a GPU fault) stops
+    /// all submission.
     pub fuse_ns: u64,
     /// How long a command buffer may take to complete (wall clock, from
     /// commit) before it counts as hung.
@@ -267,7 +269,13 @@ pub struct Hooks {
     /// A segment held at a wait on the CPU for [`Config::held_force_ms`] was
     /// run with the wait not met: what it waited for.
     pub held_forced: Box<dyn Fn(&str) + Send + Sync>,
+    /// A command buffer completed past the fuse but under the stop (see
+    /// [`Config::fuse_ns`]): what it held and its GPU time (ns).
+    pub over_fuse: OverFuse,
 }
+
+/// [`Hooks::over_fuse`].
+pub type OverFuse = Box<dyn Fn(&str, u64) + Send + Sync>;
 
 impl Default for Hooks {
     fn default() -> Self {
@@ -278,6 +286,7 @@ impl Default for Hooks {
             prepare: Box::new(|| true),
             completed: Box::new(|_, _, _| {}),
             held_forced: Box::new(|_| {}),
+            over_fuse: Box::new(|_, _| {}),
         }
     }
 }
@@ -554,6 +563,8 @@ pub struct Stats {
     /// encoder after all, so the chain event wait went in after their (empty)
     /// work, before their signals.
     pub chain_waits_late: u64,
+    /// Command buffers that completed past the fuse but under the stop.
+    pub over_fuse: u64,
     /// Times a queue's in-flight budget held its next command buffer back.
     pub budget_stalls: u64,
     /// Blocked stretches by cause (budget, ring, host idle, held, commit
@@ -918,11 +929,26 @@ impl Inner {
                 }
                 st.intervals.push_back(Interval { queue: q, seq: flight.seq, label: flight.label, gpu_start: start, gpu_end: end });
             }
-            if flight.has_work && (gpu == 0 || gpu > self.cfg.fuse_ns) {
+            // A command buffer that completed is no hang: past the fuse it
+            // is reported and the run goes on, up to `FUSE_STOP` times the
+            // fuse (a runaway loop the budget ended: 474 ms for one
+            // CS_CollectTriangles_Meshlets command buffer, J2 2026-11-30).
+            // Further, or no GPU time at all (a GPU fault), it stops.
+            const FUSE_STOP: u64 = 4;
+            if flight.has_work && (gpu == 0 || gpu > self.cfg.fuse_ns.saturating_mul(FUSE_STOP)) {
                 return Err(format!(
-                    "queue {q} command buffer {} ({}) GPU time {gpu} ns over the fuse ({} ns, estimate {} ns)",
-                    flight.seq, flight.label, self.cfg.fuse_ns, flight.estimate_ns
+                    "queue {q} command buffer {} ({}) GPU time {gpu} ns over the fuse ({} ns, stop at {}x, estimate {} ns)",
+                    flight.seq, flight.label, self.cfg.fuse_ns, FUSE_STOP, flight.estimate_ns
                 ));
+            }
+            if flight.has_work && gpu > self.cfg.fuse_ns {
+                let what = lock(&self.flying)
+                    .iter()
+                    .find(|f| f.0 == q && f.1 == flight.seq)
+                    .map(|f| f.3.iter().map(|d| d()).collect::<Vec<_>>().join(" | "))
+                    .unwrap_or_default();
+                lock(&self.stats).over_fuse += 1;
+                (self.hooks.over_fuse)(&format!("queue {q} command buffer {} ({}): {what}", flight.seq, flight.label), gpu);
             }
             Ok(())
         })();
