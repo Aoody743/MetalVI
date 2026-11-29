@@ -622,8 +622,11 @@ impl Module {
                     },
                     _ => *p,
                 };
+                // Not a variable that has one (a thread-private `static`,
+                // [`Module::private_global`]): the shader stores to those,
+                // so its reads are reads of memory.
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].init.is_some() && !self.globals[g as usize].writable => Effect::Pure,
                     _ => Effect::Reads,
                 }
             }
@@ -1585,6 +1588,41 @@ mod tests {
         assert_eq!(
             super::tests::stores(&m, then),
             [vec![below, below], vec![top, top]]
+        );
+        m.write();
+    }
+
+    /// A thread-private variable (`private_global`: a timed-out half-wave
+    /// sync's `victory.half_gone`, the loop budget) is stored to: a read of it
+    /// below a store is not the read above it. A constant table (same
+    /// initialiser, never stored to) still reads the same everywhere.
+    /// (Taken as a constant table, every half-wave sync of a1bf269d5b19f025
+    /// read the flag its first sync had read.)
+    #[test]
+    fn a_stored_private_variable_is_read_again_below_its_store() {
+        let Diamond {
+            k: Kit { mut m, b, writes, .. },
+            then,
+            ..
+        } = diamond();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let var = m.private_global("victory.half_gone", zero);
+        let table = m.constant_global("victory.table", zero);
+        let first = m.load(b, var);
+        m.call(b, writes, vec![first, first]);
+        m.store(b, var, one);
+        let k_first = m.load(b, table);
+        m.call(b, writes, vec![k_first, k_first]);
+        let second = m.load(then, var);
+        m.call(then, writes, vec![second, second]);
+        let k_second = m.load(then, table);
+        m.call(then, writes, vec![k_second, k_second]);
+        m.optimise(REUSE | LOADS);
+        assert_eq!(
+            super::tests::stores(&m, then),
+            [vec![second, second], vec![k_first, k_first]],
+            "the variable is read again below its store; the table is not"
         );
         m.write();
     }
