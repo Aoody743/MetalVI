@@ -188,6 +188,7 @@ fn rect_pipeline(b: &MetalBackend, dir: &std::path::Path) -> Option<Arc<MetalGra
         pso,
         dss,
         depth_write: false,
+        stencil_write: false,
         raster: [0, 0, 0, 1],
         bias: [0.0; 3],
         stages: vec![(v.shader.shader.top_level.clone(), STAGE_OBJECT), (f.top_level.clone(), STAGE_FRAGMENT)],

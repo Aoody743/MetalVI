@@ -103,6 +103,7 @@ vertex float4 vs(uint id [[vertex_id]]) {
         pso,
         dss,
         depth_write: true,
+        stencil_write: false,
         raster: [0; 4],
         bias: [0.0; 3],
         stages: Vec::new(),

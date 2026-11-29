@@ -31,7 +31,9 @@
 //!   does not order one draw's shader writes before the next draw's reads;
 //! * ended before a draw that does not write depth after one that did (D3D's
 //!   read-only depth view next to a shader read of that depth: Metal does not
-//!   let a pass sample what it just wrote as attachment);
+//!   let a pass sample what it just wrote as attachment), and the same for
+//!   the stencil (`MetalGraphics::stencil_write`: a stencil-sampling draw
+//!   reads the stencil twin, given what the pass wrote only after the pass);
 //! * at most [`cap`] draws. A merged command buffer measured over
 //!   `VICTORY_METAL_PASS_MERGE_SLOW_MS` (default 25) halves the cap (down to
 //!   2) for the rest of the run, so its GPU time stays far from the 250 ms
@@ -105,7 +107,7 @@ pub(crate) enum Stop {
     Other,
     /// A draw recorded after a title barrier.
     Barrier,
-    /// A draw without depth writes after one with.
+    /// A draw without depth (or stencil) writes after one with.
     DepthRead,
     /// [`cap`] draws.
     Cap,
@@ -170,7 +172,7 @@ pub(crate) fn group_capped(ops: &[Arc<MetalOp>], cap: usize) -> Group {
         }
     }
     let mut draws = 0;
-    let mut depth_written = false;
+    let (mut depth_written, mut stencil_written) = (false, false);
     let mut stop = Stop::Other;
     for o in &ops[clears..] {
         let MetalOp::Draw(d) = &**o else { break };
@@ -185,11 +187,12 @@ pub(crate) fn group_capped(ops: &[Arc<MetalOp>], cap: usize) -> Group {
             stop = Stop::Barrier;
             break;
         }
-        if depth_written && !d.pso.depth_write && t.depth.is_some() {
+        if t.depth.is_some() && ((depth_written && !d.pso.depth_write) || (stencil_written && !d.pso.stencil_write)) {
             stop = Stop::DepthRead;
             break;
         }
         depth_written |= d.pso.depth_write;
+        stencil_written |= d.pso.stencil_write && t.stencil;
         draws += 1;
     }
     let len = clears + draws;

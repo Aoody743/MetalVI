@@ -158,6 +158,7 @@ fn twin_case(format: u32) {
         pso,
         dss,
         depth_write: false,
+        stencil_write: false,
         raster: [0; 4],
         bias: [0.0; 3],
         stages: Vec::new(),

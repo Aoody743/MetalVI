@@ -340,6 +340,7 @@ fn static_sampler_r8_draw_and_compute_repro() {
         pso,
         dss,
         depth_write: false,
+        stencil_write: false,
         raster: [0, 0, 0, 1],
         bias: [0.0; 3],
         stages: vec![(vs.top_level.clone(), STAGE_VERTEX), (top.clone(), STAGE_FRAGMENT)],

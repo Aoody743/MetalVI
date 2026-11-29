@@ -99,6 +99,7 @@ impl Fixture {
                 pso,
                 dss,
                 depth_write,
+                stencil_write: false,
                 raster: [0; 4],
                 bias: [0.0; 3],
                 stages: Vec::new(),
@@ -283,6 +284,34 @@ fn merge_stops_at_an_attachment_read() {
     // Read-only first, then a writer: fine (nothing written before is read).
     let ops = vec![f.draw(ro, &td, false), f.draw(dw, &td, false)];
     assert_eq!(group_capped(&ops, 64).len, 2);
+    // Stencil: the same rule, only with a stencil attachment.
+    let sw = Arc::new(MetalGraphics {
+        cost_ns: 1.into(),
+        name: "stencil writer".into(),
+        pso: ro.pso.clone(),
+        dss: ro.dss.clone(),
+        depth_write: false,
+        stencil_write: true,
+        raster: ro.raster,
+        bias: ro.bias,
+        stages: Vec::new(),
+        vertex_slots: 0,
+        mesh: false,
+        mesh_threads: [0; 3],
+        geometry: None,
+        colors: ro.colors,
+        depth: ro.depth,
+        stencil: 0,
+        samples: 1,
+    });
+    let mut ts = (*td).clone();
+    ts.stencil = true;
+    let ts = Arc::new(ts);
+    let ops = vec![f.draw(&sw, &ts, false), f.draw(ro, &ts, false)];
+    assert_eq!(group_capped(&ops, 64), Group { len: 0, clears: 0, stop: Stop::Other }, "stencil written, then may be sampled: one draw each");
+    assert_eq!(group_capped(&[f.draw(&sw, &ts, false), f.draw(&sw, &ts, false), f.draw(ro, &ts, false)], 64), Group { len: 2, clears: 0, stop: Stop::DepthRead });
+    let ops = vec![f.draw(&sw, &td, false), f.draw(ro, &td, false)];
+    assert_eq!(group_capped(&ops, 64).len, 2, "no stencil attachment: nothing to read back");
 
     // A title barrier, other targets, the cap.
     let ops = vec![f.draw(add, &t, true), f.draw(add, &t, false), f.draw(mul, &t, true), f.draw(add, &t, false)];

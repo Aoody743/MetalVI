@@ -53,6 +53,7 @@ fn depth_writing_pipeline_without_a_depth_target_draws_with_depth_off() {
         pso,
         dss,
         depth_write: true,
+        stencil_write: false,
         raster: [0; 4],
         bias: [0.0; 3],
         stages: Vec::new(),
