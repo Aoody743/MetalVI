@@ -426,6 +426,58 @@ fn wait_satisfied_between_pump_and_sleep_is_not_lost() {
     assert_eq!(t.stats().forced, 0);
 }
 
+/// E1 (RT-3 stall): a title list `A writes X; wait for X; B` given to a queue
+/// as one segment whose wait stands before both (A moved behind the wait, as
+/// `metal_exec::execute` did before parts carried their own Metal ops) waits
+/// for itself: held with nothing in flight, no explicit tag write queued.
+/// Given as the list was recorded (A in the part before the wait), it runs.
+#[test]
+#[ignore = "requires Metal"]
+fn a_writer_moved_behind_its_own_wait_stalls_the_queue() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let writer = |memory: &Arc<AtomicU64>| {
+        let m = memory.clone();
+        // A: the title's dispatch that writes X (a shader write: no tag).
+        Work::Host(Box::new(move || {
+            m.store(5, Ordering::Release);
+            true
+        }))
+    };
+    let met = |memory: &Arc<AtomicU64>| {
+        let m = memory.clone();
+        Arc::new(move || m.load(Ordering::Acquire) == 5) as Arc<dyn Fn() -> bool + Send + Sync>
+    };
+
+    // Moved: [wait X; A, B] (A ends up after the wait).
+    let t = g.timeline(cfg(false));
+    let memory = Arc::new(AtomicU64::new(0));
+    t.submit(0, vec![
+        Segment::new("title part", Work::None),
+        Segment::new("title part", writer(&memory)).wait_tag(0x7a9, 5, true, met(&memory)),
+        Segment::new("title part", Work::Compute(vec![g.add(1, 0, 1)])),
+    ]).unwrap();
+    assert!(!t.drain(Duration::from_millis(300)).unwrap(), "A behind its own wait: the queue waits for itself");
+    assert_eq!(memory.load(Ordering::Acquire), 0, "A never ran");
+    let report = t.report(Duration::from_millis(100));
+    assert!(report.contains("met=false"), "{report}");
+    t.force().unwrap();
+    assert!(t.drain(SECOND).unwrap());
+
+    // As recorded: [A] then [wait X; B].
+    g.set(0, 4);
+    g.set(1, 0);
+    let t = g.timeline(cfg(false));
+    let memory = Arc::new(AtomicU64::new(0));
+    t.submit(0, vec![
+        Segment::new("title part", writer(&memory)),
+        Segment::new("title part", Work::Compute(vec![g.add(1, 0, 1)])).wait_tag(0x7a9, 5, true, met(&memory)),
+    ]).unwrap();
+    assert!(t.drain(SECOND).unwrap(), "A before the wait releases it");
+    assert_eq!(g.get(1), 5, "B ran after A released its wait");
+    assert_eq!(t.stats().forced, 0);
+}
+
 /// A wait nothing meets runs unmet after `held_force_ms`, and the hook names
 /// it; 0 keeps it held.
 #[test]

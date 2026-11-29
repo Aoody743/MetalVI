@@ -227,23 +227,24 @@ unsafe impl<T> Send for Owned<T> {}
 pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
     let Some(t) = timeline() else { return };
     let q = queue_of(kind);
-    let ops = crate::queue::metal_ops(lists);
-    super::metal_split::executed(queue, kind, lists.len(), ops.commands.len());
+    // Each part carries the Metal ops recorded into it and runs them behind
+    // its own waits only (`crate::list::part_ops`).
     let parts = crate::list::detach_parts(lists);
+    super::metal_split::executed(queue, kind, lists.len(), parts.iter().map(|p| p.3.commands.len()).sum());
     let n = parts.len();
-    let mut ops = Some(Owned(ops));
+    // The one part that writes back (F44): the last with direct dispatches.
+    let writes_back = parts
+        .iter()
+        .rposition(|p| super::metal::exec_compute::has_direct(&p.3.commands, timeline_compute(), timeline_draw()));
     let mut segments = Vec::with_capacity(n);
-    for (k, (waits, taken, order)) in parts.into_iter().enumerate() {
-        // The submission's Metal ops run with its last part, after every
-        // wait (as `queue.rs` does with cuts).
-        let mine = if k + 1 == n { ops.take() } else { None };
+    for (k, (waits, taken, order, ops)) in parts.into_iter().enumerate() {
         // The part's ops cut by how each can run (`exec_compute::plan`):
         // dispatches straight into timeline command buffers, draws and the
         // like through run_batch's encoding, the rest on the old path. Its
         // texture checks run before the first. The part's waits go on its
         // first segment, its writes on its last.
-        let mut segs: Vec<Segment> = match mine {
-            Some(Owned(ops)) if !ops.commands.is_empty() && let Some(m) = super::metal::backend() => {
+        let mut segs: Vec<Segment> = match super::metal::backend() {
+            Some(m) if !ops.commands.is_empty() => {
                 let before: Option<Box<dyn FnOnce() + Send>> = (!ops.textures.is_empty()).then(|| {
                     let textures = Owned(ops.textures.clone());
                     Box::new(move || {
@@ -260,7 +261,7 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
                         crate::queue::run_metal_checked(&mine.0)
                     })))
                 };
-                super::metal::exec_compute::plan(m, &ops.commands, timeline_compute(), timeline_draw(), before, host)
+                super::metal::exec_compute::plan(m, &ops.commands, timeline_compute(), timeline_draw(), writes_back == Some(k), before, host)
             }
             // Nothing for Metal (or no backend): only its waits and writes.
             // (An empty part used to be host work: it held its queue until

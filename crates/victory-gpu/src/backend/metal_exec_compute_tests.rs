@@ -818,7 +818,7 @@ mod draws {
         };
         let encoded = ENCODED[0].load(Ordering::Relaxed);
         let routed = ROUTED.each_ref().map(|c| c.load(Ordering::Relaxed));
-        let segs = plan(backend, &ops, true, true, before, host);
+        let segs = plan(backend, &ops, true, true, true, before, host);
         t.submit(0, segs).unwrap();
         assert!(t.drain(Duration::from_secs(5)).unwrap(), "everything ran");
         assert!(t.stopped().is_none(), "{:?}", t.stopped());

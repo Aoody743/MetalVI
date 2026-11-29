@@ -348,6 +348,11 @@ pub(crate) fn pieces(ops: &[Arc<MetalOp>], direct_compute: bool, encode: bool) -
     out
 }
 
+/// Whether some op of `ops` runs straight on the timeline ([`Route::Compute`]).
+pub(crate) fn has_direct(ops: &[Arc<MetalOp>], direct_compute: bool, encode: bool) -> bool {
+    !super::super::metal_draw::trace_scene() && ops.iter().any(|op| route(op, direct_compute, encode) == Route::Compute)
+}
+
 /// Ops planned by [`plan`], by route: direct compute, `run_batch` encoding,
 /// old path.
 pub(crate) static ROUTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -357,12 +362,15 @@ pub(crate) static ROUTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// encoder thread before the first of them; `host` makes the segment that
 /// runs a run of ops on the old path. When dispatches went straight to the
 /// timeline and textures are waiting to be written back (F44), a last
-/// segment writes them back, as `run_batch` does after a batch's dispatches.
+/// segment writes them back, as `run_batch` does after a batch's dispatches;
+/// only if `writeback` (a submission writes back once, after its last part
+/// with such dispatches: each writes back every texture, whole).
 pub(crate) fn plan(
     m: &'static super::MetalBackend,
     ops: &[Arc<MetalOp>],
     direct_compute: bool,
     encode: bool,
+    writeback: bool,
     before: Option<Box<dyn FnOnce() + Send>>,
     mut host: impl FnMut(Vec<Arc<MetalOp>>) -> Segment,
 ) -> Vec<Segment> {
@@ -385,8 +393,8 @@ pub(crate) fn plan(
             Route::Host => out.push(host(run.to_vec())),
         }
     }
-    if direct && m.writeback_wanted() {
-        out.push(writeback(m));
+    if direct && writeback && m.writeback_wanted() {
+        out.push(self::writeback(m));
     }
     if let Some(first) = out.first_mut() {
         first.before = before;

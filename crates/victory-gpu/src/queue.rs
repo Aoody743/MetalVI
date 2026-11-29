@@ -214,9 +214,8 @@ fn submit_cut(this: This, lists: &[This]) {
         )
     });
     // Metal: the lists run at once run their ops now; the rest go with the
-    // last part (after every wait of this submission).
+    // parts they were recorded in (`crate::list::part_ops`).
     run_metal(&metal_ops(&lists[..first]));
-    let mut rest_ops = Some(metal_ops(&lists[first..]));
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
@@ -251,10 +250,8 @@ fn submit_cut(this: This, lists: &[This]) {
         }
         {
             let mut held = lock(&queue(this).held);
-            let n = parts.len();
-            for (k, (waits, taken, order)) in parts.into_iter().enumerate() {
+            for (waits, taken, order, ops) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                let ops = if k + 1 == n { rest_ops.take().unwrap_or_default() } else { Default::default() };
                 held.push(Held::Run(taken, order, ops));
             }
         }
