@@ -679,6 +679,8 @@ enum Msg {
     Quiesce(mpsc::Sender<Result<()>>),
     /// Answer once everything submitted has completed.
     Drain(mpsc::Sender<Result<bool>>),
+    /// [`Timeline::settle`]: answered once nothing is pending (all committed).
+    Settle(mpsc::Sender<Result<bool>>),
     /// Answer with what each queue's front waits for ([`Timeline::report`]).
     Report(mpsc::Sender<String>),
     Shutdown,
@@ -1060,6 +1062,7 @@ impl Timeline {
                         completion,
                         quiesce: Vec::new(),
                         drains: Vec::new(),
+                        settles: Vec::new(),
                         blocked: vec![BlockedClock::default(); n],
                     };
                     e.run(rx);
@@ -1199,6 +1202,46 @@ impl Timeline {
         }
     }
 
+    /// Like [`Self::drain`], but returns once everything given is committed
+    /// (or every queue's next segment stands at a wait: `Ok(false)`), not
+    /// once it has run: what is in flight may still be on the GPU. With
+    /// [`Self::marks`], a consumer orders itself after it on the GPU instead
+    /// of on the CPU (an asynchronous present).
+    pub fn settle(&self, gpu_timeout: Duration) -> Result<bool> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Msg::Settle(tx))?;
+        let poll = (gpu_timeout / 4).clamp(Duration::from_millis(1), Duration::from_millis(50));
+        let backstop = Duration::from_millis(self.inner.cfg.encoder_stall_ms);
+        loop {
+            match rx.recv_timeout(poll) {
+                Ok(answer) => return answer,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error("encoder thread gone".into())),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(r) = self.stopped() {
+                return Err(Error(format!("submission stopped: {r}")));
+            }
+            if let Some((q, stalled)) = self.inner.gpu_stalled(gpu_timeout) {
+                return Err(Error(format!(
+                    "settle timed out: queue {q} has committed work that made no GPU progress for {} ms",
+                    stalled.as_millis()
+                )));
+            }
+            let idle = lock(&self.inner.progress_at).elapsed();
+            if idle > backstop {
+                return Err(Error(format!("settle timed out: the timeline made no progress for {} ms", idle.as_millis())));
+            }
+        }
+    }
+
+    /// Per queue, its completion event and the last sequence committed on it
+    /// (0: none): a command buffer that waits for each event to reach its
+    /// value runs after everything committed so far.
+    pub fn marks(&self) -> Vec<(SharedEvent, u64)> {
+        let commits = lock(&self.inner.commits);
+        self.inner.queues.iter().zip(&commits.1).map(|(q, &seq)| (q.done.clone(), seq)).collect()
+    }
+
     /// Stops all submission now (an outer safety stop) and releases every
     /// event committed work may wait on.
     pub fn stop(&self, reason: &str) {
@@ -1324,6 +1367,7 @@ struct Encoder {
     completion: Vec<Option<mpsc::Sender<Flight>>>,
     quiesce: Vec<mpsc::Sender<Result<()>>>,
     drains: Vec<mpsc::Sender<Result<bool>>>,
+    settles: Vec<mpsc::Sender<Result<bool>>>,
     /// Per queue: the open blocked stretch ([`Stats::blocked`]).
     blocked: Vec<BlockedClock>,
 }
@@ -1369,6 +1413,7 @@ impl Encoder {
                     }
                     Msg::Quiesce(tx) => self.quiesce.push(tx),
                     Msg::Drain(tx) => self.drains.push(tx),
+                    Msg::Settle(tx) => self.settles.push(tx),
                     Msg::Report(tx) => {
                         let _ = tx.send(self.describe());
                     }
@@ -1528,6 +1573,15 @@ impl Encoder {
         if stopped || self.idle() || held {
             for tx in self.drains.drain(..) {
                 let _ = tx.send(if stopped { Err(err()) } else { Ok(!held) });
+            }
+        }
+        // Settled: nothing pending (all committed; what is in flight may
+        // still run), or every queue's next segment stands at a wait.
+        let fronts_held = self.pending.iter().all(|q| q.front().is_none_or(|s| matches!(self.ready(s), Ready::Held)));
+        let committed = self.pending.iter().all(VecDeque::is_empty);
+        if stopped || committed || fronts_held {
+            for tx in self.settles.drain(..) {
+                let _ = tx.send(if stopped { Err(err()) } else { Ok(committed) });
             }
         }
     }

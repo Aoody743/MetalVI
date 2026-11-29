@@ -2426,3 +2426,46 @@ fn fence_chain_all_gaps_between_command_buffers() {
     }
     println!("LAT gaps p50 (us) by fence_chain_all: {p50s:?}");
 }
+
+/// M3 asynchronous present: `settle` returns once everything given is
+/// committed, while the GPU is still busy with it (here: blocked on an event
+/// nothing has signalled yet); `drain` would not. A command buffer on another
+/// queue that waits for every mark runs only after that work.
+#[test]
+#[ignore = "requires Metal"]
+fn settle_returns_once_committed_and_marks_order_a_later_command_buffer() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let gate = SharedEvent::new(&g.device).unwrap();
+    let g2 = gate.clone();
+    let t = g.timeline(Config { hang_ms: 5000, ..cfg(false) });
+    t.submit(0, vec![Segment::new("blocked", Work::Encode {
+        ring_bytes: 0,
+        groups: 0,
+        encode: Box::new(move |e| {
+            e.cb.encode_wait(&g2, 1);
+            Ok(())
+        }),
+    })])
+    .unwrap();
+    let start = Instant::now();
+    assert!(t.settle(SECOND).unwrap(), "everything was committed");
+    assert!(start.elapsed() < Duration::from_millis(900), "settle waited for the GPU");
+    assert_eq!(t.in_flight()[0], 1, "the blocked command buffer is still in flight");
+    let marks = t.marks();
+    assert_eq!(marks[0].1, 1);
+    // The "present": another queue, after every mark.
+    let after = SharedEvent::new(&g.device).unwrap();
+    let queue = g.device.new_queue(1).unwrap();
+    let cb = queue.command_buffer().unwrap();
+    for (event, value) in &marks {
+        cb.encode_wait(event, *value);
+    }
+    cb.encode_signal(&after, 1);
+    cb.commit();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(after.signaled_value(), 0, "the present ran before the work it follows");
+    gate.signal(1);
+    assert!(after.wait_until_signaled(1, 2000), "the present never ran");
+    assert!(t.drain(SECOND).unwrap());
+}

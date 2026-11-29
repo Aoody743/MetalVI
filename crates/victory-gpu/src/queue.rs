@@ -992,8 +992,15 @@ fn present_frame(
     }
     // Stage 3: what the queues were given runs first (a wait is not kept
     // across frames when `forces`).
+    // M3: an asynchronous present only waits until all of it is committed;
+    // its command buffer orders itself after it on the GPU.
     #[cfg(windows)]
-    crate::backend::metal_exec::drain(forces(), "present");
+    let present_waits = if crate::backend::metal_exec::present_async() {
+        crate::backend::metal_exec::settle_for_present(forces())
+    } else {
+        crate::backend::metal_exec::drain(forces(), "present");
+        None
+    };
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     // Submissions sent to the card and not waited for are settled first,
@@ -1144,9 +1151,14 @@ fn present_frame(
         // SAFETY: the title passes `planes` plane descriptions.
         && let resources = unsafe { plane_resources(planes, plane_parameters) }
         && !resources.is_empty()
-        && m.present_metal(&resources)
+        && m.present_metal(&resources, present_waits.as_deref())
     {
         return S_OK;
+    }
+    // Not shown the Metal way: what follows reads what the queues drew.
+    #[cfg(windows)]
+    if present_waits.is_some() {
+        crate::backend::metal_exec::drain(false, "present fallback");
     }
     #[cfg(windows)]
     if crate::backend::metal::backend().is_some_and(|m| m.submissions_stopped()) {

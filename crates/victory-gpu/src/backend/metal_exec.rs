@@ -380,6 +380,40 @@ pub(crate) fn cpu_signal(fence: This, value: u64) {
     }
 }
 
+/// `VICTORY_METAL_PRESENT_ASYNC=1` (default off; needs the timeline): a
+/// present waits on the CPU only until everything given to the queues is
+/// committed ([`settle_for_present`]), and its command buffer waits on the
+/// GPU for each queue's last command buffer; the title's thread goes on
+/// recording the next frame while the GPU finishes this one. Off: the
+/// present drains every queue on the CPU first ([`drain`]), and waits for
+/// its own command buffer. M3 (DEV-PLAN-20261129): about 130-155 ms a frame
+/// went to that drain (LAT-1).
+pub(crate) fn present_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on() && *ON.get_or_init(|| std::env::var("VICTORY_METAL_PRESENT_ASYNC").as_deref() == Ok("1"))
+}
+
+/// For an asynchronous present: everything given to the queues committed
+/// (waits not met are passed first when `force`, as [`drain`] does), and
+/// per queue the completion event and value the present's command buffer
+/// waits for. `None` after a safety stop.
+pub(crate) fn settle_for_present(force: bool) -> Option<Vec<(victory_metal::events::SharedEvent, u64)>> {
+    let Some(t) = timeline() else { return Some(Vec::new()) };
+    let _split = super::metal_split::scope(super::metal_split::B::Wait);
+    if force {
+        let _ = t.force();
+    }
+    match t.settle(Duration::from_secs(5)) {
+        Ok(_) => Some(t.marks()),
+        Err(e) => {
+            tracing::error!(why = "present", error = %e, in_flight = ?t.in_flight(), "Metal safety stop: execution timeline did not settle");
+            super::metal::stop_submissions("execution timeline did not settle");
+            t.stop("present");
+            None
+        }
+    }
+}
+
 /// Waits until everything given to the queues has run: before page-mapping
 /// changes and presents. `force`: waits not met are passed first (a present:
 /// a wait is not kept across frames).
