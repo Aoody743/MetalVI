@@ -167,6 +167,17 @@ fn metal_ordered(this: This) {
     }
 }
 
+/// The title ordered later work after earlier work in a way only draws
+/// are told about (a pipeline sync, a wait for a memory value): the next
+/// Metal draw does not share a merged render pass with the ones before it
+/// (`backend::metal::pass_merge`). Dispatches keep their behaviour.
+#[cfg(windows)]
+fn metal_draws_ordered(this: This, how: crate::draw::DrawOrder) {
+    if crate::backend::metal::mode() == crate::backend::metal::Mode::Compute && !this.is_null() {
+        with_state(this, |_, s| s.metal_draws_ordered(how));
+    }
+}
+
 /// The Metal dispatches recorded into a title list (`VICTORY_METAL`).
 #[cfg(windows)]
 pub(crate) fn metal_commands(this: This) -> Vec<std::sync::Arc<crate::backend::metal::MetalOp>> {
@@ -1660,8 +1671,15 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
 /// bottom of the pipe `(flags, control, address, size)`. Host lists order
 /// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// to do for host lists. Metal draws after one do not share a merged render
+/// pass with those before it (PASS-D: a merged pass hoisted later draws'
+/// indirect translation and shader reads over the sync).
+extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(windows)]
+    metal_draws_ordered(this, crate::draw::DrawOrder::Sync);
+    #[cfg(not(windows))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -2182,6 +2200,8 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             )
         });
     }
+    #[cfg(windows)]
+    metal_draws_ordered(this, crate::draw::DrawOrder::Wait);
     // The list is cut here, and the wait stands before what follows.
     #[cfg(windows)]
     if crate::queue::cuts() {

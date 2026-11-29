@@ -733,12 +733,14 @@ impl Inner {
             }
             Ok(())
         })();
+        let failed = ok.is_err();
         if let Err(reason) = ok {
             self.fault(reason);
         }
         // Observers learn from (and log) measured times: also after a stop,
-        // so a fused command buffer and those beside it are named.
-        if measured != 0 || !self.is_stopped() {
+        // so a fused command buffer and those beside it are named; and the
+        // command buffer that failed itself (a GPU fault: no time, 0).
+        if measured != 0 || !self.is_stopped() || failed {
             for observe in flight.observers {
                 observe(measured);
             }
