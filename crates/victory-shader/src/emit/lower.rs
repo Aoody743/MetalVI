@@ -321,6 +321,9 @@ struct Lower<'a> {
     /// The invocation's back-edge count across every loop (a private
     /// global, made by the first loop).
     budget: Option<V>,
+    /// The invocation's back-edge count after the back edge being lowered
+    /// (for [`Self::poll_stop`]).
+    spent: Option<V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// `half_sync` sites emitted so far (each its own counter in
@@ -1790,6 +1793,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            spent: None,
             sync_sites: 0,
             loop_sites: HashMap::new(),
             keep_tail: false,
@@ -11625,6 +11629,9 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(self.cur, term);
         if let Some((cut, header)) = cut {
             self.count_cut(cut, header);
+            if let Some(spent) = self.spent.take() {
+                self.poll_stop(spent);
+            }
         }
         Ok(())
     }
@@ -11699,6 +11706,7 @@ impl<'a> Lower<'a> {
         let spent = self.s.m.load(c, total);
         let spent = self.s.m.bin(c, Bin::Add, spent, one);
         self.s.m.store(c, total, spent);
+        self.spent = Some(spent);
         let budget = self.s.m.i32(budget);
         let within = self.s.m.cmp(c, p, spent, budget);
         // `p` below: go on while both are; at or above: stop when either is.

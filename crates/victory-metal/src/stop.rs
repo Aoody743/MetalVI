@@ -94,9 +94,37 @@ pub fn raise() {
     if ptr != 0 {
         // SAFETY: the global word is never freed (a `static`).
         unsafe { (ptr as *mut u32).write_volatile(1) };
-        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+    for slot in &ALSO {
+        let p = slot.load(Ordering::Acquire);
+        if p != 0 {
+            // SAFETY: registered words live for the process (`also`).
+            unsafe { (p as *mut u32).write_volatile(1) };
+        }
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// More words to raise with the process's ([`raise`]): the copy shaders
+/// poll (`victory_shader::emit::DIAG_STOP` in the diagnostic buffer). At
+/// most 4; raised at once if the stop came first.
+///
+/// # Safety
+/// `word` must be an aligned `u32` that stays valid for the process.
+pub unsafe fn also(word: *mut u32) {
+    for slot in &ALSO {
+        if slot.compare_exchange(0, word as usize, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if RAISED.load(Ordering::Acquire) {
+                // SAFETY: the caller's word lives for the process.
+                unsafe { word.write_volatile(1) };
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
+            return;
+        }
     }
 }
+
+static ALSO: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
 
 /// Whether the process's stop word has been raised.
 pub fn raised() -> bool {
