@@ -462,6 +462,16 @@ pub(crate) fn submit_checked(
     completion::submit(cb, ops, has_work, label)
 }
 
+/// Commits `cb` now on this thread unless the fuse tripped (no completion
+/// check): for command buffers other command buffers wait on by event,
+/// which must be committed before those (`VICTORY_METAL_UPLOAD_ASYNC`; the
+/// completion worker commits its jobs one at a time, after waiting for the
+/// one before). A failed one never signals its event: its waiters hit the
+/// timeline's hang check.
+pub(crate) fn commit_now(cb: &victory_metal::CommandBuffer) -> bool {
+    fuse::commit_if_open(cb)
+}
+
 /// [`submit_checked`] without waiting for completion (the asynchronous
 /// present, `VICTORY_METAL_PRESENT_ASYNC`).
 pub(crate) fn submit_unwaited(cb: &victory_metal::CommandBuffer, label: &'static str) -> victory_metal::Result<()> {
@@ -799,6 +809,12 @@ pub(crate) fn backend() -> Option<&'static MetalBackend> {
 }
 
 impl MetalBackend {
+    /// A backend of its own (tests outside this module).
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> victory_metal::Result<Self> {
+        Self::new()
+    }
+
     fn new() -> victory_metal::Result<Self> {
         if !victory_metal::sys::available() {
             return Err(victory_metal::Error("victorymetal.dll is not installed in this wine".into()));

@@ -90,11 +90,17 @@ fn timeline() -> Option<&'static Timeline> {
                     m.prewire_pending();
                     m.retire_mirrors();
                     super::metal_texture::drain_remap_partial();
-                    if !m.flush_uploads() {
+                    if !m.flush_uploads_unwaited() {
                         return false;
                     }
                     m.commit_residency();
                     true
+                }),
+                // Uploads committed without a CPU wait (`VICTORY_METAL_UPLOAD_ASYNC=1`):
+                // the command buffer waits for them on the GPU.
+                prepared_waits: Box::new(|| {
+                    let Some(m) = super::metal::backend() else { return Vec::new() };
+                    super::metal_texture::upload_wait(&m.device).into_iter().collect()
                 }),
                 // GPU busy: the frame split, and the periodic busy-share line
                 // (which showed 0% under EXEC=1 before: V0b, run 2).
