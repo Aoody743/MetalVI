@@ -1348,8 +1348,8 @@ pub(crate) mod stale {
             frame: crate::frame::current(),
             size: [t.desc.width as u32, t.desc.height, u32::from(t.desc.depth_or_array_size)],
             mips: t.mips,
-            format: t.desc.format as u32,
-            pixel: t.pixel.0 as u32,
+            format: t.desc.format,
+            pixel: t.pixel.0,
             fills,
         });
     }
