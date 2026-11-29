@@ -1625,3 +1625,362 @@ kernel void late(device uint *o [[buffer(0)]], constant uint &r [[buffer(1)]], u
     println!("SERIALIZED encoders: stale render->compute {}, compute->render {}, render->render {}, render->blit->compute {} (of 20 each)", stale[0], stale[1], stale[2], stale[3]);
     assert_eq!(stale, [0; 4]);
 }
+
+// --- MVI-009: what segments keep (a title fence's reference) -------------
+
+/// A kept object as the backend's fence reference behaves: its last drop
+/// "destroys the fence", which forgets the fence's timeline state from
+/// whichever thread drops it, and then counts the drop.
+struct Probe {
+    dropped: Arc<Dropped>,
+    forget: Option<(std::sync::Weak<Inner>, FenceId)>,
+}
+
+/// A probe's drops, and a condition to wait for them on. A `drain` that
+/// returns does not by itself mean every thread is done with what it held
+/// (a stopped timeline answers as soon as it sees the stop, while the
+/// encoder may still be discarding and a completion thread finishing), so
+/// tests wait for the drop itself.
+#[derive(Default)]
+struct Dropped {
+    n: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Dropped {
+    fn count(&self) -> u64 {
+        *lock(&self.n)
+    }
+
+    /// Waits up to `timeout` for `n` drops; the count then.
+    fn wait_for(&self, n: u64, timeout: Duration) -> u64 {
+        let guard = lock(&self.n);
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |d| *d < n)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        // Forget first: a test that saw the drop sees the state gone.
+        if let Some((inner, fence)) = &self.forget
+            && let Some(inner) = inner.upgrade()
+        {
+            inner.forget_fence(*fence);
+        }
+        *lock(&self.dropped.n) += 1;
+        self.dropped.changed.notify_all();
+    }
+}
+
+/// Why `t` stopped, once that is published. `fault` marks the timeline
+/// stopped before it stores the reason, so a drain may report the stop
+/// while `stopped()` still reads an empty reason; waits up to `timeout`
+/// for it (every fault gives one).
+fn stop_reason(t: &Timeline, timeout: Duration) -> String {
+    let until = Instant::now() + timeout;
+    loop {
+        match t.stopped() {
+            Some(r) if !r.is_empty() => return r,
+            _ if Instant::now() >= until => return t.stopped().unwrap_or_default(),
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+/// A probe for `t` that forgets `fence` when it goes, and its drops.
+fn probe(t: &Timeline, fence: Option<FenceId>) -> (Probe, Arc<Dropped>) {
+    let dropped = Arc::new(Dropped::default());
+    (
+        Probe {
+            dropped: dropped.clone(),
+            forget: fence.map(|f| (Arc::downgrade(&t.inner), f)),
+        },
+        dropped,
+    )
+}
+
+/// The interleaving MVI-009's review named: on the asynchronous path the
+/// command buffer is handed to its completion thread and committed before
+/// the encoder records what it signals (`Encoder::enqueued`). The test
+/// holds the encoder in that window until the completion thread has
+/// finished the command buffer (its queue has nothing in flight; the
+/// completion drops its share of the kept objects before that). The kept
+/// object must still be alive there: the encoder's share keeps it until
+/// its bookkeeping is done. Had it gone, the fence's state would be
+/// forgotten and then raised by that bookkeeping, for whatever fence was
+/// made at the address meanwhile.
+#[test]
+#[ignore = "requires Metal"]
+fn kept_objects_outlive_the_bookkeeping_after_commit() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let t = g.timeline(cfg(false));
+    let (p, dropped) = probe(&t, Some(F0));
+    let in_window = Arc::new(Mutex::new(None::<(u32, u64)>));
+    {
+        let (in_window, dropped) = (in_window.clone(), dropped.clone());
+        *lock(&t.inner.after_commit) = Some(Box::new(move |inner, q| {
+            let until = Instant::now() + SECOND;
+            let mut left = lock(&inner.queues[q].in_flight).0;
+            while left > 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+                left = lock(&inner.queues[q].in_flight).0;
+            }
+            lock(&in_window).get_or_insert((left, dropped.count()));
+        }));
+    }
+    t.submit(
+        0,
+        vec![
+            Segment::new("signals", Work::Compute(vec![g.add(1, 0, 1)]))
+                .signal(F0, 1)
+                .keep(p),
+        ],
+    )
+    .unwrap();
+    assert!(t.drain(SECOND).unwrap(), "everything ran");
+    let seen = lock(&in_window).expect("the commit window was reached");
+    assert_eq!(
+        seen,
+        (0, 0),
+        "completed with the kept object alive (in flight, drops)"
+    );
+    assert_eq!(
+        dropped.wait_for(1, SECOND),
+        1,
+        "dropped once, after the bookkeeping"
+    );
+    // The last drop forgot the fence after the bookkeeping, so nothing
+    // re-created or raised its state.
+    assert!(!lock(&t.inner.fences).contains_key(&F0));
+    assert!(t.stopped().is_none());
+}
+
+/// Kept objects are dropped exactly once, after their segment is done:
+/// a completed command buffer (async and sync), a wait released from the
+/// CPU, host work (alive while it runs and its signals are given), and a
+/// wait passed by a present's force. Each drop forgets a fence from the
+/// thread that drops it (completion, encoder) without deadlock.
+#[test]
+#[ignore = "requires Metal"]
+fn kept_objects_retire_once_when_done() {
+    let _pool = Pool::new();
+    let g: &'static Gpu = Box::leak(Box::new(Gpu::new()));
+    for sync in [false, true] {
+        let t = g.timeline(cfg(sync));
+        let (p, done) = probe(&t, Some(F0));
+        t.submit(
+            0,
+            vec![
+                Segment::new("gpu", Work::Compute(vec![g.add(1, 0, 1)]))
+                    .signal(F0, 1)
+                    .keep(p),
+            ],
+        )
+        .unwrap();
+        assert!(t.drain(SECOND).unwrap());
+        assert_eq!(done.wait_for(1, SECOND), 1, "sync {sync}: completed");
+        assert_eq!(
+            t.fence_value(F0),
+            0,
+            "sync {sync}: forgotten once the segment was done"
+        );
+    }
+    let t = g.timeline(cfg(false));
+    let (p, held) = probe(&t, Some(F1));
+    t.submit(
+        0,
+        vec![Segment::new("waits", Work::None).wait_fence(F1, 2).keep(p)],
+    )
+    .unwrap();
+    assert!(!t.drain(SECOND).unwrap(), "held on the CPU");
+    assert_eq!(held.count(), 0, "a held segment keeps its objects");
+    t.cpu_signal(F1, 2).unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    assert_eq!(
+        held.wait_for(1, SECOND),
+        1,
+        "released by the CPU signal, then done"
+    );
+    let (p, host) = probe(&t, Some(F0));
+    let during = Arc::new(AtomicU64::new(u64::MAX));
+    let (h, d) = (host.clone(), during.clone());
+    t.submit(
+        0,
+        vec![
+            Segment::new(
+                "host",
+                Work::Host(Box::new(move || {
+                    d.store(h.count(), Ordering::Release);
+                    true
+                })),
+            )
+            .signal(F0, 3)
+            .keep(p),
+        ],
+    )
+    .unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    assert_eq!(
+        during.load(Ordering::Acquire),
+        0,
+        "alive while the host work ran"
+    );
+    assert_eq!(host.wait_for(1, SECOND), 1, "host work: after its signals");
+    let (p, forced) = probe(&t, None);
+    t.submit(
+        0,
+        vec![Segment::new("never", Work::None).wait_fence(F1, 99).keep(p)],
+    )
+    .unwrap();
+    assert!(!t.drain(SECOND).unwrap());
+    t.force().unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    assert_eq!(
+        forced.wait_for(1, SECOND),
+        1,
+        "forced at a present, then done"
+    );
+    assert!(t.stopped().is_none());
+}
+
+/// Segments that never run drop what they keep once: discarded by a stop,
+/// refused by `submit` after it, a command buffer whose encoding failed,
+/// one whose `prepare` hook failed, and one whose completion thread exits
+/// with it unfinished (the injected exit drops the received flight; the
+/// encoder's share goes after its commit). No deadlock when that drop
+/// forgets a fence. Each drop is waited for ([`Dropped::wait_for`]): a
+/// drain reports the stop as soon as it sees it, not once the encoder has
+/// discarded or a completion thread has finished. (A failed hand-over,
+/// `send` to a completion thread already gone, drops the same shares
+/// outside the commit lock; it is not reachable deterministically: the
+/// thread's exit stops submission first.)
+#[test]
+#[ignore = "requires Metal"]
+fn kept_objects_retire_once_when_dropped() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    // Stop with a segment held at a wait, then a refused submission.
+    let t = g.timeline(cfg(false));
+    let (p, discarded) = probe(&t, Some(F0));
+    t.submit(
+        0,
+        vec![Segment::new("held", Work::None).wait_fence(F0, 5).keep(p)],
+    )
+    .unwrap();
+    assert!(!t.drain(SECOND).unwrap());
+    t.stop("test");
+    assert!(t.drain(SECOND).is_err());
+    assert_eq!(discarded.wait_for(1, SECOND), 1, "discarded by the stop");
+    let (p, refused) = probe(&t, Some(F0));
+    assert!(
+        t.submit(
+            0,
+            vec![Segment::new("late", Work::None).signal(F0, 6).keep(p)]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        refused.wait_for(1, SECOND),
+        1,
+        "refused: dropped by the caller"
+    );
+    // Encoding fails.
+    let t = g.timeline(cfg(false));
+    let (p, failed) = probe(&t, Some(F0));
+    let encode = Work::Encode {
+        ring_bytes: 0,
+        groups: 1,
+        encode: Box::new(|_: &mut Encoding<'_>| Err(Error("injected encode failure".into()))),
+    };
+    t.submit(0, vec![Segment::new("bad", encode).signal(F0, 1).keep(p)])
+        .unwrap();
+    assert!(t.drain(SECOND).is_err());
+    assert!(stop_reason(&t, SECOND).contains("encoding failed"));
+    assert_eq!(failed.wait_for(1, SECOND), 1, "encoding failed");
+    // `prepare` fails.
+    let hooks = Hooks {
+        prepare: Box::new(|| false),
+        ..Hooks::default()
+    };
+    let t = Timeline::new(g.device.clone(), cfg(false), hooks).unwrap();
+    let (p, unprepared) = probe(&t, Some(F0));
+    t.submit(
+        0,
+        vec![
+            Segment::new("unprepared", Work::Compute(vec![g.add(1, 0, 1)]))
+                .signal(F0, 1)
+                .keep(p),
+        ],
+    )
+    .unwrap();
+    assert!(t.drain(SECOND).is_err());
+    assert_eq!(unprepared.wait_for(1, SECOND), 1, "prepare failed");
+    // The completion thread exits holding the second command buffer.
+    let mut c = cfg(false);
+    c.faults.completion_exits_after = Some((0, 1));
+    let t = g.timeline(c);
+    let (p, first) = probe(&t, Some(F0));
+    t.submit(
+        0,
+        vec![
+            Segment::new("one", Work::Compute(vec![g.add(1, 0, 1)]))
+                .signal(F0, 1)
+                .keep(p),
+        ],
+    )
+    .unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    assert_eq!(first.wait_for(1, SECOND), 1);
+    let (p, lost) = probe(&t, Some(F0));
+    t.submit(
+        0,
+        vec![
+            Segment::new("two", Work::Compute(vec![g.add(2, 0, 1)]))
+                .signal(F0, 2)
+                .keep(p),
+        ],
+    )
+    .unwrap();
+    assert!(t.drain(SECOND).is_err());
+    assert!(stop_reason(&t, SECOND).contains("completion thread of queue 0"));
+    assert_eq!(lost.wait_for(1, SECOND), 1, "never completed: dropped once");
+}
+
+/// MVI-009 I1 on the timeline: a fence id forgotten (its fence destroyed)
+/// starts fresh, so a fence given the same address later does not inherit
+/// the old one's signalled value: its wait is held until its own signal.
+#[test]
+#[ignore = "requires Metal"]
+fn forgotten_fence_starts_fresh() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    g.set(0, 4);
+    let t = g.timeline(cfg(false));
+    t.submit(
+        1,
+        vec![Segment::new("old", Work::Compute(vec![g.add(2, 0, 0)])).signal(F0, 5)],
+    )
+    .unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    assert_eq!(t.fence_value(F0), 5);
+    t.forget_fence(F0);
+    assert_eq!(t.fence_value(F0), 0);
+    t.submit(
+        0,
+        vec![Segment::new("new waits", Work::Compute(vec![g.add(1, 0, 1)])).wait_fence(F0, 1)],
+    )
+    .unwrap();
+    assert!(
+        !t.drain(SECOND).unwrap(),
+        "held: nothing signalled the new fence"
+    );
+    assert_eq!(t.stats().committed[0], 0);
+    t.cpu_signal(F0, 1).unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    assert_eq!(g.get(1), 5);
+}

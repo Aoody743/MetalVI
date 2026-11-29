@@ -285,6 +285,9 @@ pub enum Work {
     Host(Box<dyn FnOnce() -> bool + Send>),
 }
 
+/// Something a segment keeps alive until it retires ([`Segment::keep`]).
+pub type Kept = Arc<dyn std::any::Any + Send + Sync>;
+
 /// A piece of a queue's timeline: waits, then work, then signals and
 /// bottom-of-pipe writes.
 pub struct Segment {
@@ -304,13 +307,33 @@ pub struct Segment {
     /// it runs): the title's deferred texture checks, whose uploads the
     /// hook then flushes.
     pub before: Option<Box<dyn FnOnce() + Send>>,
+    /// Owned until the segment retires: dropped once it is done with
+    /// (completed and its signals given, host work run) or never will be
+    /// (refused, discarded, failed). A committed segment's are shared by its
+    /// command buffer's completion and the encoder's bookkeeping after the
+    /// commit, and dropped by whichever finishes last, with no timeline lock
+    /// held: what they keep (the title's fence its signals and waits name)
+    /// outlives every use of its id here.
+    keep: Vec<Kept>,
     forced: bool,
     held_counted: bool,
 }
 
 impl Segment {
     pub fn new(label: &'static str, work: Work) -> Self {
-        Self { label, waits: Vec::new(), work, signals: Vec::new(), writes: Vec::new(), estimate_ns: 0, observe: None, before: None, forced: false, held_counted: false }
+        Self {
+            label,
+            waits: Vec::new(),
+            work,
+            signals: Vec::new(),
+            writes: Vec::new(),
+            estimate_ns: 0,
+            observe: None,
+            before: None,
+            keep: Vec::new(),
+            forced: false,
+            held_counted: false,
+        }
     }
     pub fn wait_fence(mut self, fence: FenceId, value: u64) -> Self {
         self.waits.push(Wait::Fence { fence, value });
@@ -330,6 +353,13 @@ impl Segment {
     }
     pub fn estimate(mut self, ns: u64) -> Self {
         self.estimate_ns = ns;
+        self
+    }
+    /// Keeps `owned` until the segment retires (see the field). Its drop
+    /// may run on the caller's thread, the encoder thread or a completion
+    /// thread, and may call [`Timeline::forget_fence`].
+    pub fn keep(mut self, owned: impl std::any::Any + Send + Sync) -> Self {
+        self.keep.push(Arc::new(owned));
         self
     }
 
@@ -541,7 +571,14 @@ struct Inner {
     /// The last time anything moved: work started or committed, a
     /// completion, host work finished ([`Config::encoder_stall_ms`]).
     progress_at: Mutex<Instant>,
+    /// Tests: run on the encoder thread between an asynchronous commit and
+    /// its bookkeeping ([`Encoder::enqueued`]).
+    #[cfg(test)]
+    after_commit: Mutex<Option<AfterCommit>>,
 }
+
+#[cfg(test)]
+type AfterCommit = Box<dyn Fn(&Inner, QueueId) + Send + Sync>;
 
 enum Msg {
     Submit(QueueId, Vec<Segment>),
@@ -582,6 +619,9 @@ struct Flight {
     ring: ring::Token,
     /// When it was committed (`VICTORY_METAL_CB_TRACE`).
     committed: Instant,
+    /// Its segments' kept objects (the encoder holds them too until its
+    /// bookkeeping after the commit is done).
+    keeps: Vec<Kept>,
 }
 
 /// `VICTORY_METAL_CB_TRACE=1`: one stderr line per completed command
@@ -663,6 +703,12 @@ impl Inner {
         let event = self.new_event()?;
         fences.insert(fence, FenceState { event: event.clone(), enqueued: 0 });
         Ok((event, 0))
+    }
+
+    fn forget_fence(&self, fence: FenceId) {
+        let gone = lock(&self.fences).remove(&fence);
+        // Its event (and what holds it) goes outside the lock.
+        drop(gone);
     }
 
     fn tag(&self, tag: TagId) -> Result<(SharedEvent, u64, bool)> {
@@ -770,6 +816,12 @@ impl Inner {
         if flight.has_writes {
             qs.writes_out.fetch_sub(1, Ordering::AcqRel);
         }
+        // After its signals were given (or skipped by a stop), with no lock
+        // held: dropping the last reference may destroy a title fence, which
+        // forgets its state here ([`Timeline::forget_fence`]). Before the
+        // budget is given back, so a queue with nothing in flight holds
+        // nothing of this command buffer's.
+        drop(flight.keeps);
         lock(&qs.committed_at).pop_front();
         *lock(&qs.done_at) = Instant::now();
         self.progressed();
@@ -833,6 +885,8 @@ impl Timeline {
             commits: Mutex::new((0, vec![0; n])),
             commits_changed: Condvar::new(),
             progress_at: Mutex::new(Instant::now()),
+            #[cfg(test)]
+            after_commit: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel();
         *lock(&inner.wake) = Some(tx.clone());
@@ -898,7 +952,10 @@ impl Timeline {
     }
 
     fn send(&self, msg: Msg) -> Result<()> {
-        lock(&self.tx).send(msg).map_err(|_| Error("encoder thread gone".into()))
+        let sent = lock(&self.tx).send(msg);
+        // A message not delivered (segments, and what they keep) is dropped
+        // here, after the lock.
+        sent.map_err(|_| Error("encoder thread gone".into()))
     }
 
     /// Hands a queue's segments to the encoder thread. Returns at once,
@@ -942,6 +999,25 @@ impl Timeline {
     /// The fence's completed value (0 if never signalled).
     pub fn fence_value(&self, fence: FenceId) -> u64 {
         lock(&self.inner.fences).get(&fence).map_or(0, |f| f.event.signaled_value())
+    }
+
+    /// Forgets a fence's state (its event and the values signalled and
+    /// enqueued), so a fence given the same id later starts fresh. Command
+    /// buffers already encoded keep the event they use.
+    ///
+    /// Caller contract: call it only once the fence is destroyed and no
+    /// segment that names `fence` is pending, in flight or in the encoder's
+    /// bookkeeping. The owner meets it by keeping the fence alive with
+    /// [`Segment::keep`] on every segment that names it, and calling this
+    /// from the fence's destruction. Forgetting earlier loses state those
+    /// segments rely on: a wait for a signal already committed would wait for
+    /// a new event nothing signals. Not checked here.
+    ///
+    /// Takes the fence map's lock and nothing else. Kept objects are dropped
+    /// only where no timeline lock is held, so a kept object's drop may call
+    /// this.
+    pub fn forget_fence(&self, fence: FenceId) {
+        self.inner.forget_fence(fence);
     }
 
     /// Runs what queues hold at waits that are not met (a present: a wait is
@@ -1124,6 +1200,7 @@ impl Encoder {
         self.unblock_all();
         let n: usize = self.pending.iter().map(VecDeque::len).sum();
         if n > 0 {
+            // No lock held: what the segments keep goes with them.
             for q in &mut self.pending {
                 q.clear();
             }
@@ -1360,6 +1437,13 @@ impl Encoder {
             inner.pending_done(n);
             return false;
         }
+        // What the segments keep, held by this thread until the end of this
+        // step (after the bookkeeping that follows the commit) and shared with
+        // the completion thread; encoding consumes the segments themselves.
+        let keeps: Vec<Kept> = segs
+            .iter_mut()
+            .flat_map(|s| std::mem::take(&mut s.keep))
+            .collect();
         let mut slice = if ring_bytes == 0 { RingSlice::empty(lock(&qs.ring).buffer.clone()) } else { lock(&qs.ring).slice(&token) };
         let _pool = Pool::new();
         let compute = |s: &Segment| matches!(&s.work, Work::Compute(items) if !items.is_empty());
@@ -1481,7 +1565,7 @@ impl Encoder {
         if has_writes {
             qs.writes_out.fetch_add(1, Ordering::AcqRel);
         }
-        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() } };
+        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() }, keeps: keeps.clone() };
         if cfg.sync {
             cb.commit();
             drop(commits);
@@ -1490,10 +1574,15 @@ impl Encoder {
         } else {
             // Hand over before commit: a command buffer nobody finishes is
             // never committed.
-            let handed = self.completion[q].as_ref().is_some_and(|c| c.send(flight).is_ok());
-            if !handed {
+            let lost = match self.completion[q].as_ref() {
+                Some(c) => c.send(flight).err().map(|e| e.0),
+                None => Some(flight),
+            };
+            if let Some(lost) = lost {
                 commits.1[q] = seq - 1;
                 drop(commits);
+                // Not under the commit lock (its writes and kept objects).
+                drop(lost);
                 lock(&qs.in_flight).0 -= 1;
                 lock(&qs.committed_at).pop_back();
                 inner.fault(format!("completion thread of queue {q} is gone"));
@@ -1502,6 +1591,14 @@ impl Encoder {
             }
             cb.commit();
             drop(commits);
+            // The completion thread may already have finished this command
+            // buffer (and dropped its share of `keeps`): ours keeps the fences
+            // named here alive, so no fence made since at the same address can
+            // be given this bookkeeping.
+            #[cfg(test)]
+            if let Some(f) = lock(&inner.after_commit).as_ref() {
+                f(&inner, q);
+            }
             self.enqueued(&signalled, &tagged);
         }
         {
@@ -1509,6 +1606,8 @@ impl Encoder {
             st.encode_ns += started.elapsed().as_nanos() as u64;
             st.callback_ns += callback_ns;
         }
+        // After the bookkeeping, with no lock held (see `Segment::keep`).
+        drop(keeps);
         inner.progressed();
         inner.pending_done(n);
         true
@@ -1542,6 +1641,9 @@ impl Encoder {
     fn host(&mut self, q: QueueId) -> bool {
         let inner = self.inner.clone();
         let s = self.pending[q].pop_front().expect("front exists");
+        // Until its signals were given (or it failed), dropped with no lock
+        // held.
+        let keep = s.keep;
         let Work::Host(run) = s.work else { unreachable!("host segment") };
         if s.forced && !s.waits.is_empty() {
             lock(&inner.stats).forced += 1;
@@ -1585,6 +1687,7 @@ impl Encoder {
                 Err(e) => inner.fault(format!("fence event: {e}")),
             }
         }
+        drop(keep);
         inner.pending_done(1);
         true
     }

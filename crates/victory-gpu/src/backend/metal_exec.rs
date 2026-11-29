@@ -77,6 +77,8 @@ fn timeline() -> Option<&'static Timeline> {
                     tracing::error!(%reason, "Metal safety stop: execution timeline");
                     super::metal::stop_submissions("execution timeline");
                 }),
+                // The fence is alive: the segment that signals it keeps a
+                // reference until after this (`signal`).
                 fence_reached: Box::new(|fence, value| crate::fence::set(fence as This, value)),
                 // What `run_batch` does before encoding: pending remaps and
                 // uploads, then residency.
@@ -252,22 +254,43 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
     }
 }
 
-/// A queue's `Signal`.
+/// A queue's `Signal`. The segment keeps a reference to the fence until it
+/// retires: its completion sets the fence after the title's call returned,
+/// and no other fence may be given its address meanwhile.
 pub(crate) fn signal(kind: u32, fence: This, value: u64) {
     let Some(t) = timeline() else { return };
-    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("signal", Work::None).signal(fence as FenceId, value)]) {
+    // SAFETY: the title's fence argument, which it holds during this call.
+    let kept = unsafe { crate::fence::FenceRef::new(fence) };
+    let id = kept.address() as FenceId;
+    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("signal", Work::None).signal(id, value).keep(kept)]) {
         tracing::warn!(error = %e, "Metal: signal refused by the execution timeline");
     }
 }
 
-/// A queue's `Wait`.
+/// A queue's `Wait`. The segment keeps a reference to the fence until it
+/// retires, so its address names this fence for as long as it waits.
 pub(crate) fn wait(kind: u32, fence: This, value: u64) {
     let Some(t) = timeline() else { return };
     if crate::fence::completed(fence) >= value {
         return;
     }
-    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("wait", Work::None).wait_fence(fence as FenceId, value)]) {
+    // SAFETY: the title's fence argument, which it holds during this call.
+    let kept = unsafe { crate::fence::FenceRef::new(fence) };
+    let id = kept.address() as FenceId;
+    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("wait", Work::None).wait_fence(id, value).keep(kept)]) {
         tracing::warn!(error = %e, "Metal: wait refused by the execution timeline");
+    }
+}
+
+/// A fence's last reference went (`fence.rs`), before its memory is freed:
+/// the timeline forgets its state, so a fence made later at the same address
+/// starts fresh. No segment names it (each keeps a reference while it
+/// does). `TIMELINE.get()`, not `timeline()` or `on()`: a release never
+/// starts the timeline. May run on a completion or the encoder thread
+/// (dropping a segment's reference) with no timeline lock held.
+pub(crate) fn fence_destroyed(fence: This) {
+    if let Some(Some(t)) = TIMELINE.get() {
+        t.forget_fence(fence as FenceId);
     }
 }
 
