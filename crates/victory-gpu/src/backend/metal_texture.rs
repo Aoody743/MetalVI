@@ -1470,7 +1470,7 @@ pub(crate) mod stale {
     use std::sync::Arc;
 }
 
-/// `VICTORY_METAL_TEXTURE_RECHECK=1` (default off for now): title-filled
+/// Texture recheck (on by default; `VICTORY_METAL_TEXTURE_RECHECK=0` off): title-filled
 /// textures that a view heap names now and whose title memory changed after
 /// their Metal copy was filled are found and filled again, a slice of them
 /// each present.
@@ -1587,13 +1587,16 @@ pub(crate) mod recheck {
     pub(crate) fn mode() -> Mode {
         static M: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         *M.get_or_init(|| {
+            // On by default: the title streams textures into memory it reuses,
+            // and a Metal copy filled once went stale (faces with only eyes
+            // and mouth). `=0` turns it off; `bound` is the old experiment.
             let m = match std::env::var("VICTORY_METAL_TEXTURE_RECHECK").as_deref().map(str::trim) {
-                Ok("1") => Mode::All,
+                Ok("0") => Mode::Off,
                 Ok("bound") => Mode::Bound,
-                _ => Mode::Off,
+                _ => Mode::All,
             };
-            if m != Mode::Off {
-                tracing::warn!(?m, "Metal: title-filled textures are checked against their memory and filled again once it settles (VICTORY_METAL_TEXTURE_RECHECK)");
+            if m != Mode::All {
+                tracing::warn!(?m, "Metal: texture recheck not in its default form (VICTORY_METAL_TEXTURE_RECHECK)");
             }
             m
         })

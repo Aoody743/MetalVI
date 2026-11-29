@@ -1248,7 +1248,19 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let at = r.data() as u64;
+    let Some(&other) = targets.get(&at) else {
+        // Not at a writer's start: inside one? (log only, see below)
+        if let Some((&base, &o)) = targets.range(..at).next_back() {
+            let o = resource(o as This);
+            let size = texture_layout(&o.desc).and_then(|l| l.planes.first().map(|p| p.layout.size)).unwrap_or(0);
+            if at < base + size {
+                unmatched_alias(&r.desc, &o.desc, at - base);
+            }
+        }
+        return None;
+    };
+    let other = other as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -1260,7 +1272,53 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         && o.desc.flags & DEPTH == 0
         && target_format(o.desc.format) == o.desc.format
         && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
+    if !same {
+        unmatched_alias(&r.desc, &o.desc, 0);
+    }
     same.then_some(other)
+}
+
+/// A title-filled texture placed in the memory of a texture the host writes
+/// that [`alias_of`] does not match (another size, a block-compressed format
+/// over a UINT one, or inside it): its host copy is filled from title
+/// memory nothing writes, so what the shaders wrote is not seen through it.
+/// Logged once per kind (64 kinds at most) to find the textures behind
+/// faces drawn with eyes and teeth only (K1, 2026-11-30).
+#[cfg(windows)]
+fn unmatched_alias(d: &ResourceDesc, o: &ResourceDesc, offset: u64) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<[u64; 8]>>> = std::sync::Mutex::new(None);
+    let key = [
+        u64::from(d.format),
+        d.width,
+        u64::from(d.height),
+        u64::from(d.mip_levels),
+        u64::from(o.format),
+        o.width,
+        u64::from(o.height),
+        u64::from(offset != 0),
+    ];
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(Default::default);
+        if seen.len() >= 64 || !seen.insert(key) {
+            return;
+        }
+    }
+    tracing::warn!(
+        format = d.format,
+        width = d.width,
+        height = d.height,
+        mips = d.mip_levels,
+        layers = d.depth_or_array_size,
+        writer_format = o.format,
+        writer_width = o.width,
+        writer_height = o.height,
+        writer_mips = o.mip_levels,
+        writer_layers = o.depth_or_array_size,
+        writer_flags = o.flags,
+        offset,
+        "texture placed over shader-written memory is not a view of it (filled from title memory)"
+    );
 }
 
 /// Whether host copies are made on first use. On by default;

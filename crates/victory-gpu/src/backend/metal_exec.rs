@@ -427,11 +427,11 @@ pub(crate) fn settle_for_present(force: bool) -> Option<Vec<(victory_metal::even
 /// Waits until everything given to the queues has run: before page-mapping
 /// changes and presents. `force`: waits not met are passed first (a present:
 /// a wait is not kept across frames).
-/// See [`drain`] (`VICTORY_METAL_DRAIN_FIRST=1`, default off until a game run
-/// with a face check passes).
+/// See [`drain`]: on by default since the K runs of 2026-11-30 (faces right,
+/// no stops); `VICTORY_METAL_DRAIN_FIRST=0` forces at once as before.
 fn drain_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_DRAIN_FIRST").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_DRAIN_FIRST").as_deref().map(str::trim) != Ok("0"))
 }
 
 pub(crate) fn drain(force: bool, why: &'static str) {
@@ -440,7 +440,7 @@ pub(crate) fn drain(force: bool, why: &'static str) {
     }
     let Some(t) = timeline() else { return };
     let _split = super::metal_split::scope(super::metal_split::B::Wait);
-    // `VICTORY_METAL_DRAIN_FIRST=1`: a present first lets everything run that
+    // Drain first (default): a present first lets everything run that
     // can (producers already committed or queued finish, the waits they meet
     // become met) and forces only what is still held after that: waits whose
     // producer never came. Forcing at once dropped every pending segment's

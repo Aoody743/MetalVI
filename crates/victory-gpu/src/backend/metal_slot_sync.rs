@@ -1,6 +1,6 @@
-//! `VICTORY_METAL_SLOT_SAFE=1` (off by default until a game run confirms
-//! it): view heap slots brought up to date before a command buffer is
-//! committed.
+//! View heap slots brought up to date before a command buffer is committed
+//! (on by default since the K runs of 2026-11-30; `VICTORY_METAL_SLOT_SAFE=0`
+//! turns it off).
 //!
 //! A slot of a Metal view heap is written when a dispatch binds it: the
 //! descriptors the title wrote since (`note_slot_dirty`) and the slots a
@@ -25,17 +25,17 @@ use super::{DIRTY_SLOTS, MetalBackend, MetalOp, prep};
 /// cleared once none of its heaps has a write left to sync.
 pub(super) static RECORD_DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// The switch's value: on only for `1`.
+/// The switch's value: on unless `0`.
 pub(crate) fn parse(v: Option<&str>) -> bool {
-    v.is_some_and(|v| v.trim() == "1")
+    v.is_none_or(|v| v.trim() != "0")
 }
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse(std::env::var("VICTORY_METAL_SLOT_SAFE").ok().as_deref());
-        if on {
-            tracing::warn!("VICTORY_METAL_SLOT_SAFE=1: heap slots written or made stale after recording are resolved before each commit");
+        if !on {
+            tracing::warn!("VICTORY_METAL_SLOT_SAFE=0: heap slots written after recording are resolved only at use");
         }
         on
     })
@@ -133,11 +133,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_on_only_for_one() {
-        assert!(!parse(None));
-        assert!(!parse(Some("")));
+    fn the_switch_is_off_only_for_zero() {
+        assert!(parse(None));
+        assert!(parse(Some("")));
         assert!(!parse(Some("0")));
-        assert!(!parse(Some("on")));
+        assert!(!parse(Some(" 0 ")));
         assert!(parse(Some("1")));
     }
 }
