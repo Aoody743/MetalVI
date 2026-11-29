@@ -97,6 +97,16 @@ fn timeline() -> Option<&'static Timeline> {
                     super::metal_split::gpu(start, end);
                     super::metal::timeline_gpu_busy(end.saturating_sub(start));
                 }),
+                // A wait held on the CPU past `VICTORY_METAL_HELD_FORCE_MS`
+                // ran unmet: what it was (the first ones, then every 64th).
+                held_forced: Box::new(|what| {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_multiple_of(64) {
+                        tracing::warn!(n, frame = crate::frame::current(), builder = crate::pipeline::builder_on(), timeline = %what,
+                            "Metal: a segment held at a wait on the CPU too long ran with the wait not met (VICTORY_METAL_HELD_FORCE_MS)");
+                    }
+                }),
             };
             // One segment per command buffer: segments are already cut where
             // the old path cuts command buffers.
@@ -110,6 +120,8 @@ fn timeline() -> Option<&'static Timeline> {
                     let rings: Vec<_> = t.ring_buffers().iter().map(|b| b.handle()).collect();
                     m.add_resident(&rings);
                     m.commit_residency();
+                    #[cfg(feature = "diagnostics")]
+                    stall_watch();
                     Some(t)
                 }
                 Err(e) => {
@@ -119,6 +131,44 @@ fn timeline() -> Option<&'static Timeline> {
             }
         })
         .as_ref()
+}
+
+/// Diagnostics build: a thread that names what the timeline waits for once
+/// it has made no progress for 5 s while it holds work, again every 15 s
+/// while that lasts (the builder runs rtK1/rtK2 of 11-29 went silent: no
+/// fuse, no hang stop, no host phase). With it, the title fences the CPU
+/// waits for ([`crate::fence::cpu_waits`]).
+#[cfg(feature = "diagnostics")]
+fn stall_watch() {
+    let _ = std::thread::Builder::new().name("metal-timeline-stall-watch".into()).spawn(|| {
+        let mut told: Option<std::time::Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let Some(t) = TIMELINE.get().and_then(Option::as_ref) else { continue };
+            if t.stopped().is_some() {
+                return;
+            }
+            let (idle, busy) = t.stall();
+            let waits = crate::fence::cpu_waits(Duration::from_secs(5));
+            if (!busy || idle < Duration::from_secs(5)) && waits.is_empty() {
+                told = None;
+                continue;
+            }
+            if told.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+                continue;
+            }
+            told = Some(std::time::Instant::now());
+            let report = if busy { t.report(Duration::from_millis(500)) } else { "no work held".to_owned() };
+            tracing::warn!(
+                idle_ms = idle.as_millis() as u64,
+                frame = crate::frame::current(),
+                builder = crate::pipeline::builder_on(),
+                timeline = %report,
+                cpu_fence_waits = %waits.join(", "),
+                "Metal: still waiting: the execution timeline made no progress, or the title waits for a fence"
+            );
+        }
+    });
 }
 
 /// Main's rule (`metal::IN_FLIGHT`): residency-set wiring and commits never
@@ -222,7 +272,7 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
             let first = segs.first_mut().unwrap_or(&mut seg);
             for w in waits {
                 let (address, value, ge) = w.as_tag();
-                first.waits.push(exec::Wait::Tag { tag: address, value, ge, met: std::sync::Arc::new(move || w.met()) });
+                first.waits.push(exec::Wait::Tag { tag: address, value, ge, met: std::sync::Arc::new(move || w.timeline_met()) });
             }
         }
         for &i in &order {
@@ -245,7 +295,10 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
         segments.extend(segs);
         segments.push(seg);
     }
-    // Blocks only when the encoder is `max_pending` segments behind.
+    for segment in &mut segments {
+        segment.source_queue = Some(queue);
+    }
+    // Blocks only when this timeline queue reaches its pending budget.
     let _split = super::metal_split::scope(super::metal_split::B::Wait);
     if let Err(e) = t.submit(q, segments) {
         tracing::warn!(error = %e, "Metal: submission refused by the execution timeline");

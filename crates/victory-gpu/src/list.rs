@@ -2076,6 +2076,14 @@ impl ValueWait {
         met
     }
 
+    /// A timeline poll can run during a remap. Do not interpret a transient
+    /// missing mapping as met, or block the encoder behind the remap lock.
+    #[cfg(windows)]
+    pub(crate) fn timeline_met(&self) -> bool {
+        let (at, len) = self.place();
+        crate::watch::title_memory_reading_now(at, len).is_some_and(|_reading| self.met())
+    }
+
     #[cfg(windows)]
     fn holds(&self) -> bool {
         let bytes = if self.wide { 8 } else { 4 };
@@ -2558,6 +2566,23 @@ mod tests {
             assert_eq!(w.holds_for(10), eq, "code {comparison} eq");
             assert_eq!(w.holds_for(11), gt, "code {comparison} gt");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timeline_value_wait_stays_held_during_remap() {
+        let value = 7u64;
+        let wait = ValueWait {
+            address: (&raw const value) as u64,
+            comparison: 3,
+            reference: 7,
+            wide: true,
+        };
+        assert!(wait.timeline_met());
+        let remap = crate::watch::title_memory_remapping();
+        assert!(!wait.timeline_met());
+        drop(remap);
+        assert!(wait.timeline_met());
     }
 
     #[test]
