@@ -1325,6 +1325,81 @@ pub(crate) struct TextureRecorder {
     at: u64,
     /// Hashes replaced since the last checkpoint.
     undo: Vec<(u32, Option<[u8; 32]>)>,
+    /// `textures.check` lines ([`texcheck_on`]).
+    check: Vec<u8>,
+}
+
+/// `VICTORY_METAL_PACKAGE_TEXCHECK=1`: each title-filled texture's Metal
+/// contents, as stored, are compared with its title memory detiled at that
+/// moment, per level and slice (`textures.check`): whether the Metal copy is
+/// stale or was filled from other data. Off by default (it detiles every
+/// title-filled texture of the frame on the CPU once).
+pub(crate) fn texcheck_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_PACKAGE_TEXCHECK").is_ok_and(|v| v == "1"))
+}
+
+/// One `textures.check` line: texture `def`'s Metal contents `bytes` (laid
+/// out as [`TexDef::layout`]) against its title memory detiled now. Per
+/// subresource `level/slice=` `same`, `diff:<percent of bytes>`, `nomem`
+/// (its title memory is not committed) or `err`.
+pub(crate) fn check_line(def: &TexDef, run: u32, bytes: &[u8]) -> String {
+    let head = format!(
+        "tex {} run {run} key {:#x} {}x{}x{} mips {} format {} pixel {}",
+        def.id, def.key, def.width, def.height, def.slices.max(def.depth), def.mips, def.desc.format, def.pixel
+    );
+    let Some((memory, desc)) = crate::resource::texture_memory(def.key as usize as crate::object::This) else {
+        return format!("{head} | no title memory");
+    };
+    let Some(tl) = crate::resource::texture_layout(&desc) else { return format!("{head} at {memory:?} | no layout") };
+    let [plane] = tl.planes.as_slice() else { return format!("{head} at {memory:?} | planes {}", tl.planes.len()) };
+    let layout = &plane.layout;
+    if !layout.addressable() {
+        return format!("{head} at {memory:?} | not addressable");
+    }
+    let Some((subs, total)) = def.layout() else { return format!("{head} at {memory:?} | no Metal layout") };
+    if bytes.len() as u64 != total {
+        return format!("{head} at {memory:?} | Metal bytes {} of {total}", bytes.len());
+    }
+    let committed = {
+        let _reading = crate::watch::title_memory_reading_range(memory as usize, layout.size as usize);
+        victory_metal::chunks::committed_extent(memory as u64, layout.size)
+    };
+    let mut src = vec![0u8; committed as usize];
+    {
+        let _reading = crate::watch::title_memory_reading_range(memory as usize, committed as usize);
+        if victory_metal::chunks::committed_extent(memory as u64, committed) < committed {
+            return format!("{head} at {memory:?} | memory went away");
+        }
+        // SAFETY: verified committed and guarded against remapping.
+        unsafe { std::ptr::copy_nonoverlapping(memory, src.as_mut_ptr(), committed as usize) };
+    }
+    let mut parts = Vec::new();
+    let (mut same, mut diff) = (0u32, 0u32);
+    for s in &subs {
+        let len = (u64::from(s.image) * s.size[2]) as usize;
+        let metal = &bytes[s.offset as usize..s.offset as usize + len];
+        let what = if layout.bytes_from(s.level) > committed {
+            "nomem".to_string()
+        } else {
+            let mut linear = vec![0u8; len];
+            match layout.detile(&src, s.level, s.slice, &mut linear, s.row as usize, s.image as usize) {
+                Err(_) => "err".to_string(),
+                Ok(()) => {
+                    let n = linear.iter().zip(metal).filter(|(a, b)| a != b).count();
+                    if n == 0 {
+                        same += 1;
+                        "same".to_string()
+                    } else {
+                        diff += 1;
+                        format!("diff:{:.1}", n as f64 * 100.0 / len.max(1) as f64)
+                    }
+                }
+            }
+        };
+        parts.push(format!("{}/{}={what}", s.level, s.slice));
+    }
+    format!("{head} at {memory:?} committed {committed}/{} same {same} diff {diff} | {}", layout.size, parts.join(" "))
 }
 
 /// `textures.idx` / `reference/textures.idx` record: `id u32 | epoch u32 | offset u64 | len u64`.
@@ -1358,6 +1433,7 @@ impl TextureRecorder {
             bin: std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(dir.join("textures.bin"))?),
             at: 0,
             undo: Vec::new(),
+            check: Vec::new(),
         })
     }
 
@@ -1410,6 +1486,10 @@ impl TextureRecorder {
             let hash = *blake3::hash(&bytes).as_bytes();
             if self.states[id as usize].hash == Some(hash) {
                 continue;
+            }
+            if texcheck_on() && !def.writable() && !def.twin {
+                self.check.extend_from_slice(check_line(&def, run, &bytes).as_bytes());
+                self.check.push(b'\n');
             }
             if stats.bytes + bytes.len() as u64 > room {
                 return Err("cap reached by textures");
@@ -1483,11 +1563,15 @@ impl TextureRecorder {
             }
         }
         ref_bin.flush()?;
-        Ok(vec![
+        let mut files = vec![
             ("textures.defs", std::mem::take(&mut self.defs)),
             ("textures.idx", std::mem::take(&mut self.idx)),
             ("reference/textures.idx", ref_idx),
-        ])
+        ];
+        if !self.check.is_empty() {
+            files.push(("textures.check", std::mem::take(&mut self.check)));
+        }
+        Ok(files)
     }
 }
 

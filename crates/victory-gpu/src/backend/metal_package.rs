@@ -1768,6 +1768,11 @@ impl Recorder {
             ("pipelines.bin", &pipelines),
             ("reference/memory.idx", &ref_idx),
         ];
+        // `textures.check` (diagnostics, VICTORY_METAL_PACKAGE_TEXCHECK) is
+        // written beside the package, not part of its manifest.
+        if let Some((name, bytes)) = texture_files.get(3) {
+            std::fs::write(self.dir.join(name), bytes)?;
+        }
         let mut hashes = Vec::new();
         for (name, bytes) in files {
             std::fs::write(self.dir.join(name), bytes)?;

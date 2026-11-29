@@ -258,6 +258,8 @@ pub(crate) struct State {
     title_depth_slot: u64,
     #[cfg(feature = "diagnostics")]
     bound_depth: Option<usize>,
+    #[cfg(feature = "diagnostics")]
+    bound_depth_size: Option<(u64, u32)>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -736,6 +738,10 @@ impl State {
         if !ours(depth) {
             self.title_depth_slot = depth;
             self.bound_depth = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
+            self.bound_depth_size = self
+                .bound_depth
+                .and_then(|r| crate::resource::texture_memory(r as This))
+                .map(|(_, d)| (d.width, d.height));
         }
         if !on || handles.len() > TARGET_SLOTS - 1 {
             return (handles.to_vec(), depth);
@@ -2501,6 +2507,8 @@ impl State {
             let now = crate::descriptor::dsv_record(self.title_depth_slot).map(|r| r.resource as usize);
             crate::dsvlog::target_record_at_draw(self.title_depth_slot, self.bound_depth, now, name);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::dsvlog::draw_depth(if self.title_depth_slot != 0 { self.bound_depth_size } else { None }, name);
         let mode = prep::mode();
         if mode == prep::Mode::Off {
             return self.metal_draw_old(m, name, mesh, stages, g, as_triangles, kind);

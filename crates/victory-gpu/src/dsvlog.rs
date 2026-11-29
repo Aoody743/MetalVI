@@ -40,6 +40,43 @@ struct Slots {
 }
 
 static SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+static VIEWS_PER: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+
+/// Metal draws since the last histogram line, by the bound depth target's
+/// size (none: `(0, 0)`) and whether the draw is a cascade shadow draw.
+struct Histogram {
+    since: Option<std::time::Instant>,
+    counts: std::collections::BTreeMap<(u64, u32, bool), u64>,
+}
+
+static HISTOGRAM: Mutex<Histogram> = Mutex::new(Histogram { since: None, counts: std::collections::BTreeMap::new() });
+
+/// A Metal draw with a depth target of `size` (width, height): counted, and
+/// every 10 s a line `depth targets of draws` with the counts since the
+/// last (cascade shadow draws apart), to tell which shadow targets the
+/// title draws into in which scene.
+pub(crate) fn draw_depth(size: Option<(u64, u32)>, draw: &str) {
+    if !on() {
+        return;
+    }
+    let cascade = draw.contains("CascadeShadows");
+    let (w, h) = size.unwrap_or((0, 0));
+    let mut hist = HISTOGRAM.lock().unwrap_or_else(|e| e.into_inner());
+    *hist.counts.entry((w, h, cascade)).or_insert(0) += 1;
+    let now = std::time::Instant::now();
+    let since = *hist.since.get_or_insert(now);
+    if now.duration_since(since).as_secs() >= 10 {
+        let counts: Vec<String> = hist
+            .counts
+            .iter()
+            .map(|((w, h, c), n)| format!("{w}x{h}{}:{n}", if *c { "(cascade)" } else { "" }))
+            .collect();
+        hist.counts.clear();
+        hist.since = Some(now);
+        drop(hist);
+        tracing::info!(counts = counts.join(" "), "depth targets of draws");
+    }
+}
 
 /// The title code that called the device method now running: the return
 /// addresses above it (module offset where one is known).
@@ -106,8 +143,17 @@ pub(crate) fn view_written(handle: u64, resource: usize, words: Option<&[u32; 6]
     if reused {
         REUSED.fetch_add(1, Relaxed);
     }
+    // Per resource its first two views, and every reuse (all capped): the
+    // shadow cube slices alone filled a single cap before the small
+    // targets were made (run char2A).
+    let first_views = {
+        let mut views = VIEWS_PER.lock().unwrap_or_else(|e| e.into_inner());
+        let n = views.get_or_insert_with(HashMap::new).entry(resource).or_insert(0);
+        *n += 1;
+        *n <= 2
+    };
     static LOGGED: AtomicU64 = AtomicU64::new(0);
-    if (new_pair || reused) && LOGGED.fetch_add(1, Relaxed) < LINES {
+    if ((new_pair && first_views) || reused) && LOGGED.fetch_add(1, Relaxed) < 4 * LINES {
         tracing::info!(
             slot = format_args!("{handle:#x}"),
             resource = format_args!("{resource:#x}"),
