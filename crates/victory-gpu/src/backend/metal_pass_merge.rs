@@ -38,6 +38,16 @@
 //!   `VICTORY_METAL_PASS_MERGE_SLOW_MS` (default 25) halves the cap (down to
 //!   2) for the rest of the run, so its GPU time stays far from the 250 ms
 //!   fuse; the clamp, the loop budget and the fuse do not change.
+//!   With `VICTORY_METAL_PASS_MERGE_RECOVER=on` (HOT-1, off by default) the
+//!   cap grows back ([`adapt`]): after [`RECOVER_AFTER`] merged command
+//!   buffers in a row that were full (as many draws as the cap) and ran under
+//!   a quarter of the slow limit, it doubles, up to the configured cap. Twice
+//!   the draws of a run under a quarter of the limit project under half of
+//!   it, so the limit (and the fuse) still bound it. Why (HOT-HANDOFF): in
+//!   game a merged command buffer's GPU interval also holds other queues'
+//!   work and slow clocks, and one long interval at a time ratcheted the cap
+//!   from 64 to 8 for the rest of the run; the frame package replays draw
+//!   the same frame at cap 8 with more passes and more GPU time.
 //!
 //! Merging only extends a command buffer past the estimate cut; nothing that
 //! shared a command buffer before is cut apart, and with the switch off
@@ -76,12 +86,47 @@ pub(crate) fn parse_on(v: Option<&str>) -> bool {
 }
 
 static CAP: AtomicUsize = AtomicUsize::new(0);
+/// Merged command buffers in a row that count toward growing the cap back.
+static FAST_RUNS: AtomicU64 = AtomicU64::new(0);
+/// Full merged command buffers under a quarter of the slow limit, in a row,
+/// before the cap doubles (`VICTORY_METAL_PASS_MERGE_RECOVER=on`).
+pub(crate) const RECOVER_AFTER: u64 = 4;
+
+/// Tests: 1 on, 2 off, 0 the environment.
+#[cfg(test)]
+pub(crate) static RECOVER_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `VICTORY_METAL_PASS_MERGE_RECOVER=on|1`: a halved cap grows back ([`adapt`]).
+pub(crate) fn recover_on() -> bool {
+    #[cfg(test)]
+    match RECOVER_FOR_TEST.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_on(std::env::var("VICTORY_METAL_PASS_MERGE_RECOVER").ok().as_deref()))
+}
+
+/// The cap the run starts with (`VICTORY_METAL_PASS_MERGE_DRAWS`), the most
+/// [`adapt`] grows it back to.
+fn configured_cap() -> usize {
+    #[cfg(test)]
+    if let n @ 1.. = MAX_FOR_TEST.load(Ordering::Relaxed) {
+        return n;
+    }
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| parse_cap(std::env::var("VICTORY_METAL_PASS_MERGE_DRAWS").ok().as_deref()))
+}
+
+#[cfg(test)]
+static MAX_FOR_TEST: AtomicUsize = AtomicUsize::new(0);
 
 /// The most draws one merged run takes now.
 pub(crate) fn cap() -> usize {
     match CAP.load(Ordering::Relaxed) {
         0 => {
-            let n = parse_cap(std::env::var("VICTORY_METAL_PASS_MERGE_DRAWS").ok().as_deref());
+            let n = configured_cap();
             let _ = CAP.compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed);
             CAP.load(Ordering::Relaxed)
         }
@@ -208,8 +253,9 @@ pub(crate) fn group(ops: &[Arc<MetalOp>]) -> Group {
 }
 
 /// Runs merged past the estimate cut, their draws, clears folded, and runs
-/// ended by a barrier, a depth read and the cap; times the cap was halved.
-pub(crate) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// ended by a barrier, a depth read and the cap; times the cap was halved,
+/// times it grew back.
+pub(crate) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Render passes the runs folded clears saved, counted by `run_batch`.
 pub(crate) static FOLDED: AtomicU64 = AtomicU64::new(0);
 
@@ -227,7 +273,7 @@ pub(crate) fn note(g: &Group) {
     if n.is_power_of_two() && n >= 16 {
         let s: Vec<u64> = STATS.iter().map(|v| v.load(Ordering::Relaxed)).collect();
         tracing::info!(runs = s[0], draws = s[1], clears = s[2], ended_by_barrier = s[3], ended_by_depth_read = s[4], ended_by_cap = s[5],
-            cap_halved = s[6], cap = cap(), "Metal: pass merge (draws to the same targets in one render pass)");
+            cap_halved = s[6], cap_grown = s[7], cap = cap(), "Metal: pass merge (draws to the same targets in one render pass)");
     }
 }
 
@@ -248,19 +294,67 @@ fn merged(ops: &[Arc<MetalOp>]) -> bool {
         && ops.iter().any(|o| matches!(&**o, MetalOp::Draw(d) if matches!(d.kind, DrawKind::Indirect { .. })))
 }
 
+/// What one merged command buffer's GPU time does to the cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Adapt {
+    /// The cap from now on.
+    pub(crate) cap: usize,
+    /// Fast full runs in a row after this one.
+    pub(crate) fast_runs: u64,
+}
+
+/// The cap after a merged command buffer of `draws` draws ran `ns` on the
+/// GPU, with the cap at `cap` (configured `max`), `fast_runs` fast full
+/// runs before it, the slow limit `slow_ns`, and growing back on or off
+/// (`recover`). Over the limit: halved (not below 2). With `recover`: a full
+/// run (`draws >= cap`) under a quarter of the limit counts, anything else
+/// over a quarter starts the count again, and the [`RECOVER_AFTER`]-th in a
+/// row doubles the cap (not above `max`).
+pub(crate) fn adapt(cap: usize, max: usize, draws: usize, ns: u64, slow_ns: u64, fast_runs: u64, recover: bool) -> Adapt {
+    if ns > slow_ns {
+        return Adapt { cap: (cap / 2).max(2), fast_runs: 0 };
+    }
+    if !recover || cap >= max {
+        return Adapt { cap, fast_runs: 0 };
+    }
+    if ns > slow_ns / 4 {
+        return Adapt { cap, fast_runs: 0 };
+    }
+    if draws < cap {
+        // (a short run says nothing about a full one; the count stays)
+        return Adapt { cap, fast_runs };
+    }
+    if fast_runs + 1 >= RECOVER_AFTER {
+        return Adapt { cap: (cap * 2).min(max), fast_runs: 0 };
+    }
+    Adapt { cap, fast_runs: fast_runs + 1 }
+}
+
 /// After a command buffer of `ops` ran `ns` on the GPU: a merged one over
-/// the slow limit halves the cap (not below 2).
+/// the slow limit halves the cap (not below 2); with
+/// `VICTORY_METAL_PASS_MERGE_RECOVER=on` fast full ones grow it back
+/// ([`adapt`]).
 pub(crate) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
-    if !on() || ns <= slow_ns() || !merged(ops) {
+    if !on() || !(ns > slow_ns() || recover_on()) || !merged(ops) {
         return;
     }
     let old = cap();
-    let new = (old / 2).max(2);
-    if new < old && CAP.compare_exchange(old, new, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+    let draws = group_capped(ops, usize::MAX).draws();
+    let a = adapt(old, configured_cap(), draws, ns, slow_ns(), FAST_RUNS.load(Ordering::Relaxed), recover_on());
+    FAST_RUNS.store(a.fast_runs, Ordering::Relaxed);
+    if a.cap == old || CAP.compare_exchange(old, a.cap, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    if a.cap < old {
         let n = STATS[6].fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 50 {
-            tracing::warn!(gpu_ns = ns, ops = ops.len(), cap = new, what = %super::inflight::describe(ops),
+            tracing::warn!(gpu_ns = ns, ops = ops.len(), cap = a.cap, what = %super::inflight::describe(ops),
                 "Metal: a merged render pass ran long; fewer draws per merged pass from now on");
+        }
+    } else {
+        let n = STATS[7].fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 50 || n.is_power_of_two() {
+            tracing::info!(gpu_ns = ns, draws, cap = a.cap, grown = n, "Metal: merged render passes ran fast; more draws per merged pass again");
         }
     }
 }
@@ -268,6 +362,14 @@ pub(crate) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
 #[cfg(test)]
 pub(crate) fn set_cap_for_test(n: usize) {
     CAP.store(n, Ordering::Relaxed);
+}
+
+/// Tests: the configured cap [`adapt`] grows back to (0: the environment's),
+/// and the fast-run count cleared.
+#[cfg(test)]
+pub(crate) fn set_max_for_test(n: usize) {
+    MAX_FOR_TEST.store(n, Ordering::Relaxed);
+    FAST_RUNS.store(0, Ordering::Relaxed);
 }
 
 #[cfg(test)]

@@ -22,6 +22,41 @@ fn switches_parse() {
     assert_eq!(parse_cap(Some("16")), 16);
 }
 
+#[test]
+fn cap_halves_when_slow_and_grows_back_only_with_recover() {
+    const SLOW: u64 = 25_000_000;
+    let fast = SLOW / 4;
+    // Over the limit: halved, not below 2, the count cleared, either way.
+    assert_eq!(adapt(64, 64, 64, SLOW + 1, SLOW, 3, true), Adapt { cap: 32, fast_runs: 0 });
+    assert_eq!(adapt(2, 64, 2, SLOW + 1, SLOW, 0, false), Adapt { cap: 2, fast_runs: 0 });
+    // Without recover the cap only goes down (the old rule).
+    for n in 0..10 {
+        assert_eq!(adapt(8, 64, 8, 1, SLOW, n, false), Adapt { cap: 8, fast_runs: 0 });
+    }
+    // With it: four full runs in a row under a quarter double the cap.
+    let mut a = Adapt { cap: 8, fast_runs: 0 };
+    for i in 1..RECOVER_AFTER {
+        a = adapt(a.cap, 64, a.cap, fast, SLOW, a.fast_runs, true);
+        assert_eq!(a, Adapt { cap: 8, fast_runs: i });
+    }
+    a = adapt(a.cap, 64, a.cap, fast, SLOW, a.fast_runs, true);
+    assert_eq!(a, Adapt { cap: 16, fast_runs: 0 });
+    // A short run (fewer draws than the cap) neither counts nor resets.
+    assert_eq!(adapt(16, 64, 5, 1, SLOW, 2, true), Adapt { cap: 16, fast_runs: 2 });
+    // Over a quarter (under the limit) starts the count again.
+    assert_eq!(adapt(16, 64, 16, fast + 1, SLOW, 3, true), Adapt { cap: 16, fast_runs: 0 });
+    // Not above the configured cap.
+    assert_eq!(adapt(48, 64, 48, 1, SLOW, RECOVER_AFTER - 1, true), Adapt { cap: 64, fast_runs: 0 });
+    assert_eq!(adapt(64, 64, 64, 1, SLOW, 0, true), Adapt { cap: 64, fast_runs: 0 });
+    // Down, then back up: slow at 64, four fast full runs at 32.
+    let mut a = adapt(64, 64, 64, SLOW * 2, SLOW, 0, true);
+    for _ in 0..RECOVER_AFTER {
+        a = adapt(a.cap, 64, a.cap, 1_000, SLOW, a.fast_runs, true);
+    }
+    assert_eq!(a.cap, 64);
+    assert!(parse_on(Some("on")) && !parse_on(None));
+}
+
 /// Two 4x4 R32Float colour textures (keys 2 and 3, DXGI R32_FLOAT) and one
 /// depth texture (key 1, a D32_FLOAT companion), as attachments; pipelines
 /// that add 0.25 and multiply by 2 (blending), without depth and with
@@ -373,4 +408,48 @@ fn clears_fold_into_the_load_action() {
     assert_eq!(off, vec![1.25; 16]);
     assert_eq!(on, off);
     assert_eq!((on_buffers, on_passes), (1, 1));
+}
+
+/// `observe` on merged command buffers: a slow one halves the cap; with
+/// `VICTORY_METAL_PASS_MERGE_RECOVER` fast full ones grow it back to the
+/// configured cap, and without it they do not. Not merged (a copy among
+/// the draws) changes nothing.
+#[test]
+#[ignore = "requires Metal"]
+fn observed_merged_command_buffers_adapt_the_cap() {
+    let _pool = victory_metal::Pool::new();
+    let f = Fixture::new();
+    let t = f.targets(false);
+    let run = |n: usize| -> Vec<Arc<MetalOp>> { (0..n).map(|_| f.draw(&f.add, &t, false)).collect() };
+    ON_FOR_TEST.store(1, Ordering::Relaxed);
+    set_max_for_test(16);
+    set_cap_for_test(16);
+    RECOVER_FOR_TEST.store(2, Ordering::Relaxed);
+    observe(&run(16), 30_000_000);
+    assert_eq!(cap(), 8, "a slow merged command buffer halves the cap");
+    for _ in 0..8 {
+        observe(&run(8), 1_000_000);
+    }
+    assert_eq!(cap(), 8, "without recover the cap stays down");
+    RECOVER_FOR_TEST.store(1, Ordering::Relaxed);
+    let mut not_merged = run(8);
+    not_merged.insert(4, f.copy());
+    for _ in 0..8 {
+        observe(&not_merged, 1_000_000);
+    }
+    assert_eq!(cap(), 8, "only merged command buffers count");
+    for _ in 0..RECOVER_AFTER {
+        observe(&run(8), 1_000_000);
+    }
+    assert_eq!(cap(), 16, "four fast full runs double it");
+    for _ in 0..RECOVER_AFTER {
+        observe(&run(16), 1_000_000);
+    }
+    assert_eq!(cap(), 16, "not above the configured cap");
+    observe(&run(16), 30_000_000);
+    assert_eq!(cap(), 8, "slow halves it again");
+    RECOVER_FOR_TEST.store(0, Ordering::Relaxed);
+    ON_FOR_TEST.store(0, Ordering::Relaxed);
+    set_max_for_test(0);
+    set_cap_for_test(DEFAULT_DRAWS);
 }
