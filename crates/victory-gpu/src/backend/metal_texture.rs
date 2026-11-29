@@ -1513,6 +1513,96 @@ pub(crate) mod recheck {
         memory: u64,
         bytes: u64,
         print: [u8; 16],
+        /// The memory's fingerprint at the last look, when it differed from
+        /// `print`: filled again only once a later look sees the same
+        /// (settled; not while the title or the GPU is still writing it).
+        pending: Option<[u8; 16]>,
+        /// Times filled again; past `MOST_REFILLS` the texture's memory
+        /// counts as written all the time (by the title every frame, or by
+        /// shaders through another resource) and is left alone.
+        refills: u32,
+    }
+
+    /// See [`Entry::refills`].
+    const MOST_REFILLS: u32 = 3;
+
+    /// What a look at a texture's memory (fingerprint `now`) decides.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Look {
+        /// As filled.
+        Same,
+        /// Changed, and not (yet) the same as at the last look.
+        Waiting,
+        /// Changed and settled: fill again.
+        Refill,
+        /// Changed and settled, but filled again `MOST_REFILLS` times already.
+        Volatile,
+    }
+
+    fn look(e: &mut Entry, now: [u8; 16]) -> Look {
+        if now == e.print {
+            e.pending = None;
+            return Look::Same;
+        }
+        let settled = e.pending == Some(now);
+        e.pending = Some(now);
+        if !settled {
+            Look::Waiting
+        } else if e.refills >= MOST_REFILLS {
+            Look::Volatile
+        } else {
+            Look::Refill
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_change_is_filled_again_once_settled_and_not_past_the_most() {
+        let mut e = Entry { memory: 0, bytes: 0, print: [1; 16], pending: None, refills: 0 };
+        assert_eq!(look(&mut e, [1; 16]), Look::Same);
+        assert_eq!(look(&mut e, [2; 16]), Look::Waiting, "first look at a change");
+        assert_eq!(look(&mut e, [3; 16]), Look::Waiting, "still being written");
+        assert_eq!(look(&mut e, [3; 16]), Look::Refill, "the same twice: settled");
+        // The fill makes [3] the print (note_fill keeps the count).
+        e = Entry { memory: 0, bytes: 0, print: [3; 16], pending: None, refills: 3 };
+        assert_eq!(look(&mut e, [4; 16]), Look::Waiting);
+        assert_eq!(look(&mut e, [4; 16]), Look::Volatile, "filled again three times already");
+        assert_eq!(look(&mut e, [3; 16]), Look::Same, "back to what was filled");
+        assert_eq!(e.pending, None);
+    }
+
+    /// `VICTORY_METAL_TEXTURE_RECHECK`: unset / `0` off; `1` every filled
+    /// texture, round robin (the form of runs char3U2/V); `bound` only those
+    /// a view heap names (heaps scanned every `MIN_ROUND_FRAMES` presents;
+    /// the form that 3 of 3 runs that reached the arrest scene stopped with
+    /// a runaway `CS_CollectTriangles_Meshlets` command buffer: experiments
+    /// only).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Mode {
+        Off,
+        All,
+        Bound,
+    }
+
+    pub(crate) fn mode() -> Mode {
+        static M: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        *M.get_or_init(|| {
+            let m = match std::env::var("VICTORY_METAL_TEXTURE_RECHECK").as_deref().map(str::trim) {
+                Ok("1") => Mode::All,
+                Ok("bound") => Mode::Bound,
+                _ => Mode::Off,
+            };
+            if m != Mode::Off {
+                tracing::warn!(?m, "Metal: title-filled textures are checked against their memory and filled again once it settles (VICTORY_METAL_TEXTURE_RECHECK)");
+            }
+            m
+        })
+    }
+
+    /// `VICTORY_METAL_TEXTURE_RECHECK_LOG=1`: one line per texture filled again.
+    fn log_each() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_METAL_TEXTURE_RECHECK_LOG").is_ok_and(|v| v.trim() == "1"))
     }
 
     /// Texture view id -> the texture handle it views.
@@ -1520,7 +1610,7 @@ pub(crate) mod recheck {
 
     /// A view of texture `handle` was made with id `id`.
     pub(crate) fn note_view(id: u64, handle: usize) {
-        if on() {
+        if mode() == Mode::Bound {
             VIEWS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, handle);
         }
     }
@@ -1549,17 +1639,7 @@ pub(crate) mod recheck {
     static STATE: Mutex<Option<State>> = Mutex::new(None);
 
     pub(crate) fn on() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            // Off by default until the bound-only form (063ef31) has its
-            // A/B pairs in game; `=1` turns it on (runs char3U2/V: faces
-            // right with the earlier all-copies form).
-            let on = std::env::var("VICTORY_METAL_TEXTURE_RECHECK").is_ok_and(|v| v.trim() == "1");
-            if on {
-                tracing::warn!("Metal: title-filled textures are checked against their memory and filled again (VICTORY_METAL_TEXTURE_RECHECK=1)");
-            }
-            on
-        })
+        mode() != Mode::Off
     }
 
     fn budgets() -> (u64, u64) {
@@ -1588,8 +1668,11 @@ pub(crate) mod recheck {
         if !on() || tiled.is_empty() {
             return;
         }
-        let e = Entry { memory, bytes: tiled.len() as u64, print: print(tiled) };
-        STATE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(State::default).prints.insert(t.texture.handle() as usize, e);
+        let key = t.texture.handle() as usize;
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let prints = &mut g.get_or_insert_with(State::default).prints;
+        let refills = prints.get(&key).map_or(0, |e| e.refills);
+        prints.insert(key, Entry { memory, bytes: tiled.len() as u64, print: print(tiled), pending: None, refills });
     }
 
     /// Fingerprint of the memory now; `None` if it is not all committed.
@@ -1606,7 +1689,8 @@ pub(crate) mod recheck {
     static ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// Since the start: fingerprints compared, found changed, filled again.
-    pub(crate) static COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    /// (and, last, changes left alone: memory written all the time).
+    pub(crate) static COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
     /// Once a present.
     pub(crate) fn tick(m: &MetalBackend, frame: u64) {
@@ -1635,16 +1719,25 @@ pub(crate) mod recheck {
                 st.cursor >= st.order.len()
             };
             if rebuild {
-                // A new round: what is bound now, and which textures still exist.
-                let bound = bound_now(m);
-                let alive: std::collections::HashSet<usize> =
-                    m.textures.lock().unwrap_or_else(|e| e.into_inner()).values().flatten().map(|t| t.texture.handle() as usize).collect();
+                // A new round. `bound`: what is bound now, and which textures
+                // still exist (scans of the heaps and of the backend's
+                // textures). `1`: every print, nothing scanned (textures the
+                // backend dropped are forgotten when a refill misses them).
+                let (bound, alive) = if mode() == Mode::Bound {
+                    let alive: std::collections::HashSet<usize> =
+                        m.textures.lock().unwrap_or_else(|e| e.into_inner()).values().flatten().map(|t| t.texture.handle() as usize).collect();
+                    (Some(bound_now(m)), Some(alive))
+                } else {
+                    (None, None)
+                };
                 let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(st) = g.as_mut() else { return };
                 let before = st.prints.len();
-                st.prints.retain(|k, _| alive.contains(k));
+                if let Some(alive) = &alive {
+                    st.prints.retain(|k, _| alive.contains(k));
+                }
                 let forgotten = (before - st.prints.len()) as u64;
-                st.order = st.prints.keys().copied().filter(|k| bound.contains(k)).collect();
+                st.order = st.prints.keys().copied().filter(|k| bound.as_ref().is_none_or(|b| b.contains(k))).collect();
                 st.cursor = 0;
                 st.rebuilt = frame;
                 st.round = [st.prints.len() as u64, st.order.len() as u64, forgotten];
@@ -1666,20 +1759,29 @@ pub(crate) mod recheck {
                 st.cursor = end;
                 out
             };
-            let mut found = Vec::new();
+            let mut seen = Vec::new();
             for (k, memory, bytes, was) in batch {
                 looked += 1;
-                if now(memory, bytes).is_some_and(|p| p != was) {
-                    found.push(k);
+                if let Some(p) = now(memory, bytes) {
+                    seen.push((k, p, p != was));
                 }
             }
-            if !found.is_empty() {
-                COUNTS[1].fetch_add(found.len() as u64, Relaxed);
+            if !seen.is_empty() {
                 let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(st) = g.as_mut() {
-                    for k in found {
-                        if !st.changed.contains(&k) {
-                            st.changed.push(k);
+                    for (k, p, _) in seen {
+                        let Some(e) = st.prints.get_mut(&k) else { continue };
+                        match look(e, p) {
+                            Look::Same | Look::Waiting => {}
+                            Look::Volatile => {
+                                COUNTS[3].fetch_add(1, Relaxed);
+                            }
+                            Look::Refill => {
+                                COUNTS[1].fetch_add(1, Relaxed);
+                                if !st.changed.contains(&k) {
+                                    st.changed.push(k);
+                                }
+                            }
                         }
                     }
                 }
@@ -1703,6 +1805,9 @@ pub(crate) mod recheck {
                 taken += e.bytes;
                 out.push((k, e.memory, e.bytes));
                 st.changed.pop();
+                if let Some(e) = st.prints.get_mut(&k) {
+                    e.refills += 1;
+                }
             }
             out
         };
@@ -1722,6 +1827,17 @@ pub(crate) mod recheck {
         let mut filled = 0u64;
         for t in &textures {
             if let Some(&mem) = want.get(&(t.texture.handle() as usize)) {
+                if log_each() {
+                    tracing::info!(
+                        frame,
+                        memory = format_args!("{mem:#x}"),
+                        size = ?[t.desc.width, u64::from(t.desc.height), u64::from(t.desc.depth_or_array_size)],
+                        mips = t.mips,
+                        format = t.desc.format,
+                        flags = format_args!("{:#x}", t.desc.flags),
+                        "Metal: texture recheck: filled again"
+                    );
+                }
                 m.fill(t, mem as *const u8, t.mips);
                 filled += 1;
             }
@@ -1749,6 +1865,7 @@ pub(crate) mod recheck {
                 compared_so_far = COUNTS[0].load(Relaxed),
                 changed_so_far = COUNTS[1].load(Relaxed),
                 filled_so_far = total,
+                left_alone_so_far = COUNTS[3].load(Relaxed),
                 ms = began.elapsed().as_millis() as u64,
                 "Metal: title-filled textures whose memory changed filled again"
             );
