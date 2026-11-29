@@ -57,6 +57,16 @@ fn indirect(op: &MetalOp) -> bool {
 }
 
 /// A short name of an operation's kind, for the split log.
+fn pipe_name(op: &MetalOp) -> Option<&str> {
+    let name = match op {
+        MetalOp::Dispatch(c) => c.pso.name.as_str(),
+        MetalOp::DispatchIndirect(c) => c.pso.name.as_str(),
+        MetalOp::Draw(d) => d.pso.name.as_str(),
+        _ => return None,
+    };
+    (!name.is_empty()).then_some(name)
+}
+
 pub(super) fn kind(op: &MetalOp) -> &'static str {
     match op {
         MetalOp::Dispatch(_) => "dispatch",
@@ -666,6 +676,7 @@ fn observe_shared(ops: &[Arc<MetalOp>], ns: u64, estimate_ns: u64) {
 pub(super) static RUN_NS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn gpu_busy(gpu_ns: u64, ops: &[Arc<MetalOp>]) {
+    crate::backend::metal_pass_timing::note_buffer(gpu_ns, ops.iter().map(|op| (kind(op), pipe_name(op))));
     gpu_busy_as(gpu_ns, ops.len() as u64, ops.first().map(|op| kind(op)));
 }
 

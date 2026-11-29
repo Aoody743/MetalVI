@@ -19,6 +19,10 @@ mod metal_budget;
 // windows-only (metal_texture.rs).
 #[cfg(any(windows, test))]
 mod metal_texture_budget;
+// T4.1: rank command-buffer GPU time by the pipelines in the buffer.
+// The accounting is pure and tested on macOS; the call sits in metal_work.
+#[cfg(any(windows, test))]
+mod metal_pass_timing;
 pub(crate) mod metal_defaults;
 #[cfg(any(windows, test))]
 mod metal_phase;
