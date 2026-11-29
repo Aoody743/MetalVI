@@ -1313,6 +1313,8 @@ struct TexState {
     hash: Option<[u8; 32]>,
     written: bool,
     unread: bool,
+    /// Left out by [`TextureRecorder::snapshot_reach`] for its cap.
+    reach_skipped: bool,
 }
 
 /// Texture ids, definitions and contents of a recording.
@@ -1414,6 +1416,11 @@ pub(crate) struct TexStats {
     pub(crate) unread: u64,
     pub(crate) twins: u64,
     pub(crate) reference: u64,
+    /// Of `versions` / `bytes`: textures only a heap slot no op resolved
+    /// names (`Recorder::heap_reach`), and those left out for the cap.
+    pub(crate) reach_textures: u64,
+    pub(crate) reach_bytes: u64,
+    pub(crate) reach_skipped: u64,
 }
 
 /// The texture files before a run ([`TextureRecorder::rollback`]).
@@ -1449,7 +1456,7 @@ impl TextureRecorder {
         stats.textures += 1;
         stats.unread += unread as u64;
         stats.twins += def.twin as u64;
-        self.states.push(TexState { def, hash: None, written: false, unread });
+        self.states.push(TexState { def, hash: None, written: false, unread, reach_skipped: false });
         self.ids.insert(key, id);
         id
     }
@@ -1491,7 +1498,7 @@ impl TextureRecorder {
                 self.check.extend_from_slice(check_line(&def, run, &bytes).as_bytes());
                 self.check.push(b'\n');
             }
-            if stats.bytes + bytes.len() as u64 > room {
+            if stats.bytes - stats.reach_bytes + bytes.len() as u64 > room {
                 return Err("cap reached by textures");
             }
             if self.bin.write_all(&bytes).is_err() {
@@ -1506,6 +1513,56 @@ impl TextureRecorder {
             stats.bytes += bytes.len() as u64;
             stats.versions += 1;
             self.states[id as usize].hash = Some(hash);
+        }
+        Ok(())
+    }
+
+    /// [`Self::snapshot`] for textures only a heap slot no op resolved names
+    /// (shaders may pick them by index): each recorded once (later changes
+    /// are not followed; the title rarely rewrites a texture within a
+    /// frame), smallest first, until `cap` bytes of them; the rest are left
+    /// out (`reach_skipped`) instead of stopping the recording.
+    pub(crate) fn snapshot_reach(&mut self, m: &MetalBackend, map: &TexMap, ids: &BTreeSet<u32>, run: u32, cap: u64, stats: &mut TexStats) -> Result<(), &'static str> {
+        let mut todo: Vec<(u64, u32)> = ids
+            .iter()
+            .filter(|&&id| {
+                let s = &self.states[id as usize];
+                !s.unread && s.hash.is_none() && !s.reach_skipped
+            })
+            .filter_map(|&id| self.states[id as usize].def.layout().map(|(_, total)| (total, id)))
+            .collect();
+        todo.sort_unstable();
+        for (total, id) in todo {
+            if stats.reach_bytes + total > cap {
+                self.states[id as usize].reach_skipped = true;
+                stats.reach_skipped += 1;
+                continue;
+            }
+            let def = self.states[id as usize].def;
+            let Some(t) = map.textures.get(&(def.key as usize)) else { continue };
+            let Some(bytes) = read_metal_texture(m, t, &def) else {
+                self.states[id as usize].unread = true;
+                stats.unread += 1;
+                continue;
+            };
+            if texcheck_on() && !def.writable() && !def.twin {
+                self.check.extend_from_slice(check_line(&def, run, &bytes).as_bytes());
+                self.check.push(b'\n');
+            }
+            if self.bin.write_all(&bytes).is_err() {
+                return Err("textures.bin could not be written");
+            }
+            self.undo.push((id, self.states[id as usize].hash));
+            put_u32(&mut self.idx, id);
+            put_u32(&mut self.idx, run);
+            put_u64(&mut self.idx, self.at);
+            put_u64(&mut self.idx, bytes.len() as u64);
+            self.at += bytes.len() as u64;
+            stats.bytes += bytes.len() as u64;
+            stats.versions += 1;
+            stats.reach_bytes += bytes.len() as u64;
+            stats.reach_textures += 1;
+            self.states[id as usize].hash = Some(*blake3::hash(&bytes).as_bytes());
         }
         Ok(())
     }
