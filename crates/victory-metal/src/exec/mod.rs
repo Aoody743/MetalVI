@@ -280,11 +280,6 @@ pub struct Hooks {
     /// on the GPU: what it holds and what it waited for. GPU waits whose
     /// signal is committed are kept ([`Config::force_keeps_gpu_waits`]).
     pub forced_unmet: Box<dyn Fn(&str) + Send + Sync>,
-    /// After [`Hooks::prepare`]: GPU waits every command buffer about to be
-    /// encoded must start with (work committed elsewhere that it reads,
-    /// e.g. texture uploads committed without a CPU wait). Each event's
-    /// signal must already be committed.
-    pub prepared_waits: Box<dyn Fn() -> Vec<(SharedEvent, u64)> + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -297,7 +292,6 @@ impl Default for Hooks {
             completed: Box::new(|_, _, _| {}),
             held_forced: Box::new(|_| {}),
             forced_unmet: Box::new(|_| {}),
-            prepared_waits: Box::new(Vec::new),
         }
     }
 }
@@ -1737,7 +1731,7 @@ impl Encoder {
             Ready::Now(w) if front_host && !w.is_empty() => Ready::Held,
             r => r,
         };
-        let mut gpu_waits = match ready {
+        let gpu_waits = match ready {
             Ready::Now(w) => w,
             Ready::Held if cfg.held_force_ms > 0 && self.blocked[q].open.is_some_and(|(cause, since)| {
                 cause == Blocked::Held && since.elapsed() >= Duration::from_millis(cfg.held_force_ms)
@@ -1835,7 +1829,6 @@ impl Encoder {
             inner.pending_done(q, n);
             return false;
         }
-        gpu_waits.extend((inner.hooks.prepared_waits)().into_iter().map(|(event, value)| (event, value, false)));
         // What the segments keep, held by this thread until the end of this
         // step (after the bookkeeping that follows the commit) and shared with
         // the completion thread; encoding consumes the segments themselves.

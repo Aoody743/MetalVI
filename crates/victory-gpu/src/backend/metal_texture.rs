@@ -247,49 +247,6 @@ struct PendingCopy {
 pub(crate) struct PendingUploads {
     arena: Option<UploadArena>,
     copies: Vec<PendingCopy>,
-    /// `VICTORY_METAL_UPLOAD_ASYNC=1`: arenas whose upload command buffer
-    /// may still read them, with the upload value it signals.
-    retired: Vec<(u64, UploadArena)>,
-}
-
-/// `VICTORY_METAL_UPLOAD_ASYNC=1` (default off): texture uploads are
-/// committed without a CPU wait. Each upload command buffer waits for the
-/// previous one's value and signals the next on [`upload_event`]; timeline
-/// command buffers start with a GPU wait for the last value committed
-/// ([`upload_wait`]); other callers of `flush_uploads` still wait on the CPU.
-/// The staging arena stays untouched until its value is reached (a pool of
-/// up to [`UPLOAD_ARENAS`]). Before, every flush waited for the GPU on the
-/// encoder thread: 3.3 s of 64 frames (52 ms a frame) in the 11-29 A runs.
-pub(crate) fn upload_async() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_UPLOAD_ASYNC").as_deref() == Ok("1"))
-}
-
-const UPLOAD_ARENAS: usize = 4;
-
-/// The last upload value committed (0: none).
-static UPLOAD_VALUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The shared event upload command buffers signal (made on first use).
-pub(crate) fn upload_event(device: &victory_metal::Device) -> Option<&'static victory_metal::events::SharedEvent> {
-    static EVENT: std::sync::OnceLock<Option<victory_metal::events::SharedEvent>> = std::sync::OnceLock::new();
-    EVENT.get_or_init(|| victory_metal::events::SharedEvent::new(device).ok()).as_ref()
-}
-
-/// The GPU wait a command buffer needs to read every upload committed so
-/// far, if one is still running.
-pub(crate) fn upload_wait(device: &victory_metal::Device) -> Option<(victory_metal::events::SharedEvent, u64)> {
-    let value = UPLOAD_VALUE.load(std::sync::atomic::Ordering::Acquire);
-    let event = upload_event(device)?;
-    (value > 0 && event.signaled_value() < value).then(|| (event.clone(), value))
-}
-
-/// Waits on the CPU until every upload committed so far has run (2 s).
-fn wait_uploads(device: &victory_metal::Device) -> bool {
-    match upload_wait(device) {
-        Some((event, value)) => event.wait_until_signaled(value, 2000),
-        None => true,
-    }
 }
 
 // SAFETY: only accessed under `MetalBackend::pending_uploads`.
@@ -298,27 +255,6 @@ unsafe impl Send for PendingUploads {}
 impl PendingUploads {
     fn ensure_arena(&mut self, device: &victory_metal::Device) -> Option<&mut UploadArena> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-        if self.arena.is_none() && !self.retired.is_empty() {
-            // An arena whose upload has run, else (pool full) the oldest
-            // once it has.
-            let event = upload_event(device)?;
-            let done = event.signaled_value();
-            let pick = self.retired.iter().position(|(v, _)| *v <= done).or_else(|| {
-                (self.retired.len() >= UPLOAD_ARENAS).then_some(0).filter(|_| event.wait_until_signaled(self.retired[0].0, 2000))
-            });
-            match pick {
-                Some(i) => {
-                    let (_, mut a) = self.retired.remove(i);
-                    a.cursor = 0;
-                    self.arena = Some(a);
-                }
-                None if self.retired.len() >= UPLOAD_ARENAS => {
-                    tracing::error!("Metal: texture uploads did not run within 2 s; staging arenas all busy");
-                    return None;
-                }
-                None => {}
-            }
-        }
         if self.arena.is_none() {
             // SAFETY: fresh page-aligned 32 MiB upload arena freed on Drop.
             let mem = unsafe { VirtualAlloc(std::ptr::null(), UPLOAD_ARENA_BYTES as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -340,48 +276,20 @@ impl PendingUploads {
         self.arena.as_mut()
     }
 
-    fn flush(&mut self, queue: &victory_metal::Queue, device: &victory_metal::Device) -> bool {
-        self.flush_mode(queue, device, upload_async())
-    }
-
-    /// [`Self::flush`] with the upload mode given (tests).
-    fn flush_mode(&mut self, queue: &victory_metal::Queue, device: &victory_metal::Device, unwaited: bool) -> bool {
+    fn flush(&mut self, queue: &victory_metal::Queue) -> bool {
         if self.copies.is_empty() {
             return true;
         }
-        let event = if unwaited { upload_event(device) } else { None };
-        let mut value = 0;
         let succeeded = if let Some(arena) = &mut self.arena
             && let Some(buf) = &arena.buffer
             && let Ok(cb) = queue.command_buffer()
+            && let Ok(mut blit) = cb.blit_encoder()
         {
-            if let Some(event) = event {
-                // In order: after the previous upload (its value), then ours.
-                let last = UPLOAD_VALUE.load(std::sync::atomic::Ordering::Acquire);
-                if last > 0 {
-                    cb.encode_wait_for_event(event, last);
-                }
-                value = last + 1;
+            for c in &self.copies {
+                blit.copy_from_buffer_to_texture(buf, c.offset, c.row, c.image, c.size, &c.texture, c.slice, c.mip, [0, 0, 0]);
             }
-            match cb.blit_encoder() {
-                Ok(mut blit) => {
-                    for c in &self.copies {
-                        blit.copy_from_buffer_to_texture(buf, c.offset, c.row, c.image, c.size, &c.texture, c.slice, c.mip, [0, 0, 0]);
-                    }
-                    blit.finish();
-                    match event {
-                        Some(event) => {
-                            cb.encode_signal_event(event, value);
-                            // Committed here: timeline command buffers wait
-                            // for it by event and must not wait for a command
-                            // buffer still queued (`commit_now`).
-                            super::metal::commit_now(&cb)
-                        }
-                        None => super::metal::submit_checked(&cb, &[], true, "texture uploads").is_ok(),
-                    }
-                }
-                Err(_) => false,
-            }
+            blit.finish();
+            super::metal::submit_checked(&cb, &[], true, "texture uploads").is_ok()
         } else {
             false
         };
@@ -389,12 +297,7 @@ impl PendingUploads {
             return false;
         }
         self.copies.clear();
-        if event.is_some() {
-            UPLOAD_VALUE.store(value, std::sync::atomic::Ordering::Release);
-            if let Some(a) = self.arena.take() {
-                self.retired.push((value, a));
-            }
-        } else if let Some(arena) = &mut self.arena {
+        if let Some(arena) = &mut self.arena {
             arena.cursor = 0;
         }
         true
@@ -402,29 +305,13 @@ impl PendingUploads {
 }
 
 impl MetalBackend {
-    /// Commits the queued uploads; when it returns they have run (with
-    /// `VICTORY_METAL_UPLOAD_ASYNC=1`, after a CPU wait for them).
     pub(crate) fn flush_uploads(&self) -> bool {
-        if !self.flush_uploads_unwaited() {
-            return false;
-        }
-        if upload_async() && !wait_uploads(&self.device) {
-            super::metal::stop_submissions("texture uploads did not run within 2 s");
-            return false;
-        }
-        true
-    }
-
-    /// Commits the queued uploads. With `VICTORY_METAL_UPLOAD_ASYNC=1` it
-    /// does not wait for them: the caller's command buffer must start with
-    /// [`upload_wait`] (the execution timeline's `prepared_waits`).
-    pub(crate) fn flush_uploads_unwaited(&self) -> bool {
         if self.uploads_pending.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return true;
         }
         let _split = super::metal_split::scope(super::metal_split::B::Texture);
         let mut uploads = self.pending_uploads.lock().unwrap_or_else(|e| e.into_inner());
-        if !uploads.flush(&self.queue, &self.device) {
+        if !uploads.flush(&self.queue) {
             super::metal::stop_submissions("texture upload could not complete");
             return false;
         }
@@ -754,7 +641,7 @@ impl MetalBackend {
                 let need = total.next_multiple_of(256);
                 let mut uploads = self.pending_uploads.lock().unwrap_or_else(|e| e.into_inner());
                 if uploads.arena.as_ref().is_some_and(|a| a.cursor + need > a.capacity) {
-                    if !uploads.flush(&self.queue, &self.device) {
+                    if !uploads.flush(&self.queue) {
                         super::metal::stop_submissions("texture upload arena could not flush");
                         return prev_first_mip;
                     }
@@ -1985,7 +1872,3 @@ pub(crate) mod recheck {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "metal_upload_async_tests.rs"]
-mod upload_async_tests;
