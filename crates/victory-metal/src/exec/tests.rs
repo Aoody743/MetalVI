@@ -1676,6 +1676,21 @@ impl Drop for Probe {
     }
 }
 
+/// Why `t` stopped, once that is published. `fault` marks the timeline
+/// stopped before it stores the reason, so a drain may report the stop
+/// while `stopped()` still reads an empty reason; waits up to `timeout`
+/// for it (every fault gives one).
+fn stop_reason(t: &Timeline, timeout: Duration) -> String {
+    let until = Instant::now() + timeout;
+    loop {
+        match t.stopped() {
+            Some(r) if !r.is_empty() => return r,
+            _ if Instant::now() >= until => return t.stopped().unwrap_or_default(),
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
 /// A probe for `t` that forgets `fence` when it goes, and its drops.
 fn probe(t: &Timeline, fence: Option<FenceId>) -> (Probe, Arc<Dropped>) {
     let dropped = Arc::new(Dropped::default());
@@ -1885,7 +1900,7 @@ fn kept_objects_retire_once_when_dropped() {
     t.submit(0, vec![Segment::new("bad", encode).signal(F0, 1).keep(p)])
         .unwrap();
     assert!(t.drain(SECOND).is_err());
-    assert!(t.stopped().unwrap().contains("encoding failed"));
+    assert!(stop_reason(&t, SECOND).contains("encoding failed"));
     assert_eq!(failed.wait_for(1, SECOND), 1, "encoding failed");
     // `prepare` fails.
     let hooks = Hooks {
@@ -1932,11 +1947,7 @@ fn kept_objects_retire_once_when_dropped() {
     )
     .unwrap();
     assert!(t.drain(SECOND).is_err());
-    assert!(
-        t.stopped()
-            .unwrap()
-            .contains("completion thread of queue 0")
-    );
+    assert!(stop_reason(&t, SECOND).contains("completion thread of queue 0"));
     assert_eq!(lost.wait_for(1, SECOND), 1, "never completed: dropped once");
 }
 

@@ -120,6 +120,11 @@ pub(crate) fn run_metal_checked(ops: &MetalOps) -> bool {
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Held by `release_held` while it serves queues: one caller at a time, so
+/// a queue's submissions keep their order.
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -374,8 +379,6 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -1403,9 +1406,14 @@ mod tests {
     /// first; only a present's forced release skips waits, and no test
     /// presents), and by the time `fence::signal(gate)` returns the signal
     /// was given, because every `release_held` serves queues under one lock
-    /// and takes a queue off the list only after giving what it held. CPU
-    /// only: no device, host GPU, Metal or timeline is made (the timeline
-    /// is off in unit tests).
+    /// and takes a queue off the list only after giving what it held. That
+    /// return may come from the empty-list fast path while another test's
+    /// `release_held` is still inside this queue (it takes the queue off the
+    /// list before letting go of the queue's `held` lock), so the test
+    /// waits for that call to finish (`RELEASING`) before it asserts and
+    /// releases the queue; no later call can reach the queue once it is off
+    /// the list. CPU only: no device, host GPU, Metal or timeline is made
+    /// (the timeline is off in unit tests).
     #[cfg(windows)]
     #[test]
     fn held_signal_keeps_its_fence_until_it_is_given() {
@@ -1436,6 +1444,8 @@ mod tests {
         assert_eq!(watched.destroyed(), None);
         // The wait is met: the queue gives the signal, then lets go.
         assert_eq!(crate::fence::signal(gate, 1), S_OK);
+        // Whichever call gave the signal is done with the queue.
+        drop(lock(&RELEASING));
         assert_eq!(
             watched.destroyed(),
             Some(5),
