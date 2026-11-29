@@ -1478,7 +1478,13 @@ impl MetalBackend {
                             tracing::info!(max = c.max, stride = c.stride, kind = "dispatch", "Metal: large ExecuteIndirect max_count");
                         }
                     }
-                    if let Some(tr) = TRANSLATOR.get_or_init(|| victory_metal::indirect::IndirectTranslator::new(&self.device).ok()) {
+                    // the structure builder's own budget (`VICTORY_RT_INDIRECT_GROUPS`)
+                    static BUILDER_TRANSLATOR: std::sync::OnceLock<Option<victory_metal::indirect::IndirectTranslator>> = std::sync::OnceLock::new();
+                    let tr = match crate::pipeline::builder_indirect_budget().filter(|_| crate::pipeline::is_builder_name(&c.pso.name)) {
+                        Some(b) => BUILDER_TRANSLATOR.get_or_init(|| victory_metal::indirect::IndirectTranslator::with_budget(&self.device, b).ok()),
+                        None => TRANSLATOR.get_or_init(|| victory_metal::indirect::IndirectTranslator::new(&self.device).ok()),
+                    };
+                    if let Some(tr) = tr {
                         use victory_metal::indirect::{DispatchSegments, IndirectKind, IndirectSource};
                         // A program that adds a group base: the record is cut
                         // in segments, each with its own base in its top bytes.

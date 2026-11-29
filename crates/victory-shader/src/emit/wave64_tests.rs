@@ -95,11 +95,11 @@ fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
 
 /// `program()` for a host of 32-lane waves, with the branches closing `wide` taken wave-wide.
 fn lowered(native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>) -> Result<HostShader, ShaderError> {
-    lowered_counted(native, p, wide, 32, false)
+    lowered_counted(native, p, wide, 32, lower::Counted::No)
 }
 
 fn lowered_counted(
-    native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>, host_wave: u32, counted: bool,
+    native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>, host_wave: u32, counted: lower::Counted,
 ) -> Result<HostShader, ShaderError> {
     let st = structure::structure_wide(p, wide).expect("structure");
     let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
@@ -468,7 +468,7 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
         0xe0c8_1000, 0x8002_0201, // buffer_atomic_add v2, v1, s[8:11], 0 offen
     ], true, 64);
     let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
-    let shader = lowered_counted(&native, &p, &HashSet::new(), 64, true).unwrap();
+    let shader = lowered_counted(&native, &p, &HashSet::new(), 64, lower::Counted::Leave).unwrap();
     let limit = shader
         .user_data
         .iter()

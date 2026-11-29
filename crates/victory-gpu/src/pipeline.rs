@@ -494,13 +494,51 @@ pub(crate) fn builder_on() -> bool {
 #[cfg(windows)]
 static BUILDER_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A builder dispatch was recorded for the host (`what`: its pipeline).
+/// A builder dispatch was recorded for the host (`what`: its pipeline;
+/// `kind`: how, logged the first time for each pipeline).
 #[cfg(windows)]
-pub(crate) fn builder_dispatched(what: &str) {
+pub(crate) fn builder_dispatched(what: &str, kind: BuilderDispatch) {
     let n = BUILDER_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
         tracing::info!(dispatches = n, frame = crate::frame::current(), pipeline = %what, "ray-tracing structure builder: dispatches recorded");
     }
+    if kind != BuilderDispatch::Groups {
+        static SEEN: Mutex<Vec<(String, BuilderDispatch)>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.iter().any(|(n, k)| n == what && *k == kind) {
+            seen.push((what.to_owned(), kind));
+            tracing::info!(pipeline = %what, ?kind, frame = crate::frame::current(), "ray-tracing structure builder: first dispatch of this kind for the pipeline");
+        }
+    }
+}
+
+/// How a builder dispatch was recorded ([`builder_dispatched`]).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuilderDispatch {
+    /// Whole groups.
+    Groups,
+    /// A `DispatchX` count of threads whose last group is partial: `threads`
+    /// run (the translation's tail, `USER_DISPATCH_THREADS_X`).
+    Tail { threads: u32 },
+    /// Indirect: clamped at `VICTORY_RT_INDIRECT_GROUPS` groups a record
+    /// (else `VICTORY_METAL_INDIRECT_GROUPS`); a clamp turns the builder off.
+    Indirect,
+}
+
+/// `VICTORY_RT_INDIRECT_GROUPS=<n>`: the indirect clamp's work groups per
+/// record for the structure builder's dispatches only (1..=2^20, as
+/// `VICTORY_METAL_INDIRECT_GROUPS`, which applies otherwise). A clamped
+/// builder dispatch ran in part, so the builder turns off; this lets its
+/// stages through without raising the budget of every other indirect
+/// dispatch. The clamp and the fuse stay on.
+#[cfg(windows)]
+pub(crate) fn builder_indirect_budget() -> Option<victory_metal::indirect::RecordBudget> {
+    static BUDGET: std::sync::OnceLock<Option<victory_metal::indirect::RecordBudget>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let groups = std::env::var("VICTORY_RT_INDIRECT_GROUPS").ok()?.trim().parse::<u32>().ok()?;
+        Some(victory_metal::indirect::RecordBudget { groups: groups.clamp(1, 1 << 20), ..victory_metal::indirect::record_budget() })
+    })
 }
 
 /// The host pipelines' names of the builder, once it runs (for logs that

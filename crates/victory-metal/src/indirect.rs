@@ -185,7 +185,8 @@ impl IndirectTranslator {
         ))
     }
 
-    /// The same, clamping to `budget` instead of [`record_budget`] (tests).
+    /// The same, clamping to `budget` instead of [`record_budget`] (tests, and
+    /// the structure builder's own budget, `VICTORY_RT_INDIRECT_GROUPS`).
     pub fn with_budget(device: &Device, budget: RecordBudget) -> Result<Self> {
         Ok(Self(device.compute_pipeline_msl(SOURCE, "translate_indirect")?, Some(budget)))
     }
