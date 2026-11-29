@@ -174,6 +174,18 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// `VICTORY_GROUP_BASE_2D=1` (default off): compute programs that read
+/// their group's number in y or z as well as in x also count x from the
+/// host's first group (`USER_GROUP_BASE`), so their one-row indirect
+/// records can be cut along x like those of x-only programs, instead of
+/// running 32 groups (`CS_RayMiss`, `CS_ScreenProbe_RayMiss`, six more).
+/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
+/// does).
+pub fn group_base_2d() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_GROUP_BASE_2D").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never
