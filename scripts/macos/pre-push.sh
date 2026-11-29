@@ -16,7 +16,10 @@
 #   METAL_SUITE_WINE=/path/to/wine bash scripts/macos/pre-push.sh
 #
 # Environment overrides:
-#   CARGO_TARGET_DIR  build dir (default: $REPO_ROOT/target/pre-push)
+#   CARGO_TARGET_DIR  build dir (default: an ephemeral dir under TMPDIR)
+#                     The gnullvm workspace check is a multi-GB build; its
+#                     throwaway artifacts are kept out of the persistent repo
+#                     target tree. Set this to keep a warm persistent cache.
 #   METAL_SUITE_WINE  Wine tree for the F58 suite (step 4)
 set -euo pipefail
 
@@ -28,8 +31,10 @@ TARGET_TRIPLE="x86_64-pc-windows-gnullvm"
 # PATH alongside cargo, same as the F58 suite and the zigbuild builds.
 export PATH="/opt/homebrew/opt/llvm@21/bin:/opt/homebrew/opt/lld@21/bin:$HOME/.cargo/bin:$PATH"
 
-# Keep pre-push artifacts out of the shared game build; /target/ is ignored.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target/pre-push}"
+# The gnullvm workspace check is a multi-GB build; its artifacts are only a
+# pre-push gate, so default to an ephemeral TMPDIR dir rather than the
+# persistent repo target tree. CARGO_TARGET_DIR still overrides this.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/metalvi-pre-push}"
 mkdir -p "$CARGO_TARGET_DIR"
 
 log="$(mktemp -t pre-push.XXXXXX)"
@@ -59,7 +64,7 @@ run_step() {
   fi
 }
 
-printf 'pre-push checks (repo: %s)\n' "$ROOT"
+printf 'pre-push checks (repo: %s, target: %s)\n' "$ROOT" "$CARGO_TARGET_DIR"
 
 # 1. Asset policy: allowlist over tracked + untracked-but-not-ignored files.
 run_step "asset policy" cargo run -q -p xtask -- policy
