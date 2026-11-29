@@ -63,13 +63,15 @@ fn writeback_enabled() -> bool {
 
 /// Whether [`MetalBackend::writeback_all`] encodes every texture into one
 /// blit and one compute encoder, through one private staging buffer it does
-/// not fill first (`VICTORY_METAL_WRITEBACK_FAST=1`). Off (the default), each
-/// texture gets a shared staging buffer filled with zeros on the CPU and an
-/// encoder pair of its own: LAT-1 measured 8.4 ms (p50) of encoder thread
-/// time a writeback, 45 textures, about 28 writebacks a 3D frame.
+/// not fill first. On by default since 2026-11-29 (`VICTORY_METAL_WRITEBACK_FAST=0`:
+/// each texture gets a shared staging buffer filled with zeros on the CPU and
+/// an encoder pair of its own; LAT-1 measured 8.4 ms (p50) of encoder thread
+/// time a writeback, 45 textures, about 28 writebacks a 3D frame). M3 A/B:
+/// 591 and 582 ms a frame against 787 and 781 (-25%), writeback encode
+/// 1.8 ms instead of 8.2 ms.
 fn fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_METAL_WRITEBACK_FAST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_METAL_WRITEBACK_FAST").is_none_or(|v| v != "0"))
 }
 
 pub(crate) fn wants_writeback(desc: &ResourceDesc) -> bool {

@@ -760,12 +760,23 @@ fn trace_epoch() -> Instant {
 
 impl Inner {
     fn fault(&self, reason: String) {
-        if self.stopped.swap(true, Ordering::AcqRel) {
+        if self.is_stopped() {
             return;
         }
+        // The reason is in place before anyone can see the stop: a drain
+        // answered in between said "submission stopped: " with no reason, and
+        // check-intro ends the process at the first safety stop line it reads
+        // (run3-m3rB2, 2026-11-29: the real reason was never logged).
         let flying = self.describe_flying();
         let reason = if flying.is_empty() { reason } else { format!("{reason}; in flight: {flying}") };
-        *lock(&self.reason) = Some(reason.clone());
+        {
+            let mut r = lock(&self.reason);
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            *r = Some(reason.clone());
+            self.stopped.store(true, Ordering::Release);
+        }
         self.release();
         (self.hooks.stop)(&reason);
         {
