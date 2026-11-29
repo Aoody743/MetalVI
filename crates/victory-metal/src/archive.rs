@@ -316,7 +316,15 @@ pub fn install(archive: Option<Arc<PipelineArchive>>) {
 /// runs AR1/AR2) while a replay of the same 783 pipelines saved whole.
 pub fn read_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_ARCHIVE_READONLY").as_deref() == Ok("1"))
+    FORCED_READ_ONLY.load(Ordering::Acquire) || *ON.get_or_init(|| std::env::var("VICTORY_METAL_ARCHIVE_READONLY").as_deref() == Ok("1"))
+}
+
+static FORCED_READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes [`read_only`] true for the process (archives filled offline, such
+/// as a directory of `compute-NNN.metalar`). Call before [`install`].
+pub fn force_read_only() {
+    FORCED_READ_ONLY.store(true, Ordering::Release);
 }
 
 /// The installed archive, if any.

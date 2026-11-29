@@ -6,7 +6,8 @@
 //! - unset, empty or `0`: no archive (pipelines compile as before);
 //! - `1`: `<metal cache dir>/pipelines-<device>.metalar` (the directory of
 //!   `VICTORY_METAL_CACHE`, else `<VICTORY_CACHE_DIR>/metal`);
-//! - anything else: that file (`Z:\...` or a unix path).
+//! - anything else: that file (`Z:\...` or a unix path), or a directory:
+//!   every `*.metalar` in it, looked in only (read-only, nothing saved).
 //!
 //! `VICTORY_METAL_ARCHIVE_SAVE_EVERY` (default 64) pipelines added, or any
 //! added and `VICTORY_METAL_ARCHIVE_SAVE_SECS` (default 20) passed, start a
@@ -52,7 +53,19 @@ fn wanted_path(device: &Device) -> Option<std::path::PathBuf> {
 pub(crate) fn open(device: &Device) {
     let Some(path) = wanted_path(device) else { return };
     let text = path.to_string_lossy().into_owned();
-    let mut paths: Vec<std::path::PathBuf> = if archive::read_only() {
+    // A directory: every `*.metalar` in it, looked in only (the offline
+    // compute archives of `victory-warm-metal --archive <dir>`).
+    let listed = archive_dir(&path);
+    if let Some(files) = &listed {
+        if files.is_empty() {
+            tracing::warn!(dir = %path.display(), "Metal pipeline archive: no .metalar files in the directory");
+            return;
+        }
+        archive::force_read_only();
+    }
+    let mut paths: Vec<std::path::PathBuf> = if let Some(files) = listed {
+        files
+    } else if archive::read_only() {
         text.split(';').map(str::trim).filter(|p| !p.is_empty()).map(std::path::PathBuf::from).collect()
     } else {
         vec![path.clone()]
@@ -84,6 +97,18 @@ pub(crate) fn open(device: &Device) {
     }
 }
 
+/// The `*.metalar` files of `path` when it is a directory (sorted), else `None`.
+fn archive_dir(path: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(path)
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "metalar")).collect())
+        .unwrap_or_default();
+    files.sort();
+    Some(files)
+}
+
 static SAVING: AtomicBool = AtomicBool::new(false);
 
 fn save(a: &PipelineArchive) {
@@ -113,5 +138,23 @@ pub(crate) fn tick() {
     });
     if spawned.is_err() {
         SAVING.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    #[test]
+    fn a_directory_lists_its_archives_sorted() {
+        let dir = std::env::temp_dir().join(format!("victory-archive-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["compute-001.metalar", "compute-000.metalar", "notes.txt"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let files = super::archive_dir(&dir).unwrap();
+        let names: Vec<_> = files.iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect();
+        assert_eq!(names, ["compute-000.metalar", "compute-001.metalar"]);
+        assert!(super::archive_dir(&dir.join("compute-000.metalar")).is_none(), "a file is not a directory");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
