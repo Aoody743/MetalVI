@@ -4458,7 +4458,7 @@ fn d3d12_diag() -> u64 {
     static GPU: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GPU.get_or_init(|| {
         let Some(host) = crate::host::host() else { return 0 };
-        let bytes = u64::from(victory_shader::emit::DIAG_DWORDS) * 4;
+        let bytes = u64::from(victory_shader::emit::DIAG_BUFFER_BYTES);
         let Some((buffer, data)) = host.shared_buffer(bytes) else { return 0 };
         // SAFETY: a fresh mapping of that many bytes.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };

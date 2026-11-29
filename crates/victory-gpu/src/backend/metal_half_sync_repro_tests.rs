@@ -233,6 +233,32 @@ fn a_loop_cut_by_the_budget_reports_its_header_and_counter() {
     assert_eq!(get(DIAG_LOOPS + 2), 4095, "s20 at the header when cut");
 }
 
+/// 1b (DEV-PLAN-20261129): a raised stop word ends a runaway compute loop
+/// at its 256th back edge, before the loop limit (4,096) and the budget: no
+/// thread reaches its store and none is counted as cut. Lowered again, the
+/// loop runs to its limit as before.
+#[test]
+fn a_raised_stop_word_ends_compute_loops_early() {
+    victory_metal::require_metal!();
+    use victory_shader::emit::DIAG_LOOP_BUDGET;
+    let _pool = victory_metal::Pool::new();
+    victory_shader::emit::set_host_max_wave(32);
+    let shader = victory_shader::emit::translate_native(&program_of(RUNAWAY, false)).expect("translate");
+    let backend = MetalBackend::new().unwrap();
+    let warm = run(&backend, &shader, 64, 1, 0);
+    assert!(warm.out.iter().all(|&v| v == 4096), "{:?}", warm.out);
+    diag::set_stop(1);
+    let stopped = run(&backend, &shader, 64, 16, 0);
+    let last = diag::LAST.lock().unwrap().clone();
+    diag::set_stop(0);
+    let cut = last.iter().find(|c| c.0 == DIAG_LOOP_BUDGET).map_or(0, |c| c.1);
+    eprintln!("REPRO stop word: stored {:?}.. budget cuts {cut}, GPU {:.3} ms (unstopped {:.3} ms)", &stopped.out[..4], stopped.ms, warm.ms);
+    assert!(stopped.out.iter().all(|&v| v == 0), "a thread got past the stop: {:?}", stopped.out);
+    assert_eq!(cut, 0, "stopped threads leave before the budget cuts them");
+    let again = run(&backend, &shader, 64, 1, 0);
+    assert!(again.out.iter().all(|&v| v == 4096), "lowered: {:?}", again.out);
+}
+
 /// 2561af9577c47289's light-bit loop (0x3978..0x6124): take the first set bit
 /// of the mask, clear it, leave once it was the last (`s67 == s80`). s21
 /// counts iterations: the mask's population count on the console. (s12 for the
