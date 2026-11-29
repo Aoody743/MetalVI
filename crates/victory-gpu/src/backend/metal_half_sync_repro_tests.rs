@@ -197,16 +197,15 @@ fn a_missing_half_times_out_at_every_other_site() {
     let _warm = run(&backend, &shader, 64, 1, 40);
     let base = run(&backend, &shader, 64, 1, 40);
     assert_eq!(base.timeouts, 0);
-    // One host wave a group: the other half never comes. The lone half's own
-    // arrival at the next site completes that site's pair (target = even + 2),
-    // so every other site times out: sites / 2 timeouts of 65,536 polls a group.
+    // One host wave a group: the other half never comes. The lone half times
+    // out once (65,536 polls) and remembers it (`victory.half_gone`): its
+    // later syncs do not wait. One timeout a group, at one site.
     for groups in [1u64, 1, 4, 64] {
         let r = run(&backend, &shader, 32, groups, 10);
-        assert!(!r.sites.is_empty() && r.timeouts == groups * r.sites.len() as u64, "timeouts {} at {:?}", r.timeouts, r.sites);
-        let polls = 65536.0 * r.sites.len() as f64;
+        assert!(r.sites.len() == 1 && r.timeouts == groups, "timeouts {} at {:?}", r.timeouts, r.sites);
         eprintln!(
-            "REPRO one-half groups={groups:2}: {} timeouts at sites {:?}; GPU {:.3} ms (both halves {:.3} ms) = {:.1} ns a poll",
-            r.timeouts, r.sites, r.ms, base.ms, (r.ms - base.ms) * 1e6 / polls
+            "REPRO one-half groups={groups:2}: {} timeouts at sites {:?}; GPU {:.3} ms (both halves {:.3} ms)",
+            r.timeouts, r.sites, r.ms, base.ms
         );
     }
 }
@@ -222,7 +221,7 @@ fn a_raised_stop_word_ends_half_sync_waits() {
     let backend = MetalBackend::new().unwrap();
     let _warm = run(&backend, &shader, 32, 4, 10);
     let waits = run(&backend, &shader, 32, 4, 10);
-    assert!(waits.timeouts > 0, "a lone half times out without the stop word");
+    assert!(waits.timeouts > 0, "a lone half times out (once) without the stop word");
     diag::set_stop(1);
     let stopped = run(&backend, &shader, 32, 4, 10);
     diag::set_stop(0);

@@ -321,6 +321,9 @@ struct Lower<'a> {
     /// The invocation's back-edge count across every loop (a private
     /// global, made by the first loop).
     budget: Option<V>,
+    /// `victory.half_gone`: a half-wave sync of this thread's wave timed out
+    /// (its other half left), so later syncs do not wait.
+    half_gone: Option<V>,
     /// The invocation's back-edge count after the back edge being lowered
     /// (for [`Self::poll_stop`]).
     spent: Option<V>,
@@ -362,6 +365,8 @@ mod lds_start_impl;
 pub(super) use lds_start_impl::{TEST_LDS_START, lds_start};
 #[path = "lower_group.rs"]
 mod group;
+#[path = "lower_sync.rs"]
+mod sync;
 #[path = "lower_diag.rs"]
 mod diag;
 #[path = "tail_lanes.rs"]
@@ -1801,6 +1806,7 @@ impl<'a> Lower<'a> {
             keep_tail: false,
             inside: None,
             budget: None,
+            half_gone: None,
             pops: false,
         }
     }
@@ -4286,122 +4292,6 @@ impl<'a> Lower<'a> {
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-    }
-
-    /// Synchronizes only the two host wave32 halves of this thread's console wave via a
-    /// bounded per-wave LDS atomic counter + TGSM memory fence (`dx.op.barrier(8)`), without
-    /// waiting for other console waves in the threadgroup. Returns the continuation block.
-    fn half_sync_at(&mut self, at: usize) -> usize {
-        let Some((sync_base, n_waves)) = self.half_sync_slot else {
-            self.group_sync(at);
-            return at;
-        };
-        let i32t = self.s.t.i32;
-        let i1t = self.s.t.i1;
-        let void = self.s.t.void;
-        let w = if n_waves == 1 {
-            self.s.m.i32(0)
-        } else {
-            self.console_wave()
-        };
-        let base_v = self.s.m.i32(sync_base);
-        let sync_idx = self.s.m.bin(at, Bin::Add, base_v, w);
-        let fence_mode = self.s.m.i32(self.scratch_fence_mode()); // TGSM (+ UAV when spilled) memory fence only (no group exec sync bit 1)
-        self.s.op(at, "barrier", Attr::NoDuplicate, void, 80, &[fence_mode]);
-
-        let (arr_do, arr_join, spin_hdr, spin_poll, poll_do, poll_join, spin_done) = (
-            self.s.m.new_block(),
-            self.s.m.new_block(),
-            self.s.m.new_block(),
-            self.s.m.new_block(),
-            self.s.m.new_block(),
-            self.s.m.new_block(),
-            self.s.m.new_block(),
-        );
-        self.s.m.move_term(at, spin_done);
-
-        let (zero, one, two) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(2));
-        let is_first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
-        self.s.flags |= flags::WAVE_OPS;
-        self.s.m.terminate(at, Term::CondBr(is_first, arr_do, arr_join));
-
-        let old = self.scratch_atomic(arr_do, Rmw::Add, sync_idx, one);
-        self.s.m.terminate(arr_do, Term::Br(arr_join));
-
-        let old_phi = self.s.m.phi(arr_join, i32t);
-        self.s.m.set_phi(old_phi, vec![(old, arr_do), (zero, at)]);
-        let old_b = self.s.op(arr_join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old_phi]);
-        let mask_even = self.s.m.i32(!1u32);
-        let even = self.s.m.bin(arr_join, Bin::And, old_b, mask_even);
-        let target = self.s.m.bin(arr_join, Bin::Add, even, two);
-        let init_cur = self.s.m.bin(arr_join, Bin::Add, old_b, one);
-        self.s.m.terminate(arr_join, Term::Br(spin_hdr));
-
-        let cur_phi = self.s.m.phi(spin_hdr, i32t);
-        let it_phi = self.s.m.phi(spin_hdr, i32t);
-        let ne_target = self.s.m.cmp(spin_hdr, pred::NE, cur_phi, target);
-        let diff = self.s.m.bin(spin_hdr, Bin::Sub, target, cur_phi);
-        let sign_bit = self.s.m.i32(0x8000_0000);
-        let max_it = self.s.m.i32(65536);
-        let not_passed = self.s.m.cmp(spin_hdr, pred::IULT, diff, sign_bit);
-        let under_lim = self.s.m.cmp(spin_hdr, pred::IULT, it_phi, max_it);
-        let cond1 = self.s.m.bin(spin_hdr, Bin::And, ne_target, not_passed);
-        let cond = self.s.m.bin(spin_hdr, Bin::And, cond1, under_lim);
-        // Leaving at the poll limit means the other half never came: counted per site in
-        // `SLOT_DIAG` (by the wave's first lane), which the host reports as an error.
-        let (timed_chk, timed_bump) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(spin_hdr, Term::CondBr(cond, spin_poll, timed_chk));
-        let timed = self.s.m.cmp(timed_chk, pred::IUGE, it_phi, max_it);
-        let first_t = self.s.op(timed_chk, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
-        let bump = self.s.m.bin(timed_chk, Bin::And, timed, first_t);
-        self.s.m.terminate(timed_chk, Term::CondBr(bump, timed_bump, spin_done));
-        let site = self.sync_sites;
-        self.sync_sites += 1;
-        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
-            let offset = self.x.p.blocks.get(self.cur_ir).map_or(0, |b| b.offset);
-            eprintln!("WAVE64-SYNC-SITE {site}: IR block {} at {offset:#x}", self.cur_ir);
-        }
-        let site_dword = (super::shader::DIAG_SITES + site).min(super::shader::DIAG_LOOPS - 1);
-        self.diag_bump(timed_bump, &[super::shader::DIAG_HALF_SYNC_TIMEOUTS, site_dword]);
-        self.s.m.terminate(timed_bump, Term::Br(spin_done));
-
-        let is_first_p = self.s.op(spin_poll, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
-        self.s.m.terminate(spin_poll, Term::CondBr(is_first_p, poll_do, poll_join));
-
-        let loaded = self.scratch_atomic(poll_do, Rmw::Or, sync_idx, zero);
-        self.s.m.terminate(poll_do, Term::Br(poll_join));
-
-        let lphi = self.s.m.phi(poll_join, i32t);
-        self.s.m.set_phi(lphi, vec![(loaded, poll_do), (zero, spin_poll)]);
-        let next_cur = self.s.op(poll_join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lphi]);
-        let next_it = self.s.m.bin(poll_join, Bin::Add, it_phi, one);
-        // Every 256th poll of a compute program also reads the GPU stop word
-        // and leaves the wait once it is raised: a wave whose other half was
-        // cut by the loop budget (or never came) otherwise spins up to 65,536
-        // polls at each site even after a safety stop. (A word raised while a
-        // command buffer already runs is not reliably seen by it: its atomic
-        // `or 0` works on the GPU's cached line. Work committed after a stop
-        // starts with the word raised.)
-        let stop_chk = self.stop_poll_in_spin(poll_join, next_it, spin_hdr, spin_done);
-        let mut cur_in = vec![(init_cur, arr_join), (next_cur, poll_join)];
-        let mut it_in = vec![(zero, arr_join), (next_it, poll_join)];
-        if let Some(chk) = stop_chk {
-            cur_in.push((next_cur, chk));
-            it_in.push((next_it, chk));
-        }
-        self.s.m.set_phi(cur_phi, cur_in);
-        self.s.m.set_phi(it_phi, it_in);
-
-        self.s.op(spin_done, "barrier", Attr::NoDuplicate, void, 80, &[fence_mode]);
-        for t in &mut self.tail {
-            if *t == Some(at) {
-                *t = Some(spin_done);
-            }
-        }
-        if self.cur == at {
-            self.cur = spin_done;
-        }
-        spin_done
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get

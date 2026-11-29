@@ -57,6 +57,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/intersect_tests.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower_diag.rs"),
+        include_str!("emit/lower_group.rs"),
+        include_str!("emit/lower_sync.rs"),
         include_str!("emit/water_tile_slots.rs"),
         include_str!("emit/lower_image.rs"),
         include_str!("emit/lower_tests.rs"),
