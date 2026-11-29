@@ -211,6 +211,26 @@ fn a_missing_half_times_out_at_every_other_site() {
     }
 }
 
+/// A raised stop word also ends half-wave sync waits: a lone half leaves
+/// each site within 256 polls instead of timing out after 65,536.
+#[test]
+fn a_raised_stop_word_ends_half_sync_waits() {
+    victory_metal::require_metal!();
+    let _pool = victory_metal::Pool::new();
+    victory_shader::emit::set_host_max_wave(32);
+    let shader = victory_shader::emit::translate_native(&program()).expect("translate");
+    let backend = MetalBackend::new().unwrap();
+    let _warm = run(&backend, &shader, 32, 4, 10);
+    let waits = run(&backend, &shader, 32, 4, 10);
+    assert!(waits.timeouts > 0, "a lone half times out without the stop word");
+    diag::set_stop(1);
+    let stopped = run(&backend, &shader, 32, 4, 10);
+    diag::set_stop(0);
+    eprintln!("REPRO stop word in half-sync waits: timeouts {} -> {}, GPU {:.3} ms -> {:.3} ms", waits.timeouts, stopped.timeouts, waits.ms, stopped.ms);
+    assert_eq!(stopped.timeouts, 0, "stopped waits leave before the poll limit");
+    assert!(stopped.ms < waits.ms / 4.0, "stopped {:.3} ms vs {:.3} ms", stopped.ms, waits.ms);
+}
+
 #[test]
 fn a_loop_cut_by_the_budget_reports_its_header_and_counter() {
     victory_metal::require_metal!();

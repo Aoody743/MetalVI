@@ -4375,10 +4375,22 @@ impl<'a> Lower<'a> {
         self.s.m.set_phi(lphi, vec![(loaded, poll_do), (zero, spin_poll)]);
         let next_cur = self.s.op(poll_join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lphi]);
         let next_it = self.s.m.bin(poll_join, Bin::Add, it_phi, one);
-        self.s.m.terminate(poll_join, Term::Br(spin_hdr));
-
-        self.s.m.set_phi(cur_phi, vec![(init_cur, arr_join), (next_cur, poll_join)]);
-        self.s.m.set_phi(it_phi, vec![(zero, arr_join), (next_it, poll_join)]);
+        // Every 256th poll of a compute program also reads the GPU stop word
+        // and leaves the wait once it is raised: a wave whose other half was
+        // cut by the loop budget (or never came) otherwise spins up to 65,536
+        // polls at each site even after a safety stop. (A word raised while a
+        // command buffer already runs is not reliably seen by it: its atomic
+        // `or 0` works on the GPU's cached line. Work committed after a stop
+        // starts with the word raised.)
+        let stop_chk = self.stop_poll_in_spin(poll_join, next_it, spin_hdr, spin_done);
+        let mut cur_in = vec![(init_cur, arr_join), (next_cur, poll_join)];
+        let mut it_in = vec![(zero, arr_join), (next_it, poll_join)];
+        if let Some(chk) = stop_chk {
+            cur_in.push((next_cur, chk));
+            it_in.push((next_it, chk));
+        }
+        self.s.m.set_phi(cur_phi, cur_in);
+        self.s.m.set_phi(it_phi, it_in);
 
         self.s.op(spin_done, "barrier", Attr::NoDuplicate, void, 80, &[fence_mode]);
         for t in &mut self.tail {

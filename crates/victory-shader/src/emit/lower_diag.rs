@@ -130,4 +130,29 @@ impl Lower<'_> {
         }
         self.cur = after;
     }
+
+    /// The end of a half-wave sync poll (`from`, its poll count `polls`): in
+    /// a compute program, every 256th poll reads the GPU stop word ([`Self::poll_stop`]'s
+    /// atomic `or 0`) and goes to `done` once it is raised, else back to
+    /// `again`. Terminates `from`; returns the check block (a second edge
+    /// into `again`, for its phis), or `None` (plain branch back).
+    pub(super) fn stop_poll_in_spin(&mut self, from: usize, polls: V, again: usize, done: usize) -> Option<usize> {
+        use super::super::shader::{DIAG_STOP, SLOT_DIAG};
+        if self.s.threads.is_none() || self.s.mesh.is_some() || self.s.pixel {
+            self.s.m.terminate(from, Term::Br(again));
+            return None;
+        }
+        let check = self.s.m.new_block();
+        let (mask, zero) = (self.s.m.i32(255), self.s.m.i32(0));
+        let low = self.s.m.bin(from, Bin::And, polls, mask);
+        let poll = self.s.m.cmp(from, pred::EQ, low, zero);
+        self.s.m.terminate(from, Term::CondBr(poll, check, again));
+        let uav = self.s.root_uav_handle(SLOT_DIAG);
+        let (or, byte) = (self.s.m.i32(2), self.s.m.i32(DIAG_STOP * 4));
+        let iu = self.s.m.undef(self.s.t.i32);
+        let word = self.s.op(check, "atomicBinOp.i32", Attr::NoUnwind, self.s.t.i32, 78, &[uav, or, byte, iu, iu, zero]);
+        let stopped = self.s.m.cmp(check, pred::NE, word, zero);
+        self.s.m.terminate(check, Term::CondBr(stopped, done, again));
+        Some(check)
+    }
 }
