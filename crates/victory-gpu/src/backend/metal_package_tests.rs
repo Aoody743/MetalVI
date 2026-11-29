@@ -592,12 +592,14 @@ fn replay_package() {
     println!("texhash-all: {} over {} textures; memhash: {}", &all.finalize().to_hex()[..16], hashes.len(), replay::memory_hash(&pkg));
     // The replayed textures, laid out as the reference, for offline
     // comparison (`VICTORY_FRAMEPKG_DUMP=0`: not written, the hashes above
-    // are enough to tell two replays apart).
-    if std::env::var("VICTORY_FRAMEPKG_DUMP").as_deref() == Ok("0") {
+    // are enough to tell two replays apart; `=<id>,<id>..`: only those).
+    let dump = std::env::var("VICTORY_FRAMEPKG_DUMP").unwrap_or_default();
+    if dump.trim() == "0" {
         assert_eq!(report.failed_run, None);
         return;
     }
-    match replay::dump_textures(&backend, &pkg, out.as_deref()) {
+    let only: Option<Vec<u32>> = (!dump.trim().is_empty()).then(|| dump.split(',').filter_map(|v| v.trim().parse().ok()).collect());
+    match replay::dump_textures(&backend, &pkg, out.as_deref(), only.as_deref()) {
         Ok(n) => println!("replayed textures written: {n} ({})", out.as_ref().map_or_else(|| "replay/textures.*".into(), |o| o.display().to_string())),
         Err(e) => println!("replayed textures not written: {e}"),
     }

@@ -1250,6 +1250,26 @@ impl MetalBackend {
             None => self.queue.command_buffer(),
         };
         let Ok(mut cb) = made else { return false };
+        // The old path's command buffers order their encoders by a fence
+        // too when the timeline's do (`work::encoder_fence`; PACK-C left
+        // this path out): Metal does not order render passes over
+        // untracked memory within a command buffer.
+        let fence_encoders = |cb: &victory_metal::CommandBuffer| -> bool {
+            if external || !work::encoder_fence() {
+                return true;
+            }
+            match victory_metal::events::Fence::new(&self.device) {
+                Ok(f) => {
+                    cb.serialize_encoders(f);
+                    work::FENCED_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        if !fence_encoders(&cb) {
+            return work::reject("encoder fence unavailable");
+        }
         // Compute goes out a few dispatches per command buffer. Wait before
         // submitting the next buffer so a failure or fuse trip cannot leave
         // more of this batch queued. One command buffer of seconds of compute kept the window
@@ -2033,6 +2053,9 @@ impl MetalBackend {
                 metal_phase::here(Phase::NewCommandBuffer);
                 let Ok(next) = self.queue.command_buffer() else { return false };
                 next.encode_wait_for_event(split_event, value);
+                if !fence_encoders(&next) {
+                    return work::reject("encoder fence unavailable");
+                }
                 metal_phase::here(Phase::RunBatchEncode);
                 let total = work::SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 tracing::info!(total, reason, ops = i - cb_start, first = work::kind(&ops[cb_start]),

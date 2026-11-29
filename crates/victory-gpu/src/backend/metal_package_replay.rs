@@ -1280,8 +1280,8 @@ pub(crate) fn compare_textures(m: &MetalBackend, pkg: &Package) -> Result<Compar
 
 /// Writes the replayed contents of every reference texture into
 /// `<package>/replay/textures.{idx,bin}` (the reference's record format and
-/// layout). Returns how many were written.
-pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package, out: Option<&Path>) -> Result<usize, String> {
+/// layout). `only`: just these textures. Returns how many were written.
+pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package, out: Option<&Path>, only: Option<&[u32]>) -> Result<usize, String> {
     use std::io::Write;
     let dir = out.map_or_else(|| pkg.dir.join("replay"), Path::to_path_buf);
     crate::make_dir(&dir).map_err(|e| e.to_string())?;
@@ -1289,7 +1289,7 @@ pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package, out: Option<&Path>)
     let mut idx = Vec::new();
     let mut at = 0u64;
     let mut n = 0;
-    for v in &pkg.texture_reference {
+    for v in pkg.texture_reference.iter().filter(|v| only.is_none_or(|o| o.contains(&v.id))) {
         let Some(def) = pkg.texture_defs.get(v.id as usize) else { continue };
         let t = m.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&(def.key as usize)).cloned().flatten();
         let Some(bytes) = t.and_then(|t| draw::read_metal_texture(m, &t, def)) else { continue };
