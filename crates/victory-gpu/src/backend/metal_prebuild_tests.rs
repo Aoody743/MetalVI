@@ -18,6 +18,7 @@ const LONG: Duration = Duration::from_secs(60);
 /// both get the same pipeline.
 #[test]
 fn first_use_while_prebuilding_builds_once() {
+    victory_metal::require_metal!();
     let cache: &'static Cache<u32, u32> = Box::leak(Box::default());
     let builds = Arc::new(AtomicU32::new(0));
     let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -54,6 +55,7 @@ fn first_use_while_prebuilding_builds_once() {
 /// exactly once, everyone gets that build.
 #[test]
 fn concurrent_first_uses_build_each_key_once() {
+    victory_metal::require_metal!();
     let cache: &'static Cache<u32, u32> = Box::leak(Box::default());
     let builds: &'static [AtomicU32; 64] = Box::leak(Box::new([const { AtomicU32::new(0) }; 64]));
     for k in (0..64u32).step_by(2) {
@@ -87,6 +89,7 @@ fn concurrent_first_uses_build_each_key_once() {
 /// A pipeline that cannot be made: `None` is kept, its use is not tried again.
 #[test]
 fn prebuilt_failure_is_cached_as_none() {
+    victory_metal::require_metal!();
     let cache: &'static Cache<u32, u32> = Box::leak(Box::default());
     assert!(cache.offer(3, || true, || None));
     assert!(drain(LONG));
@@ -98,6 +101,7 @@ fn prebuilt_failure_is_cached_as_none() {
 /// at the use; the worker then skips it. A released owner is not offered.
 #[test]
 fn queued_key_used_before_ready_is_made_once() {
+    victory_metal::require_metal!();
     let cache: &'static Cache<u32, u32> = Box::leak(Box::default());
     // Hold every worker so the next offer stays queued.
     let workers = crate::backend::metal_prebuild::threads();
@@ -148,6 +152,7 @@ fn prebuild_off_makes_at_first_use() {
 /// A build that panics on a worker gives its key back: the use makes it.
 #[test]
 fn panicking_prebuild_leaves_the_key_to_its_use() {
+    victory_metal::require_metal!();
     let cache: &'static Cache<u32, u32> = Box::leak(Box::default());
     assert!(cache.offer(9, || true, || panic!("expected: a prebuild job panics")));
     assert!(drain(LONG));

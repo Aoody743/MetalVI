@@ -1283,6 +1283,12 @@ mod tests {
             eprintln!("no host depth bounds support; skipped");
             return;
         }
+        // The CI runner's software adapter reports depth bounds support but
+        // lets the out-of-bounds draw through (GitHub CI since 11-29).
+        if crate::host::on_software_adapter(&host.device) {
+            eprintln!("software adapter (depth bounds not applied there); skipped");
+            return;
+        }
         let Some(dxc) = dxc() else {
             eprintln!("no PC dxc.exe; skipped");
             return;

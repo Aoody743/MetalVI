@@ -785,6 +785,23 @@ fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     }
 }
 
+/// Whether `device` runs on a software adapter (WARP, the Basic Render
+/// Driver of a machine without a GPU, as on CI runners).
+#[cfg(test)]
+pub(crate) fn on_software_adapter(device: &ID3D12Device) -> bool {
+    // SAFETY: plain DXGI adapter queries on a live device's LUID.
+    unsafe {
+        let luid = device.GetAdapterLuid();
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid) else {
+            return false;
+        };
+        adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
