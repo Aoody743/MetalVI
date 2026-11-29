@@ -683,7 +683,7 @@ pub(crate) fn remapped(at: u64, len: u64) {
     }
     let mut q = lock(&REMAPS);
     if let Some(last) = q.last_mut()
-        && last.0 + last.1 == at
+        && last.0.checked_add(last.1) == Some(at)
     {
         last.1 += len;
     } else if q.len() < 4096 {
@@ -691,7 +691,8 @@ pub(crate) fn remapped(at: u64, len: u64) {
     } else {
         // Too many to keep apart: one covering range.
         let lo = q.iter().map(|r| r.0).min().unwrap_or(at).min(at);
-        let hi = q.iter().map(|r| r.0 + r.1).max().unwrap_or(at + len).max(at + len);
+        let end = at.saturating_add(len);
+        let hi = q.iter().map(|r| r.0.saturating_add(r.1)).max().unwrap_or(end).max(end);
         q.clear();
         q.push((lo, hi - lo));
     }

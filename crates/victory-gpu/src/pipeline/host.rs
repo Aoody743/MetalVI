@@ -1279,8 +1279,8 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        if !host.depth_bounds() {
-            eprintln!("no host depth bounds support; skipped");
+        if !host.depth_bounds() || host.software() {
+            eprintln!("no host depth bounds support (or a software adapter, which claims it); skipped");
             return;
         }
         let Some(dxc) = dxc() else {

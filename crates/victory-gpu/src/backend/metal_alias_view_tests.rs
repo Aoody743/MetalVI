@@ -83,6 +83,7 @@ fn read_level1(b: &MetalBackend, view: &Texture) -> Vec<[f32; 4]> {
 /// shares the writer's storage, nothing is copied.
 #[test]
 fn alias_view_shows_what_the_writer_holds() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let b = MetalBackend::new().unwrap();
     let w = writer(&b, 2);
@@ -115,6 +116,7 @@ fn alias_view_shows_what_the_writer_holds() {
 /// conversion wrote 0.
 #[test]
 fn integer_clear_to_infinity_writes_all_ones() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let b = MetalBackend::new().unwrap();
     let desc = TextureDescriptor {

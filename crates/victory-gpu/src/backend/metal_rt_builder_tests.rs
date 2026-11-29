@@ -500,10 +500,12 @@ fn node_test_on_metal(wide: bool) {
 
 #[test]
 fn the_64_bit_node_test_on_metal_matches_the_reference() {
+    victory_metal::require_metal!();
     node_test_on_metal(true);
 }
 
 #[test]
 fn the_32_bit_node_test_on_metal_matches_the_reference() {
+    victory_metal::require_metal!();
     node_test_on_metal(false);
 }
