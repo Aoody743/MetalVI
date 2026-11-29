@@ -50,7 +50,7 @@ impl Setup {
         // One record: one group.
         let records = backend.device.shared_buffer(&[1u32, 1, 1].map(u32::to_le_bytes).concat()).unwrap();
         backend.chunks().residency().add(&[mem.handle(), records.handle()]);
-        let timeline = Timeline::new(backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }, Hooks::default()).unwrap();
+        let timeline = Timeline::new(backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }.chain_from_env(), Hooks::default()).unwrap();
         for q in 0..2 {
             timeline.queue(q).add_residency_set(backend.chunks().residency());
         }

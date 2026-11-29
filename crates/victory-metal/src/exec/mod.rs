@@ -157,7 +157,23 @@ pub struct Config {
     /// queue's `MTLFence` (GPU-only) instead of a wait on the chain event
     /// (`VICTORY_METAL_EVENT_CHAIN=1`: always the event).
     pub fence_chain: bool,
+    /// LAT-1 (`VICTORY_METAL_FENCE_CHAIN=all`, off by default; needs
+    /// [`Config::fence_chain`]): every command buffer's encoders (render,
+    /// blit and closure-encoded ones too, not only compute passes) are
+    /// ordered by the queue's fence ([`CommandBuffer::serialize_encoders`]),
+    /// and a command buffer after one whose last encoder updated it waits
+    /// for that fence instead of the chain event. In game a chain event wait
+    /// left the GPU idle 200–300 µs (p50) between two command buffers of a
+    /// queue that were both committed already; the fence, 25 µs. One with no
+    /// encoder still waits for the chain event (before its signals).
+    pub fence_chain_all: bool,
     pub faults: Faults,
+}
+
+/// `VICTORY_METAL_FENCE_CHAIN`: `all` (or `1`) turns
+/// [`Config::fence_chain_all`] on; anything else, or unset, leaves it off.
+pub fn fence_chain_all_from(value: Option<&str>) -> bool {
+    matches!(value, Some("all" | "1"))
 }
 
 impl Default for Config {
@@ -180,6 +196,7 @@ impl Default for Config {
             max_cb_ns: 50_000_000,
             barriers: BarrierPolicy::Title,
             fence_chain: true,
+            fence_chain_all: false,
             faults: Faults::default(),
         }
     }
@@ -190,7 +207,8 @@ impl Config {
     /// (default 250), `VICTORY_METAL_INFLIGHT` (2), `VICTORY_METAL_INFLIGHT_MS`
     /// (200), `VICTORY_METAL_HANG_MS` (2000), `VICTORY_METAL_ENCODER_STALL_MS`
     /// (60000), `VICTORY_METAL_PASS_DISPATCHES` (segments per command buffer;
-    /// 0 = no count limit).
+    /// 0 = no count limit), `VICTORY_METAL_FENCE_CHAIN` (`all`: see
+    /// [`Config::fence_chain_all`]).
     pub fn from_env() -> Self {
         let d = Self::default();
         let per_cb = env_u64("VICTORY_METAL_PASS_DISPATCHES", d.max_segments_per_cb as u64);
@@ -198,6 +216,7 @@ impl Config {
             sync: std::env::var("VICTORY_METAL_SYNC").as_deref() == Ok("1"),
             barriers: BarrierPolicy::from_env(),
             fence_chain: std::env::var("VICTORY_METAL_EVENT_CHAIN").as_deref() != Ok("1"),
+            fence_chain_all: fence_chain_all_from(std::env::var("VICTORY_METAL_FENCE_CHAIN").ok().as_deref()),
             fuse_ns: env_u64("VICTORY_METAL_FUSE_MS", 250).max(1) * 1_000_000,
             max_in_flight: env_u64("VICTORY_METAL_INFLIGHT", 2).clamp(1, 16) as u32,
             in_flight_ns: env_u64("VICTORY_METAL_INFLIGHT_MS", 200).max(1) * 1_000_000,
@@ -207,6 +226,13 @@ impl Config {
             max_segments_per_cb: if per_cb == 0 { usize::MAX } else { per_cb as usize },
             ..d
         }
+    }
+
+    /// This configuration with [`Config::fence_chain_all`] from
+    /// `VICTORY_METAL_FENCE_CHAIN` (tests that build their own
+    /// configuration run under either chain this way).
+    pub fn chain_from_env(self) -> Self {
+        Self { fence_chain_all: fence_chain_all_from(std::env::var("VICTORY_METAL_FENCE_CHAIN").ok().as_deref()), ..self }
     }
 }
 
@@ -457,6 +483,10 @@ pub struct Stats {
     /// Command buffers ordered after the one before them by the queue's
     /// `MTLFence` instead of a chain event wait.
     pub chain_waits_skipped: u64,
+    /// Of those ([`Config::fence_chain_all`]): command buffers that got no
+    /// encoder after all, so the chain event wait went in after their (empty)
+    /// work, before their signals.
+    pub chain_waits_late: u64,
     /// Times a queue's in-flight budget held its next command buffer back.
     pub budget_stalls: u64,
     /// Blocked stretches by cause (budget, ring, host idle, held, commit
@@ -582,6 +612,11 @@ struct Flight {
     ring: ring::Token,
     /// When it was committed (`VICTORY_METAL_CB_TRACE`).
     committed: Instant,
+    /// How it was ordered after the command buffer before it
+    /// (`VICTORY_METAL_CB_TRACE`): `event` (chain event wait), `fence` (the
+    /// queue's fence), `late` (fence expected, no encoder: chain event wait
+    /// before its signals), `first`.
+    chain: &'static str,
 }
 
 /// `VICTORY_METAL_CB_TRACE=1`: one stderr line per completed command
@@ -710,11 +745,11 @@ impl Inner {
             if cb_trace() {
                 let t0 = trace_epoch();
                 eprintln!(
-                    "CBTRACE q={q} seq={} label={} gpu_start_us={} gpu_end_us={} commit_ms={:.3} done_ms={:.3} est_us={} writes={} segs={}",
+                    "CBTRACE q={q} seq={} label={} gpu_start_us={} gpu_end_us={} commit_ms={:.3} done_ms={:.3} est_us={} writes={} segs={} chain={}",
                     flight.seq, flight.label, start / 1000, end / 1000,
                     flight.committed.saturating_duration_since(t0).as_secs_f64() * 1e3,
                     Instant::now().saturating_duration_since(t0).as_secs_f64() * 1e3,
-                    flight.estimate_ns / 1000, flight.has_writes, flight.done.len()
+                    flight.estimate_ns / 1000, flight.has_writes, flight.done.len(), flight.chain
                 );
             }
             {
@@ -1363,16 +1398,40 @@ impl Encoder {
         let mut slice = if ring_bytes == 0 { RingSlice::empty(lock(&qs.ring).buffer.clone()) } else { lock(&qs.ring).slice(&token) };
         let _pool = Pool::new();
         let compute = |s: &Segment| matches!(&s.work, Work::Compute(items) if !items.is_empty());
-        let this_fenced = segs.iter().all(compute);
-        let fence_first = cfg.fence_chain && self.fenced[q] && compute(&segs[0]);
+        // `fence_chain_all`: every encoder of every command buffer is ordered
+        // by the queue's fence; the command buffer before updated it last if
+        // it had any encoder (`fenced`). Otherwise only all-compute command
+        // buffers chain by the fence.
+        let all = cfg.fence_chain && cfg.fence_chain_all;
+        let mut this_fenced = segs.iter().all(compute);
+        let fence_first = cfg.fence_chain && self.fenced[q] && (all || compute(&segs[0]));
+        let mut chain_kind = "first";
         let encoded = (|| -> Result<Encoded> {
             let cb = qs.queue.command_buffer()?;
+            if all {
+                cb.serialize_encoders(qs.fence.clone());
+            }
             let seq = self.seq[q] + 1;
             if seq > 1 && !fence_first {
                 cb.encode_wait(&qs.chain, seq - 1);
+                chain_kind = "event";
             } else if seq > 1 {
                 lock(&inner.stats).chain_waits_skipped += 1;
+                chain_kind = "fence";
             }
+            // A fence-chained command buffer that got no encoder is not
+            // ordered after the one before it: it waits for the chain event
+            // before its first signal (and before its own chain and done
+            // signals, which say everything before them finished).
+            let mut chain_waited = !(all && fence_first && seq > 1);
+            let mut wait_if_unfenced = |cb: &CommandBuffer| {
+                if !chain_waited && cb.serialized_encoders() == 0 {
+                    cb.encode_wait(&qs.chain, seq - 1);
+                    lock(&inner.stats).chain_waits_late += 1;
+                    chain_kind = "late";
+                }
+                chain_waited = true;
+            };
             {
                 let mut st = lock(&inner.stats);
                 for (event, value, tag) in &gpu_waits {
@@ -1396,14 +1455,16 @@ impl Encoder {
                     Work::Compute(items) => {
                         has_work |= !items.is_empty();
                         // Encoders of one command buffer are ordered by the
-                        // queue's fence (untracked memory).
-                        let wait = (encoders > 0 || fence_first).then_some(&qs.fence);
-                        let plan = barrier::encode(&cb, &items, cfg.barriers, &mut slice, wait, Some(&qs.fence))?;
+                        // queue's fence (untracked memory); under
+                        // `fence_chain_all` the serial fence (the same one)
+                        // does the wait and update.
+                        let (wait, update) = if all { (None, None) } else { ((encoders > 0 || fence_first).then_some(&qs.fence), Some(&qs.fence)) };
+                        let plan = barrier::encode(&cb, &items, cfg.barriers, &mut slice, wait, update)?;
                         let mut st = lock(&inner.stats);
                         st.barriers += plan.barriers;
                         st.barriers_elided += plan.elided;
                         st.barriers_from_ranges += plan.from_ranges;
-                        st.encoder_fences += u64::from(wait.is_some());
+                        st.encoder_fences += u64::from(wait.is_some() || (all && (encoders > 0 || fence_first)));
                         encoders += 1;
                     }
                     Work::Encode { encode, .. } => {
@@ -1421,12 +1482,19 @@ impl Encoder {
                     if cpu {
                         lock(&inner.stats).cpu_signals += 1;
                     } else {
+                        wait_if_unfenced(&cb);
                         cb.encode_signal(&event, value);
                     }
                     signalled.push((fence, value));
                 }
                 tagged.extend(s.writes.iter().filter_map(|w| w.tag));
                 done.push((s.signals, cpu, s.writes));
+            }
+            wait_if_unfenced(&cb);
+            if all {
+                // Its last encoder updated the queue's fence: the next
+                // command buffer can wait for that instead of the event.
+                this_fenced = cb.serialized_encoders() > 0;
             }
             cb.encode_signal(&qs.chain, seq);
             cb.encode_signal(&qs.done, seq);
@@ -1481,7 +1549,7 @@ impl Encoder {
         if has_writes {
             qs.writes_out.fetch_add(1, Ordering::AcqRel);
         }
-        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() } };
+        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() }, chain: chain_kind };
         if cfg.sync {
             cb.commit();
             drop(commits);

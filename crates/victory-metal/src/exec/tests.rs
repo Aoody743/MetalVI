@@ -1625,3 +1625,210 @@ kernel void late(device uint *o [[buffer(0)]], constant uint &r [[buffer(1)]], u
     println!("SERIALIZED encoders: stale render->compute {}, compute->render {}, render->render {}, render->blit->compute {} (of 20 each)", stale[0], stale[1], stale[2], stale[3]);
     assert_eq!(stale, [0; 4]);
 }
+
+/// LAT-1: `VICTORY_METAL_FENCE_CHAIN` parses to `Config::fence_chain_all`,
+/// off unless `all` (or `1`).
+#[test]
+fn fence_chain_all_switch_parses() {
+    assert!(!Config::default().fence_chain_all);
+    assert!(!fence_chain_all_from(None));
+    assert!(!fence_chain_all_from(Some("")));
+    assert!(!fence_chain_all_from(Some("0")));
+    assert!(!fence_chain_all_from(Some("compute")));
+    assert!(fence_chain_all_from(Some("all")));
+    assert!(fence_chain_all_from(Some("1")));
+}
+
+/// Metal objects moved into `Work::Encode` closures (each used by one
+/// thread at a time).
+struct Owned<T>(T);
+// SAFETY: see above.
+unsafe impl<T> Send for Owned<T> {}
+
+/// Render and compute pipelines over `Gpu::buf` for the LAT-1 tests.
+struct Passes {
+    sum: crate::render::RenderPipeline,
+    rcopy: crate::render::RenderPipeline,
+    rinc: crate::render::RenderPipeline,
+    copy12: ComputePipeline,
+    cinc: ComputePipeline,
+    big: crate::texture::Texture,
+    one: crate::texture::Texture,
+}
+
+impl Passes {
+    fn new(g: &Gpu) -> Arc<Owned<Passes>> {
+        let src = "#include <metal_stdlib>
+using namespace metal;
+struct V { float4 p [[position]]; };
+vertex V vs(uint id [[vertex_id]]) { V v; float2 uv = float2((id << 1) & 2, id & 2); v.p = float4(uv * 2.0 - 1.0, 0, 1); return v; }
+fragment float4 sum(V in [[stage_in]], device atomic_uint *p [[buffer(0)]]) {
+  uint v = uint(in.p.x) * 7u + uint(in.p.y);
+  for (uint i = 0; i < 20000u; ++i) { v = v * 1664525u + 1013904223u; }
+  atomic_fetch_add_explicit(&p[0], 1u, memory_order_relaxed);
+  return float4(float(v & 255u) / 255.0, 0, 0, 1);
+}
+fragment float4 copy(V in [[stage_in]], device uint *p [[buffer(0)]]) { p[1] = p[0]; return float4(1); }
+fragment float4 inc(V in [[stage_in]], device uint *p [[buffer(0)]]) { p[10] = p[10] + 1u; return float4(1); }
+kernel void copy12(device uint *o [[buffer(0)]]) { o[2] = o[1]; }
+kernel void cinc(device uint *o [[buffer(0)]]) { o[10] = o[10] + 1u; }";
+        let lib = g.device.library_msl(src).unwrap();
+        let fmt = crate::sys::WMTPixelFormat::WMTPixelFormatRGBA8Unorm;
+        let texture = |side: u32| g.device.new_texture(&crate::texture::TextureDescriptor {
+            pixel_format: fmt, width: side, height: side, usage: crate::sys::WMTTextureUsage(4 | 1), options: crate::sys::WMTResourceOptions(0x20), ..Default::default()
+        }).unwrap();
+        Arc::new(Owned(Passes {
+            sum: g.device.render_pipeline(&lib, "vs", &lib, "sum", fmt, 1).unwrap(),
+            rcopy: g.device.render_pipeline(&lib, "vs", &lib, "copy", fmt, 1).unwrap(),
+            rinc: g.device.render_pipeline(&lib, "vs", &lib, "inc", fmt, 1).unwrap(),
+            copy12: g.device.compute_pipeline_from_library(&lib, "copy12").unwrap(),
+            cinc: g.device.compute_pipeline_from_library(&lib, "cinc").unwrap(),
+            big: texture(128),
+            one: texture(1),
+        }))
+    }
+}
+
+/// What a LAT-1 test command buffer encodes (each a `Work::Encode` segment:
+/// a command buffer of its own).
+#[derive(Clone, Copy)]
+enum Step {
+    /// 128x128 spinning fragments: `p[0] += 16384`.
+    Sum,
+    /// One fragment: `p[1] = p[0]`.
+    RenderCopy,
+    /// One fragment: `p[10] += 1`.
+    RenderInc,
+    /// A compute pass: `p[2] = p[1]`.
+    ComputeCopy,
+    /// A compute pass: `p[10] += 1`.
+    ComputeInc,
+    /// A blit: `p[5] = p[0]`.
+    BlitCopy,
+}
+
+fn encode_step(p: &Arc<Owned<Passes>>, buf: &Buffer, step: Step) -> Segment {
+    use crate::render::{PassColor, Render, RenderPass};
+    let p = p.clone();
+    let buf = Owned(buf.clone());
+    Segment::new("lat step", Work::Encode { ring_bytes: 0, groups: 1, encode: Box::new(move |e: &mut Encoding<'_>| {
+        let (p, buf) = (&p.0, &buf.0);
+        fn pass(t: &crate::texture::Texture, side: u32) -> RenderPass<'_> {
+            let mut r = RenderPass { width: side, height: side, samples: 1, array_length: 1, ..Default::default() };
+            r.colors[0] = Some(PassColor { texture: t, level: 0, slice: 0, load: crate::sys::WMTLoadAction::WMTLoadActionClear, store: crate::sys::WMTStoreAction::WMTStoreActionStore, clear: [0.0; 4] });
+            r
+        }
+        let draw = Render::Draw { primitive_type: crate::sys::WMTPrimitiveType::WMTPrimitiveTypeTriangle, vertex_start: 0, vertex_count: 3, instance_count: 1, base_instance: 0 };
+        let render = |pso: &crate::render::RenderPipeline, t: &crate::texture::Texture, side: u32| {
+            e.cb.render_pass_with(&pass(t, side), &[Render::Pipeline { pipeline: pso }, Render::FragmentBuffer { buffer: buf, offset: 0, index: 0 }, draw])
+        };
+        let compute = |pso: &ComputePipeline| e.cb.compute(&[
+            crate::Compute::Pipeline { pipeline: pso, threads_per_group: [1, 1, 1] },
+            crate::Compute::Buffer { buffer: buf, offset: 0, index: 0 },
+            crate::Compute::Dispatch { groups: [1, 1, 1] },
+        ]);
+        match step {
+            Step::Sum => render(&p.sum, &p.big, 128),
+            Step::RenderCopy => render(&p.rcopy, &p.one, 1),
+            Step::RenderInc => render(&p.rinc, &p.one, 1),
+            Step::ComputeCopy => compute(&p.copy12),
+            Step::ComputeInc => compute(&p.cinc),
+            Step::BlitCopy => {
+                let mut blit = e.cb.blit_encoder()?;
+                blit.copy_buffer(buf, 0, buf, 5 * 4, 4);
+                blit.finish();
+                Ok(())
+            }
+        }
+    }) })
+}
+
+/// LAT-1 `fence_chain_all`: render, compute and blit command buffers of one
+/// queue, each reading what the one before wrote (untracked memory), run in
+/// order when chained by the queue's fence instead of the chain event; a
+/// signal-only command buffer after them still waits for all of them (its
+/// late chain event wait) before another queue's GPU wait lets a reader go.
+#[test]
+#[ignore = "requires Metal"]
+fn fence_chain_all_orders_mixed_command_buffers() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let p = Passes::new(&g);
+    const ROUNDS: u64 = 10;
+    for all in [false, true] {
+        let t = g.timeline(Config { fence_chain_all: all, max_in_flight: 8, max_segments_per_cb: 1, ..cfg(false) });
+        for round in 1..=ROUNDS {
+            for i in [0, 1, 2, 5, 6] {
+                g.set(i, 0);
+            }
+            let segs = [Step::Sum, Step::RenderCopy, Step::ComputeCopy, Step::Sum, Step::BlitCopy].map(|s| encode_step(&p, &g.buf, s));
+            let mut segs: Vec<Segment> = segs.into_iter().collect();
+            segs.push(Segment::new("signal", Work::None).signal(F0, round));
+            t.submit(0, segs).unwrap();
+            t.submit(1, vec![Segment::new("reader", Work::Compute(vec![g.add(6, 5, 0)])).wait_fence(F0, round)]).unwrap();
+            assert!(t.drain(SECOND).unwrap(), "everything ran");
+            let got = [0, 1, 2, 5, 6].map(|i| g.get(i));
+            assert_eq!(got, [32768, 16384, 16384, 32768, 32768], "all {all}, round {round}: p[0], p[1], p[2], p[5], p[6]");
+        }
+        let s = t.stats();
+        println!(
+            "fence_chain_all {all}: committed {:?} chain_waits_skipped {} chain_waits_late {} gpu_fence_waits {} cpu_held {} encoder_fences {}",
+            s.committed, s.chain_waits_skipped, s.chain_waits_late, s.gpu_fence_waits, s.cpu_held, s.encoder_fences
+        );
+        assert!(t.stopped().is_none());
+        assert_eq!(s.committed[0], 6 * ROUNDS);
+        if all {
+            // Steps 2-5 by the fence, the signal-only one late, every round.
+            assert!(s.chain_waits_skipped >= 5 * ROUNDS, "{}", s.chain_waits_skipped);
+            assert_eq!(s.chain_waits_late, ROUNDS);
+        } else {
+            assert_eq!(s.chain_waits_late, 0);
+        }
+    }
+}
+
+/// LAT-1 measurement: GPU idle between consecutive command buffers of one
+/// queue that are all committed before the first runs (many in flight):
+/// tiny render, compute and blit command buffers, chained by the chain
+/// event and by the queue's fence. Prints the gaps; asserts the order (an
+/// increment per command buffer: none lost).
+#[test]
+#[ignore = "requires Metal"]
+fn fence_chain_all_gaps_between_command_buffers() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let p = Passes::new(&g);
+    const N: usize = 96;
+    let mut p50s = Vec::new();
+    for all in [false, true, false, true] {
+        g.set(10, 0);
+        let t = g.timeline(Config { fence_chain_all: all, max_in_flight: 16, max_segments_per_cb: 1, ..cfg(false) });
+        // The first command buffer spins so the others are committed behind it.
+        let mut segs = vec![encode_step(&p, &g.buf, Step::Sum)];
+        for i in 0..N {
+            segs.push(match i % 3 {
+                0 => encode_step(&p, &g.buf, Step::RenderInc),
+                1 => encode_step(&p, &g.buf, Step::ComputeInc),
+                _ => encode_step(&p, &g.buf, Step::RenderInc),
+            });
+        }
+        t.submit(0, segs).unwrap();
+        assert!(t.drain(SECOND).unwrap(), "everything ran");
+        assert_eq!(g.get(10), N as u32, "all {all}: one increment per command buffer");
+        let s = t.stats();
+        let mut iv: Vec<_> = s.intervals.iter().filter(|i| i.queue == 0 && i.gpu_end > i.gpu_start).collect();
+        iv.sort_by_key(|i| i.seq);
+        let mut gaps: Vec<i64> = iv.windows(2).filter(|w| w[1].seq == w[0].seq + 1).map(|w| w[1].gpu_start as i64 - w[0].gpu_end as i64).collect();
+        gaps.sort_unstable();
+        let at = |q: f64| gaps.get(((gaps.len().saturating_sub(1)) as f64 * q) as usize).copied().unwrap_or(0) / 1000;
+        let busy: u64 = iv.iter().map(|i| i.gpu_end - i.gpu_start).sum();
+        let span = iv.last().map_or(0, |l| l.gpu_end) - iv.first().map_or(0, |f| f.gpu_start);
+        println!(
+            "LAT gaps fence_chain_all {all}: {} gaps, p10 {} p50 {} p90 {} us; busy {} us of {} us; max_in_flight {:?} chain_waits_skipped {}",
+            gaps.len(), at(0.1), at(0.5), at(0.9), busy / 1000, span / 1000, s.max_in_flight, s.chain_waits_skipped
+        );
+        p50s.push((all, at(0.5)));
+        assert!(t.stopped().is_none());
+    }
+    println!("LAT gaps p50 (us) by fence_chain_all: {p50s:?}");
+}

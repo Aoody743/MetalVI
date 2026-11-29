@@ -329,6 +329,15 @@ pub(crate) fn drain(force: bool, why: &'static str) {
             blocked_n = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.stretches[c as usize])).collect::<Vec<_>>().join(","),
             barriers = s.barriers,
             barriers_elided = s.barriers_elided,
+            // LAT-1: command buffers ordered by the queue's fence instead of
+            // a chain event wait (`VICTORY_METAL_FENCE_CHAIN=all` makes this
+            // most of them), and the fence-chained ones that had no encoder.
+            chain_waits_skipped = s.chain_waits_skipped,
+            chain_waits_late = s.chain_waits_late,
+            max_in_flight = ?s.max_in_flight,
+            writebacks = super::metal::exec_compute::WRITEBACKS[0].load(std::sync::atomic::Ordering::Relaxed),
+            writeback_ms = super::metal::exec_compute::WRITEBACKS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
+            writeback_textures = super::metal::exec_compute::WRITEBACKS[2].load(std::sync::atomic::Ordering::Relaxed),
             timeline_dispatches = super::metal::exec_compute::ENCODED[0].load(std::sync::atomic::Ordering::Relaxed),
             timeline_indirect = super::metal::exec_compute::ENCODED[1].load(std::sync::atomic::Ordering::Relaxed),
             timeline_other_ops = super::metal::exec_compute::GENERAL[0].load(std::sync::atomic::Ordering::Relaxed),

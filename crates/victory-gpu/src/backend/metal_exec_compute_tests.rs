@@ -137,7 +137,7 @@ fn timeline_compute_matches_old_path() {
     assert_eq!(old, want, "old path");
 
     s.reset();
-    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }, Hooks::default()).unwrap();
+    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }.chain_from_env(), Hooks::default()).unwrap();
     for q in 0..2 {
         t.queue(q).add_residency_set(s.backend.chunks().residency());
     }
@@ -181,7 +181,7 @@ fn timeline_compute_on_two_queues() {
     let _pool = victory_metal::Pool::new();
     let s = Setup::new();
     s.reset();
-    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }, Hooks::default()).unwrap();
+    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }.chain_from_env(), Hooks::default()).unwrap();
     for q in 0..2 {
         t.queue(q).add_residency_set(s.backend.chunks().residency());
     }
@@ -265,7 +265,7 @@ fn timeline_compute_overlaps() {
     let old_words = s.words();
 
     s.reset();
-    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }, Hooks::default()).unwrap();
+    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }.chain_from_env(), Hooks::default()).unwrap();
     for q in 0..2 {
         t.queue(q).add_residency_set(s.backend.chunks().residency());
     }
@@ -318,7 +318,7 @@ fn host_cost_per_op() {
     assert!(s.backend.run(&ops));
     let old = start.elapsed().as_secs_f64() * 1e6 / n;
     for max_in_flight in [2, 8] {
-    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, max_in_flight, ..Config::default() }, Hooks::default()).unwrap();
+    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, max_in_flight, ..Config::default() }.chain_from_env(), Hooks::default()).unwrap();
     for q in 0..2 {
         t.queue(q).add_residency_set(s.backend.chunks().residency());
     }
@@ -395,7 +395,7 @@ kernel void k(constant Top &t [[buffer(2)]], uint3 g [[threadgroup_position_in_g
         count_va: None,
         group_base_at: None,
     }));
-    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }, Hooks::default()).unwrap();
+    let t = Timeline::new(s.backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }.chain_from_env(), Hooks::default()).unwrap();
     for q in 0..2 {
         t.queue(q).add_residency_set(s.backend.chunks().residency());
     }
@@ -572,7 +572,7 @@ mod draws {
     }
 
     fn timeline(backend: &MetalBackend) -> Timeline {
-        let t = Timeline::new(backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }, Hooks::default()).unwrap();
+        let t = Timeline::new(backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }.chain_from_env(), Hooks::default()).unwrap();
         for q in 0..2 {
             t.queue(q).add_residency_set(backend.chunks().residency());
         }

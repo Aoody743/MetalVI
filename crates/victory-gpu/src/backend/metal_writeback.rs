@@ -345,10 +345,11 @@ impl MetalBackend {
     /// can write (UNORDERED) written back into title memory, all their
     /// subresources (F44). Textures the CPU fills are never written back:
     /// that would put a stale copy over the title's data.
-    pub(crate) fn writeback_all(&self, cb: &CommandBuffer) -> Result<()> {
+    /// How many textures it encoded.
+    pub(crate) fn writeback_all(&self, cb: &CommandBuffer) -> Result<usize> {
         const UNORDERED: u32 = 4;
         if !writeback_enabled() {
-            return Ok(());
+            return Ok(0);
         }
         let candidates: Vec<(usize, std::sync::Arc<MetalTexture>)> = self
             .textures
@@ -358,6 +359,7 @@ impl MetalBackend {
             .filter_map(|(&k, t)| t.as_ref().map(|t| (k, t.clone())))
             .filter(|(_, t)| t.desc.flags & UNORDERED != 0 && wants_writeback(&t.desc))
             .collect();
+        let n = candidates.len();
         for (key, tex) in candidates {
             let (memory, _) = crate::resource::texture_memory(key as crate::object::This)
                 .ok_or_else(|| Error(format!("Metal writeback: missing backing for {key:#x}")))?;
@@ -371,7 +373,7 @@ impl MetalBackend {
                 return Err(Error(format!("Metal writeback: requested texture {key:#x} was not encoded")));
             }
         }
-        Ok(())
+        Ok(n)
     }
 }
 
