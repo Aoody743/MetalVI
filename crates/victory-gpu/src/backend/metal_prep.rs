@@ -164,9 +164,12 @@ pub(crate) enum Stat {
     /// without the write hook (the title copies descriptors itself):
     /// resolved again, as the record step resolves every used slot.
     Unhooked,
+    /// Slots resolved before a commit (`VICTORY_METAL_SLOT_SAFE=1`): written
+    /// by the title or made stale by a remap after their last bind.
+    SyncResolved,
 }
 
-const STATS: usize = 15;
+const STATS: usize = 16;
 pub(crate) const STAT_NAMES: [&str; STATS] = [
     "bound",
     "fallback",
@@ -183,11 +186,16 @@ pub(crate) const STAT_NAMES: [&str; STATS] = [
     "draw_fallback",
     "draws_compared",
     "unhooked",
+    "sync_resolved",
 ];
 static STAT: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
 
 fn bump(s: Stat) -> u64 {
-    STAT[s as usize].fetch_add(1, Relaxed) + 1
+    bump_by(s, 1)
+}
+
+fn bump_by(s: Stat, n: u64) -> u64 {
+    STAT[s as usize].fetch_add(n, Relaxed) + n
 }
 
 pub(crate) fn stats() -> [u64; STATS] {
@@ -426,6 +434,39 @@ struct HeapState {
     slots: Vec<Slot>,
     deps: HashMap<u32, Dep>,
     pending: HashSet<u32>,
+    /// Buffer view slots a remap made stale (not texture slots, whose
+    /// entries a re-resolve gives back unchanged; not slots of released
+    /// buffers, whose descriptor the title writes again before use):
+    /// resolved again before a command buffer that binds the heap is
+    /// committed ([`sync_with`], `VICTORY_METAL_SLOT_SAFE=1`), else at use.
+    stale: HashSet<u32>,
+    /// Tests: the entries written instead of a Metal heap's.
+    #[cfg(test)]
+    test_target: Option<Target>,
+}
+
+/// Where a heap's entries are written: its entries, slot count, stride
+/// table, and the GPU address of its buffer (what ops bind).
+#[derive(Clone, Copy)]
+struct Target {
+    entries: *mut DescriptorEntry,
+    count: u32,
+    strides: Option<*mut u32>,
+    gpu_address: u64,
+}
+
+// SAFETY: the pointers are into a heap of ours that lives as long as the
+// title's (never freed), written only under `PREP`, as `MetalHeap`'s.
+unsafe impl Send for Target {}
+
+impl HeapState {
+    fn target(&self) -> Option<Target> {
+        #[cfg(test)]
+        if let Some(t) = self.test_target {
+            return Some(t);
+        }
+        self.gpu.as_ref().map(|g| Target { entries: g.entries, count: g.count, strides: g.strides.as_ref().map(|s| s.1), gpu_address: g.buffer.gpu_address })
+    }
 }
 
 impl HeapState {
@@ -439,6 +480,9 @@ impl HeapState {
             slots: vec![Slot::default(); count as usize],
             deps: HashMap::new(),
             pending: HashSet::new(),
+            stale: HashSet::new(),
+            #[cfg(test)]
+            test_target: None,
         }
     }
 }
@@ -468,6 +512,10 @@ struct Prep {
 static PREP: Mutex<Option<Prep>> = Mutex::new(None);
 static REMAPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static REMAPPED: AtomicBool = AtomicBool::new(false);
+/// Set by every title write, queued remap and slot made stale; cleared by
+/// [`sync_with`] once no heap has anything left to resolve (the cheap
+/// check before a commit when nothing changed).
+static SYNC_DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn with<R>(f: impl FnOnce(&mut Prep) -> R) -> R {
     let mut guard = lock(&PREP);
@@ -564,12 +612,19 @@ impl Prep {
         }
     }
 
-    fn invalidate(&mut self, key: Key) {
-        if let Some(s) = self.heaps.get_mut(&key.0).and_then(|h| h.slots.get_mut(key.1 as usize)) {
+    /// `remap`: by a remap of its memory (else its buffer was released):
+    /// queued to be resolved again before the next commit ([`HeapState::stale`]).
+    fn invalidate(&mut self, key: Key, remap: bool) {
+        let Some(h) = self.heaps.get_mut(&key.0) else { return };
+        if let Some(s) = h.slots.get_mut(key.1 as usize) {
             s.seq = s.seq.wrapping_add(1);
             if s.state == State::Clean {
                 s.state = State::Stale;
                 bump(Stat::Invalidated);
+                if remap {
+                    h.stale.insert(key.1);
+                    SYNC_DIRTY.store(true, Relaxed);
+                }
             }
         }
     }
@@ -600,7 +655,7 @@ impl Prep {
                 Some(Dep::Texture { .. }) | None => false,
             };
             if overlaps {
-                self.invalidate(key);
+                self.invalidate(key, true);
             }
         }
     }
@@ -608,7 +663,7 @@ impl Prep {
     fn resource_gone(&mut self, resource: usize) {
         if let Some(set) = self.resources.remove(&resource) {
             for key in set {
-                self.invalidate(key);
+                self.invalidate(key, false);
             }
         }
     }
@@ -626,14 +681,14 @@ impl Prep {
     /// `epoch`: [`Prep::tex_epoch`] when `seq` was read.
     fn commit(&mut self, key: Key, (seq, epoch): (u32, u32), r: &Resolved) -> bool {
         let Some(h) = self.heaps.get_mut(&key.0) else { return false };
-        let Some(gpu) = h.gpu.as_ref() else { return false };
+        let Some(gpu) = h.target() else { return false };
         let Some(slot) = h.slots.get_mut(key.1 as usize) else { return false };
         if slot.seq != seq || key.1 >= gpu.count {
             return false;
         }
         // SAFETY: index < count, the entries' memory holds >= count entries.
-        unsafe { gpu.entries.add(key.1 as usize).write(r.entry) };
-        if let Some((_, strides)) = gpu.strides {
+        unsafe { crate::backend::metal_heap::store_entry(gpu.entries.add(key.1 as usize), r.entry) };
+        if let Some(strides) = gpu.strides {
             // SAFETY: the strides table holds SLOT_STRIDES_DWORDS dwords (`new_heap`).
             unsafe { crate::descriptor::host::write_stride_slot(strides, key.1, r.stride.0, r.stride.1) };
         }
@@ -642,6 +697,7 @@ impl Prep {
         slot.texture = matches!(r.dep, Some(Dep::Texture { .. }));
         slot.epoch = epoch;
         h.pending.remove(&key.1);
+        h.stale.remove(&key.1);
         self.set_dep(key, r.dep);
         true
     }
@@ -674,6 +730,7 @@ pub(crate) fn written(heap: usize, index: u32, handle: u64) {
         slot.state = State::Pending;
         let seq = (slot.seq, p.tex_epoch);
         h.pending.insert(index);
+        SYNC_DIRTY.store(true, Relaxed);
         Some((seq, ready))
     });
     if let Some((seq, true)) = noted
@@ -709,6 +766,7 @@ pub(crate) fn remapped(at: u64, len: u64) {
         q.push((lo, hi - lo));
     }
     REMAPPED.store(true, Relaxed);
+    SYNC_DIRTY.store(true, Relaxed);
 }
 
 /// A title resource was released (`metal::forget_resource`).
@@ -738,6 +796,52 @@ fn apply_remaps() {
             p.remapped(at, len);
         }
     });
+}
+
+/// Before a command buffer is committed (`VICTORY_METAL_SLOT_SAFE=1`,
+/// `MetalBackend::sync_pending_slots`): resolves the slots of our heaps
+/// whose buffers are in `heaps` (all heaps: `None`) that the title wrote
+/// since they were last resolved, or that a remap made stale. A title list
+/// recorded before such a write reads the heap when it runs, and nothing
+/// else writes the slot unless another dispatch binds the heap first.
+/// Nothing to do (no write, remap or stale slot since the last call that
+/// left nothing over): one atomic load. The slots resolved.
+pub(crate) fn sync(m: &MetalBackend, heaps: Option<&HashSet<u64>>) -> usize {
+    sync_with(heaps, &|key: Key| {
+        let handle = crate::descriptor::heap(key.0 as This).handle(key.1)?;
+        Some(resolve(m, handle))
+    })
+}
+
+/// [`sync`] with the resolving given (tests).
+fn sync_with(heaps: Option<&HashSet<u64>>, resolve: &dyn Fn(Key) -> Option<Resolved>) -> usize {
+    if mode() == Mode::Off || !SYNC_DIRTY.swap(false, Relaxed) {
+        return 0;
+    }
+    apply_remaps();
+    let wanted = |h: &HeapState| h.target().is_some_and(|t| heaps.is_none_or(|set| set.contains(&t.gpu_address)));
+    let due: Vec<(Key, (u32, u32))> = with(|p| {
+        let epoch = p.tex_epoch;
+        let mut due = Vec::new();
+        for (&key, h) in p.heaps.iter_mut().filter(|(_, h)| wanted(h)) {
+            let take: Vec<u32> = h.pending.drain().chain(h.stale.drain()).collect();
+            due.extend(take.into_iter().filter_map(|i| h.slots.get(i as usize).map(|s| ((key, i), (s.seq, epoch)))));
+        }
+        due.sort_unstable_by_key(|d| d.0);
+        due.dedup_by_key(|d| d.0);
+        due
+    });
+    let resolved: Vec<(Key, (u32, u32), Resolved)> = due.into_iter().filter_map(|(key, seq)| Some((key, seq, resolve(key)?))).collect();
+    let n = with(|p| {
+        let n = resolved.iter().filter(|(key, seq, r)| p.commit(*key, *seq, r)).count();
+        // Heaps left out (not bound by these ops), or written meanwhile: the next call looks again.
+        if p.heaps.values().any(|h| !h.pending.is_empty() || !h.stale.is_empty()) {
+            SYNC_DIRTY.store(true, Relaxed);
+        }
+        n
+    });
+    bump_by(Stat::SyncResolved, n as u64);
+    n
 }
 
 // ---------------------------------------------------------------------------

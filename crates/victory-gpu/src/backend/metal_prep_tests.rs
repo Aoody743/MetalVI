@@ -21,7 +21,122 @@ pub(super) fn backend() -> Option<&'static MetalBackend> {
 // Reverse index (no Metal).
 
 fn bare_heap(count: u32) -> HeapState {
-    HeapState { count, samplers: false, gpu: None, slots: vec![Slot::default(); count as usize], deps: HashMap::new(), pending: HashSet::new() }
+    HeapState {
+        count,
+        samplers: false,
+        gpu: None,
+        slots: vec![Slot::default(); count as usize],
+        deps: HashMap::new(),
+        pending: HashSet::new(),
+        stale: HashSet::new(),
+        test_target: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slots brought up to date before a commit (`VICTORY_METAL_SLOT_SAFE`, no Metal).
+
+/// A heap of `count` slots whose entries are memory of the test's, as if
+/// its Metal buffer were at `gpu`: (the heap, its entries).
+fn target_heap(count: u32, gpu: u64) -> (HeapState, &'static mut [DescriptorEntry]) {
+    let entries: &'static mut [DescriptorEntry] = Box::leak(vec![DescriptorEntry::NULL; count as usize].into_boxed_slice());
+    let mut h = bare_heap(count);
+    h.test_target = Some(Target { entries: entries.as_mut_ptr(), count, strides: None, gpu_address: gpu });
+    (h, entries)
+}
+
+fn resolved(entry: DescriptorEntry, start: u64) -> Resolved {
+    Resolved { entry, stride: (0, 0), missing: None, dep: Some(Dep::Range { start, end: start + 0x1000, resource: 0 }), words: [0; 4] }
+}
+
+/// Puts slot `key` in the global layer as resolved to `entry` (as a bind would).
+fn bound_slot(key: Key, entry: DescriptorEntry, dep: Dep) {
+    with(|p| {
+        let h = p.heaps.get_mut(&key.0).unwrap();
+        let t = h.target().unwrap();
+        // SAFETY: the test's entries, index < count.
+        unsafe { t.entries.add(key.1 as usize).write(entry) };
+        clean(p, key, dep);
+    });
+}
+
+/// The title writes a descriptor after the list that reads it was recorded
+/// (the dispatch bound the heap then), and no dispatch binds the heap
+/// before the list is submitted: the slot still holds the old entry, and
+/// the sync before the commit resolves it. A heap the batch does not bind
+/// is left for a later sync, which finds it.
+#[test]
+fn a_slot_written_after_recording_is_resolved_before_commit() {
+    set_mode(Mode::Shadow);
+    let (heap, other) = (0x5107_0000usize, 0x5108_0000usize);
+    let (gpu, other_gpu) = (0xabc0_0000u64, 0xabd0_0000u64);
+    let (h, entries) = target_heap(8, gpu);
+    let (o, other_entries) = target_heap(8, other_gpu);
+    with(|p| {
+        p.heaps.insert(heap, h);
+        p.heaps.insert(other, o);
+    });
+    let old = DescriptorEntry::buffer(0x1_0000, 52 * 4);
+    let new = DescriptorEntry::buffer(0x2_0000, 52 * 6);
+    bound_slot((heap, 3), old, Dep::Range { start: 0x6a_0000_0000, end: 0x6a_0000_1000, resource: 0 });
+    // Recorded: the op holds the heap (`gpu`). Then the title writes slot 3,
+    // and slot 5 of the other heap.
+    written(heap, 3, 0x1234);
+    written(other, 5, 0x5678);
+    assert_eq!(entries[3], old, "the write alone does not reach the heap");
+    let resolver = |key: Key| match key {
+        (k, 3) if k == heap => Some(resolved(new, 0x6b_0000_0000)),
+        (k, 5) if k == other => Some(resolved(new, 0x6c_0000_0000)),
+        _ => None,
+    };
+    let n = sync_with(Some(&HashSet::from([gpu])), &resolver);
+    assert!(n >= 1);
+    assert_eq!(entries[3], new, "resolved before the commit");
+    assert_eq!(state(lock(&PREP).as_ref().unwrap(), (heap, 3)), State::Clean);
+    assert_eq!(other_entries[5], DescriptorEntry::NULL, "a heap the batch does not bind is left");
+    // Left for the next sync (the flag stays set): the all-heaps form finds it.
+    sync_with(None, &resolver);
+    assert_eq!(other_entries[5], new);
+    with(|p| {
+        p.heap_gone(heap);
+        p.heap_gone(other);
+    });
+}
+
+/// A remap under a buffer view after the list was recorded makes its slot
+/// stale; the sync before the commit resolves it again. Texture slots
+/// (stale at any remap, their entries come back unchanged) and views of a
+/// released buffer (the title writes them again before use) are not.
+#[test]
+fn a_slot_a_remap_made_stale_is_resolved_before_commit() {
+    set_mode(Mode::Shadow);
+    let heap = 0x5109_0000usize;
+    let gpu = 0xabe0_0000u64;
+    let (h, entries) = target_heap(8, gpu);
+    with(|p| {
+        p.heaps.insert(heap, h);
+    });
+    let at = 0x6d_0000_0000u64;
+    let old = DescriptorEntry::buffer(0x1_0000, 0x1000);
+    let new = DescriptorEntry::buffer(0x3_0000, 0x1000);
+    bound_slot((heap, 1), old, Dep::Range { start: at, end: at + 0x1000, resource: 0 });
+    bound_slot((heap, 2), DescriptorEntry::texture(9, 0.0, 0), Dep::Texture { resource: 0 });
+    bound_slot((heap, 4), old, Dep::Range { start: at + (64 << 20), end: at + (64 << 20) + 0x1000, resource: 0x5109 });
+    remapped(at, 0x1000);
+    with(|p| p.resource_gone(0x5109));
+    let asked = std::sync::Mutex::new(Vec::new());
+    let resolver = |key: Key| {
+        if key.0 != heap {
+            return None;
+        }
+        asked.lock().unwrap().push(key.1);
+        Some(resolved(new, at))
+    };
+    sync_with(Some(&HashSet::from([gpu])), &resolver);
+    assert_eq!(*asked.lock().unwrap(), vec![1], "only the remapped buffer view");
+    assert_eq!(entries[1], new);
+    assert_eq!(entries[4], old);
+    with(|p| p.heap_gone(heap));
 }
 
 fn clean(p: &mut Prep, key: Key, dep: Dep) {

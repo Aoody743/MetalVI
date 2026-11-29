@@ -668,6 +668,7 @@ pub(crate) fn note_slot_dirty(heap: usize, index: u32, handle: u64) {
         .entry(heap)
         .or_default()
         .insert(index, handle);
+    slot_sync::RECORD_DIRTY.store(true, std::sync::atomic::Ordering::Release);
     super::metal_slot_cache::dirty(heap, index);
     prep::written(heap, index, handle);
 }
@@ -1160,6 +1161,12 @@ impl MetalBackend {
         self.prewire_pending();
         self.retire_mirrors();
         super::metal_texture::drain_remap_partial();
+        // `VICTORY_METAL_SLOT_SAFE=1`: descriptors the title wrote, and slots
+        // a remap made stale, since these ops were recorded reach the heaps
+        // they read before the command buffer is committed.
+        if !self.sync_pending_slots(ops) {
+            return false;
+        }
         if !self.flush_uploads() {
             return false;
         }
@@ -2341,7 +2348,7 @@ impl MetalBackend {
             return None;
         }
         // SAFETY: index < count, the entries' memory holds >= count entries.
-        unsafe { h.entries.add(index as usize).write(entry) };
+        unsafe { super::metal_heap::store_entry(h.entries.add(index as usize), entry) };
         super::metal_mirrors::slot_written(heap, index, pins);
         if let Some((_, strides_ptr)) = h.strides {
             // SAFETY: the strides table holds SLOT_STRIDES_DWORDS dwords (`new_heap`).
@@ -2400,7 +2407,7 @@ impl MetalBackend {
         for (idx, entry, stride_word, pins) in resolved {
             if idx < h.count {
                 // SAFETY: idx < h.count.
-                unsafe { h.entries.add(idx as usize).write(entry) };
+                unsafe { super::metal_heap::store_entry(h.entries.add(idx as usize), entry) };
                 super::metal_mirrors::slot_written(heap, idx, pins);
                 if let Some((_, strides_ptr)) = h.strides {
                     // SAFETY: the strides table holds SLOT_STRIDES_DWORDS dwords (`new_heap`).
@@ -3137,6 +3144,9 @@ mod half_sync_repro_tests;
 
 #[path = "metal_count_watch.rs"]
 pub(crate) mod count_watch;
+
+#[path = "metal_slot_sync.rs"]
+pub(crate) mod slot_sync;
 
 #[cfg(test)]
 #[path = "metal_group_base_tests.rs"]
