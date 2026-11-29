@@ -555,7 +555,7 @@ fn replay_package() {
     let backend = MetalBackend::new().unwrap();
     let out = inspect.out.clone();
     let timing = inspect.timing;
-    let report = replay::replay(&backend, &pkg, &Options { runs, inspect }).unwrap();
+    let report = replay::replay(&backend, &pkg, &Options { runs, inspect, retranslate: replay::Retranslate::from_env() }).unwrap();
     println!("replay: {report:#?}");
     // `VICTORY_METAL_ARCHIVE` with `VICTORY_METAL_ARCHIVE_TRACE=1`: save the
     // archive the replay's pipelines went into (a replay makes no `tick`).
