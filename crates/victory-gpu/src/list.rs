@@ -2548,31 +2548,40 @@ mod tests {
         assert_eq!(old[72], wait_value64 as *const ());
         assert_eq!(new[73], wait_value as *const ());
         assert_eq!(new[74], wait_value64 as *const ());
+        assert_eq!(LIST_FUNCTIONS.0[71], wait_value as *const ());
+        assert_eq!(LIST_FUNCTIONS.0[72], wait_value64 as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[73], wait_value as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[74], wait_value64 as *const ());
 
-        let null = std::ptr::null();
-        let mut allocator = null;
-        assert_eq!(
-            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
-            S_OK
-        );
-        let mut list = null;
-        assert_eq!(
-            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
-            S_OK
-        );
-        // SAFETY: `list` is ours; its first field is its vtable pointer.
-        let table = unsafe { *list.cast::<*const *const ()>() };
-        let (slot32, slot64) = if table == NEWER_LIST_FUNCTIONS.0.as_ptr() {
-            (73 * 8, 74 * 8)
-        } else {
-            (71 * 8, 72 * 8)
-        };
-        type WaitFn = extern "system" fn(This, u64, u32, u64);
-        slot::<WaitFn>(list, slot32)(list, 0, 7, 1);
-        slot::<WaitFn>(list, slot64)(list, 0, 7, 1);
-        assert_eq!(reset(list, allocator, null), S_OK);
-        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
-        assert_eq!(release(list), 0);
-        assert_eq!(release(allocator), 0);
+        // On Windows, `create_list` initializes a host GPU list via `crate::host::host()`,
+        // so only exercise the no-op non-Windows list path through `create_list`.
+        #[cfg(not(windows))]
+        {
+            let null = std::ptr::null();
+            let mut allocator = null;
+            assert_eq!(
+                create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+                S_OK
+            );
+            let mut list = null;
+            assert_eq!(
+                create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+                S_OK
+            );
+            // SAFETY: `list` is ours; its first field is its vtable pointer.
+            let table = unsafe { *list.cast::<*const *const ()>() };
+            let (slot32, slot64) = if table == NEWER_LIST_FUNCTIONS.0.as_ptr() {
+                (73 * 8, 74 * 8)
+            } else {
+                (71 * 8, 72 * 8)
+            };
+            type WaitFn = extern "system" fn(This, u64, u32, u64);
+            slot::<WaitFn>(list, slot32)(list, 0, 7, 1);
+            slot::<WaitFn>(list, slot64)(list, 0, 7, 1);
+            assert_eq!(reset(list, allocator, null), S_OK);
+            let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+            assert_eq!(release(list), 0);
+            assert_eq!(release(allocator), 0);
+        }
     }
 }
