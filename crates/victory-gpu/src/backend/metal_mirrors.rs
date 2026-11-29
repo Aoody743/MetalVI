@@ -162,6 +162,7 @@ pub(crate) struct RecordScope {
 /// dropped, nothing kept its addresses), and the spans it makes wait for
 /// the next batch's commit (batched wiring: the op runs only after it).
 pub(crate) fn record_scope() -> RecordScope {
+    super::metal::memory::begin_record();
     RecordScope {
         _defer: batch_wiring_on().then(DeferScope::new),
         hold: evict_on().then(|| HoldScope::new(Hold::Collect)),
@@ -170,6 +171,7 @@ pub(crate) fn record_scope() -> RecordScope {
 
 /// The op `op` holds what its scope collected.
 pub(crate) fn attach(scope: RecordScope, op: Arc<MetalOp>) -> Arc<MetalOp> {
+    super::metal::memory::lease(&op);
     let RecordScope { hold, _defer } = scope;
     if let Some(scope) = hold {
         let pins = scope.take();

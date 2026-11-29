@@ -1413,7 +1413,7 @@ fn read_raw(gpu: &MetalHeap, index: u32) -> Option<DescriptorEntry> {
 
 /// The record step's run of memory views after view heap `heap` against ours.
 fn compare_run(m: &MetalBackend, heap: usize, base: u32, name: &str) {
-    for k in 0..=super::memory::copies() {
+    for k in 0..=super::memory::slots() {
         let index = base + k;
         let old = lock(&m.heaps).get(&heap).and_then(|h| read_raw(h, index));
         let ours = with(|p| read_raw(p.heaps.get(&heap)?.gpu.as_ref()?, index));

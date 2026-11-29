@@ -629,7 +629,7 @@ pub(crate) struct MetalHeap {
     entries: *mut DescriptorEntry,
     count: u32,
     /// Entries the buffer holds: a view heap's `count` and then the run of
-    /// title-memory views (`memory`, `copies() + 1` slots).
+    /// title-memory views (`memory`, `slots() + 1` slots).
     capacity: u32,
     strides: Option<(Buffer, *mut u32)>,
 }
@@ -680,7 +680,7 @@ pub(crate) fn forget_resource(resource: usize) {
 static BACKEND: OnceLock<Option<MetalBackend>> = OnceLock::new();
 
 #[path = "metal_memory.rs"]
-mod memory;
+pub(crate) mod memory;
 
 /// T3 frame package: record one frame's compute work, replay it offline.
 #[path = "metal_package.rs"]
@@ -2632,7 +2632,7 @@ impl MetalBackend {
         let capacity = if samplers {
             count
         } else {
-            count.max(victory_shader::emit::SLOT_STRIDES_COUNT) + memory::copies() + 1
+            count.max(victory_shader::emit::SLOT_STRIDES_COUNT) + memory::slots() + 1
         };
         let bytes = (capacity as usize * size_of::<DescriptorEntry>()).next_multiple_of(64 << 10);
         // SAFETY: a fresh allocation (zero: every slot empty), never freed
