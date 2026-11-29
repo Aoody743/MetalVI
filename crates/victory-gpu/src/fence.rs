@@ -121,6 +121,13 @@ impl FenceRef {
     pub(crate) fn address(&self) -> usize {
         self.0 as usize
     }
+    pub(crate) fn completed(&self) -> u64 {
+        completed(self.0)
+    }
+    /// [`set`] on the fence this keeps alive.
+    pub(crate) fn set(&self, value: u64) {
+        set(self.0, value);
+    }
 }
 
 impl Clone for FenceRef {
@@ -224,7 +231,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::object::slot;
 
