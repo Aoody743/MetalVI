@@ -2639,7 +2639,9 @@ impl<'a> Lower<'a> {
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => {
                 let id = self.compute_id("groupId.i32", 94, c);
-                if !self.one_dimensional() {
+                // The base counts in x only: the host cuts dispatches along x
+                // (y and z read as they are, `VICTORY_GROUP_BASE_2D`).
+                if c != 0 || !self.one_dimensional() {
                     return id;
                 }
                 let Val::I32(id) = id else { unreachable!() };
