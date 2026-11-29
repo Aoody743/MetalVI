@@ -1299,6 +1299,11 @@ impl MetalBackend {
             2 => ops.iter().any(|o| matches!(&**o, MetalOp::Draw(d) if matches!(d.kind, DrawKind::Indirect { .. }) && d.pso.geometry.is_some())),
             _ => false,
         };
+        // Same-target draws merged into one pass, clears folded into its
+        // load actions (not while isolating ops or passes for diagnosis).
+        let merge = pass_merge::on() && pass_cap != 1 && !split;
+        // Clears (op indices) folded into the next draw run's pass.
+        let mut folds: Vec<usize> = Vec::new();
         let load = sys::WMTLoadAction::WMTLoadActionLoad;
         let store = sys::WMTStoreAction::WMTStoreActionStore;
         let mut depth_sync = super::metal_depth::DepthSync::default();
@@ -1342,8 +1347,27 @@ impl MetalBackend {
             if i == cb_start {
                 let max_ops = if pass_cap == 1 { 1 } else { usize::MAX };
                 planned_end = if external { ops.len() } else { i + work::prefix(&ops[i..], max_ops) };
+                // A run of same-target draws (and the clears before it) in
+                // this command buffer and one render pass (`pass_merge`).
+                if !external && merge {
+                    let g = pass_merge::group(&ops[i..]);
+                    if i + g.len > planned_end {
+                        pass_merge::note(&g);
+                        planned_end = i + g.len;
+                    }
+                }
                 if planned_end < ops.len() && split_event.is_none() {
                     return work::reject("budget split needs an ordering event");
+                }
+            }
+            // Whole-view clears right before a run of draws on the same
+            // targets in this command buffer: that pass's load actions.
+            if merge && folds.is_empty() && matches!(&*ops[i], MetalOp::Clear(c) if c.rects.is_empty()) {
+                let g = pass_merge::group(&ops[i..planned_end.max(i + 1).min(ops.len())]);
+                if g.clears > 0 && g.draws() > 0 {
+                    folds.extend(i..i + g.clears);
+                    i += g.clears;
+                    continue;
                 }
             }
             let group_start = i;
@@ -1589,6 +1613,7 @@ impl MetalBackend {
                             Some(v) => victory_metal::clear_resolve::ClearValue::Color(v.map(|x| x as f32)),
                             None => victory_metal::clear_resolve::ClearValue::DepthStencil { depth: c.depth, stencil: c.stencil },
                         };
+                        diag::RENDER_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         match cr.clear_rects(&cb, &target, &c.rects, value) {
                             Ok(()) => {
                                 depth_sync.colour_may_change();
@@ -1638,6 +1663,7 @@ impl MetalBackend {
                             pass.stencil = Some(PassDepth { load: if c.stencil.is_some() { clear } else { load }, ..d });
                         }
                     }
+                    diag::RENDER_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     ok = encoded("clear pass", cb.render_pass_with(&pass, &[]), || format!("{}x{} format {} level {} slice {}", c.target.width, c.target.height, c.target.pixel, c.target.level, c.target.slice));
                     depth_sync.colour_may_change();
                     if ok && c.depth.is_some() {
@@ -1754,6 +1780,34 @@ impl MetalBackend {
                     }
                     let mut steps: Vec<Render> = Vec::new();
                     let mut depth_written = false;
+                    // Folded clears: load actions of this pass. A depth or
+                    // stencil clear changes the depth texture as a draw
+                    // writing it would (companion and twin stores after).
+                    let clear = sys::WMTLoadAction::WMTLoadActionClear;
+                    for f in std::mem::take(&mut folds) {
+                        let MetalOp::Clear(c) = &*ops[f] else { unreachable!("folded ops are clears") };
+                        match pass_merge::fold_slot(c, &t) {
+                            Some(pass_merge::Slot::Color(k)) => {
+                                if let (Some(pc), Some(color)) = (pass.colors[k].as_mut(), c.color) {
+                                    pc.load = clear;
+                                    pc.clear = victory_metal::clear_resolve::d3d_clear_color(sys::WMTPixelFormat(c.target.pixel), color);
+                                }
+                            }
+                            Some(pass_merge::Slot::Depth) => {
+                                if let (Some(pd), Some(v)) = (pass.depth.as_mut(), c.depth) {
+                                    pd.load = clear;
+                                    pd.clear_depth = v;
+                                }
+                                if let (Some(ps), Some(v)) = (pass.stencil.as_mut(), c.stencil) {
+                                    ps.load = clear;
+                                    ps.clear_stencil = v;
+                                }
+                                depth_written = true;
+                            }
+                            None => unreachable!("pass_merge::group folds only clears with a slot"),
+                        }
+                        pass_merge::FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // A pipeline that writes depth in a pass without a depth
                     // target (D3D12: no DSV, the depth test is off): a
                     // GPU-side undefined write that Metal validation stops
@@ -1893,6 +1947,7 @@ impl MetalBackend {
                         });
                         i += 1;
                     }
+                    diag::RENDER_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let rendered = {
                         let _phase = metal_phase::within(Phase::EncodeRenderPass);
                         cb.render_pass_with(&pass, &steps)
@@ -2963,6 +3018,10 @@ mod no_depth_tests;
 
 #[path = "metal_work.rs"]
 pub(super) mod work;
+
+/// P4 start: same-target draws in one render pass (`VICTORY_METAL_PASS_MERGE`).
+#[path = "metal_pass_merge.rs"]
+pub(crate) mod pass_merge;
 
 #[path = "metal_completion.rs"]
 mod completion;

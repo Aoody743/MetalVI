@@ -149,6 +149,7 @@ vertex float4 vs(uint id [[vertex_id]]) {
             first: 0,
             first_instance: 0,
         },
+        after_barrier: false,
     };
     let copy = |src: &Arc<MetalTexture>, dst: &Arc<MetalTexture>| {
         Arc::new(MetalOp::Copy(MetalTexCopy {

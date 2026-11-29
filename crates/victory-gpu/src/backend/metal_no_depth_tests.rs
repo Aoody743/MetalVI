@@ -79,6 +79,7 @@ fn depth_writing_pipeline_without_a_depth_target_draws_with_depth_off() {
         stencil_ref: 0,
         primitive: 3,
         kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+        after_barrier: false,
     }));
     assert!(backend.run(&[draw]));
     let (out, cpu) = backend.device.shared_buffer_mapped(&[0u8; 256]).unwrap();

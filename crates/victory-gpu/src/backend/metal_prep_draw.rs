@@ -340,6 +340,7 @@ pub(crate) fn build(m: &MetalBackend, i: &DrawInput<'_>, g: Arc<MetalGraphics>, 
             stencil_ref: i.stencil.unwrap_or(0) as u8,
             primitive,
             kind,
+            after_barrier: false,
         },
         stages: infos,
     })

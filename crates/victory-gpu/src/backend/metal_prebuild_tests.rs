@@ -239,6 +239,7 @@ fn draw_rects(b: &MetalBackend, g: &Arc<MetalGraphics>) -> Vec<u32> {
             stencil_ref: 0,
             primitive: 3,
             kind: DrawKind::Geometry { draw: config.draw(9, 1, 0, 0, None).unwrap(), _index: None },
+            after_barrier: false,
         })),
     ];
     assert!(b.run(&ops));

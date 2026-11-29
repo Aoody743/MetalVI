@@ -196,6 +196,9 @@ pub(crate) struct State {
     /// overlap it ([`crate::backend::metal::MetalCmd::after_barrier`]).
     #[cfg(windows)]
     pub(crate) metal_since_barrier: bool,
+    /// The same for Metal draws ([`crate::backend::metal_draw::MetalDraw::after_barrier`]).
+    #[cfg(windows)]
+    pub(crate) metal_draw_since_barrier: bool,
     /// The bound targets as Metal attachments, made at the first Metal draw
     /// after they were set (`None`: not made yet).
     #[cfg(windows)]
@@ -2267,6 +2270,7 @@ impl State {
         count_draw(DrawDrop::Ran);
         crate::backend::metal_draw::note_targets(&draw.targets);
         let mut draw = draw;
+        draw.after_barrier = !std::mem::replace(&mut self.metal_draw_since_barrier, true);
         if crate::backend::metal_draw::filtered_trace() && crate::backend::metal_draw::trace_pipeline(&draw.pso.name) {
             // Recording can precede the selected replay frame. Resolve the explicit SRVs now.
             draw.trace_inputs = p.stages.iter().flat_map(|stage| &stage.translated().used).filter_map(|u| {
@@ -2629,6 +2633,7 @@ impl State {
             stencil_ref: self.stencil.unwrap_or(0) as u8,
             primitive,
             kind,
+            after_barrier: false,
         })
     }
 

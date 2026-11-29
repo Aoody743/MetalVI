@@ -498,6 +498,7 @@ mod draws {
             stencil_ref: 0,
             primitive: 3,
             kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+            after_barrier: false,
         }));
         let copy = |src: &Arc<MetalTexture>, dst: &Arc<MetalTexture>| {
             Arc::new(MetalOp::Copy(MetalTexCopy {
@@ -669,6 +670,7 @@ mod draws {
             stencil_ref: 0,
             primitive: 3,
             kind: DrawKind::Indirect { records, records_offset: 0, records_va: 0, stride: 16, max: 150, count: Some((count, 0)), count_va: None, index: None },
+            after_barrier: false,
         }));
         let ops = vec![draw];
         assert!(encodable(&ops) && !compute_only(&ops));

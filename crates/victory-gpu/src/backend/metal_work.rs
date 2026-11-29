@@ -353,6 +353,7 @@ const LOG_NS: u64 = 100_000_000;
 pub(super) static OVERRUNS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
+    super::pass_merge::observe(ops, ns);
     if ns >= LOG_NS {
         static LINES: AtomicU64 = AtomicU64::new(0);
         if LINES.fetch_add(1, Ordering::Relaxed) < 100 {

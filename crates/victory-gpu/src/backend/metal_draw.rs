@@ -487,7 +487,7 @@ pub(crate) struct Attachment {
 }
 
 impl Attachment {
-    fn same(&self, o: &Attachment) -> bool {
+    pub(crate) fn same(&self, o: &Attachment) -> bool {
         self.texture.handle() == o.texture.handle() && self.level == o.level && self.slice == o.slice
     }
 }
@@ -605,6 +605,11 @@ pub(crate) struct MetalDraw {
     /// MTLPrimitiveType.
     pub(crate) primitive: u8,
     pub(crate) kind: DrawKind,
+    /// A title barrier (or a command that orders like one, or the start of
+    /// its list) comes between this draw and the draw recorded before it:
+    /// a merged render pass ends before it (`pass_merge`). Replayed frame
+    /// packages do not record it (false).
+    pub(crate) after_barrier: bool,
 }
 
 pub(crate) struct VertexFetch {

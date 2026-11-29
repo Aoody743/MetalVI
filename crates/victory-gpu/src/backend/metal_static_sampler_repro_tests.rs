@@ -411,6 +411,7 @@ fn static_sampler_r8_draw_and_compute_repro() {
             stencil_ref: 0,
             primitive: 3, // Triangle
             kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+            after_barrier: false,
         };
         let clear = MetalClear {
             target: att.clone(),
