@@ -1825,6 +1825,15 @@ pub(crate) mod recheck {
             .cloned()
             .collect();
         let mut filled = 0u64;
+        // The refills write textures in place: no timeline work may read
+        // them meanwhile. The timeline's commits pause and what it already
+        // committed completes first (the wiring's guard, without IN_FLIGHT:
+        // the uploads' own completion takes that), and the uploads have run
+        // before the guard lets go. With work for the next frame in flight
+        // a refill landed under it: wave halves read different texels and
+        // fell out of step (half-wave sync timeouts only in recheck runs,
+        // 2026-11-30 D2/D3/S1).
+        let _idle = (!want.is_empty() && !textures.is_empty()).then(crate::backend::metal_exec::gpu_idle_for_wiring).flatten();
         for t in &textures {
             if let Some(&mem) = want.get(&(t.texture.handle() as usize)) {
                 if log_each() {
@@ -1842,6 +1851,10 @@ pub(crate) mod recheck {
                 filled += 1;
             }
         }
+        if filled > 0 && !m.flush_uploads() {
+            tracing::error!("Metal: texture recheck: the refills' uploads did not complete");
+        }
+        drop(_idle);
         // Textures gone from the backend: forget them.
         if (filled as usize) < todo.len() {
             let alive: std::collections::HashSet<usize> = textures.iter().map(|t| t.texture.handle() as usize).collect();
