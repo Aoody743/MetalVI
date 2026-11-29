@@ -688,6 +688,21 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
     list.defer_texture(staging);
 }
 
+/// Stage O (draws to Metal alone): the submission-time check [`upload_from`]
+/// queues, without its D3D12 copy. Nothing samples the D3D12 copy then, so
+/// this check is what finds the title rewrote the texture and fills the
+/// Metal copy again ([`Staging::detile`]); without it a movie's frames kept
+/// what their memory held at first use (zeros: the 2D screens before 3D
+/// turned green).
+pub(crate) fn defer_check(list: &HostList, resource: This, texture: &ID3D12Resource, first: u32) {
+    let Some(staging) = staging(resource, texture, first) else {
+        return;
+    };
+    staging.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
+    // Once per submission however many of its lists sample the texture.
+    list.defer_texture(staging);
+}
+
 impl Staging {
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {

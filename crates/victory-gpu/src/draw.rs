@@ -3153,6 +3153,7 @@ impl State {
         #[cfg(windows)]
         if metal_draws_alone() {
             if mesh_test() != 1 && mesh_kept(self.pipeline) {
+                self.metal_alone_textures(list, false);
                 self.metal_draw(crate::backend::metal_draw::DrawKindIn::Mesh { groups: x });
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -3184,6 +3185,54 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    /// Stage O: with draws going to Metal alone, the textures this draw
+    /// reads through tables get the submission-time check the D3D12 path's
+    /// [`readable`] queues (without its copy): the only thing that fills a
+    /// title-filled texture's Metal copy again when the title rewrites it
+    /// (the 2D screens before 3D, movies among them, stayed green without
+    /// it). `VICTORY_METAL_ALONE_TEXTURES=0` turns it off.
+    #[cfg(windows)]
+    fn metal_alone_textures(&self, list: &HostList, compute: bool) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_METAL_ALONE_TEXTURES").as_deref() != Ok("0")) {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        for stage in &p.stages {
+            let t = stage.translated();
+            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                    continue;
+                };
+                // As `readable`: a view the title placed shows its mips of
+                // the texture whose memory it describes.
+                let placed = crate::descriptor::host::placed_texture(&view);
+                let view = placed.as_ref().unwrap_or(&view);
+                let View::Shader(resource, desc) = view else {
+                    continue;
+                };
+                // A view over a texture the host writes: no title memory to check.
+                if crate::resource::alias_of(*resource as This).is_some() {
+                    continue;
+                }
+                if let Some(texture) = crate::resource::host_resource(*resource as This)
+                    && crate::texture::title_written(texture)
+                {
+                    let first = match (&placed, desc) {
+                        (Some(_), Some(desc)) => crate::resource::first_mip(desc),
+                        _ => 0,
+                    };
+                    crate::texture::defer_check(list, *resource as This, texture, first);
+                }
+            }
         }
     }
 
@@ -3489,6 +3538,7 @@ impl State {
         self.trace("draw", vertices, first);
         #[cfg(windows)]
         if metal_draws_alone() {
+            self.metal_alone_textures(list, false);
             // Rectangles, fans and quads: the Metal draw handles them itself.
             self.metal_draw(crate::backend::metal_draw::DrawKindIn::Vertices { count: vertices, instances, first, first_instance });
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -3665,6 +3715,7 @@ impl State {
             if lost {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             } else {
+                self.metal_alone_textures(list, false);
                 self.metal_draw(crate::backend::metal_draw::DrawKindIn::Indexed { count: indices, instances, first, base, first_instance });
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             }
@@ -3790,6 +3841,7 @@ impl State {
         } else if crate::backend::metal_draw::draws_on() && (kind == DRAW || kind == INDEXED || kind == MESH) && !made_rects {
             self.metal_draw(crate::backend::metal_draw::DrawKindIn::Indirect { indexed: kind == INDEXED, records: arguments, stride, max, count });
             if metal_draws_alone() {
+                self.metal_alone_textures(list, false);
                 return true;
             }
         }
