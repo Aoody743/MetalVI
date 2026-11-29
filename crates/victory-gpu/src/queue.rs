@@ -44,16 +44,18 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value (kept alive while
+    /// it is held: the wait reads it).
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), the order they run in, and what they
     /// recorded for Metal (run with them, after the same waits).
     Run(Vec<crate::list::Detached>, Vec<usize>, MetalOps),
-    /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    /// A signal of the queue's, due after what it holds before it (kept
+    /// alive until it is given).
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// What a submission's lists recorded for Metal (`VICTORY_METAL`).
@@ -117,6 +119,11 @@ pub(crate) fn run_metal_checked(ops: &MetalOps) -> bool {
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Held by `release_held` while it serves queues: one caller at a time, so
+/// a queue's submissions keep their order.
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -369,8 +376,6 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -385,9 +390,7 @@ pub(crate) fn release_held(all: bool) {
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
-                    {
+                    Some(Held::Wait(fence, value)) if !all && fence.completed() < *value => {
                         break;
                     }
                     Some(Held::Value(wait)) if !all && !value_met(wait) => break,
@@ -469,8 +472,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(&fence, value) {
+                            fence.set(value);
                         }
                     }
                 }
@@ -764,14 +767,21 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || {
+        // SAFETY: the title's fence argument, held during this call.
+        Held::Signal(unsafe { crate::fence::FenceRef::new(fence) }, value)
+    }) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
-    if crate::host::late_signal(fence as usize, value) {
-        return S_OK;
+    if crate::host::late() {
+        // SAFETY: as above.
+        let kept = unsafe { crate::fence::FenceRef::new(fence) };
+        if crate::host::late_signal(&kept, value) {
+            return S_OK;
+        }
     }
     let _ = this;
     crate::fence::signal(fence, value)
@@ -812,7 +822,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                // SAFETY: the title's fence argument, held during this call.
+                let kept = unsafe { crate::fence::FenceRef::new(fence) };
+                held.push(Held::Wait(kept, value));
             }
             behind
         };
@@ -1375,6 +1387,69 @@ mod tests {
         } else {
             0x70
         }
+    }
+
+    /// A signal a waiting queue holds keeps its fence: the title may release
+    /// the fence before the queue gets to the signal (MVI-009, the
+    /// synchronous path). The fence is set when the queue's wait is met, and
+    /// destroyed only after that.
+    ///
+    /// Deterministic beside other tests: `release_held` serves every
+    /// waiting queue (a global list), so another test's call may be the one
+    /// that gives this signal and drops the last reference, on its thread.
+    /// The fence's destruction is seen through `fence::tests::watch`, which
+    /// records it from any thread. What is asserted holds either way: until
+    /// `gate` is reached nothing of this queue's can run (its wait comes
+    /// first; only a present's forced release skips waits, and no test
+    /// presents), and by the time `fence::signal(gate)` returns the signal
+    /// was given, because every `release_held` serves queues under one lock
+    /// and takes a queue off the list only after giving what it held. That
+    /// return may come from the empty-list fast path while another test's
+    /// `release_held` is still inside this queue (it takes the queue off the
+    /// list before letting go of the queue's `held` lock), so the test
+    /// waits for that call to finish (`RELEASING`) before it asserts and
+    /// releases the queue; no later call can reach the queue once it is off
+    /// the list. CPU only: no device, host GPU, Metal or timeline is made
+    /// (the timeline is off in unit tests).
+    #[cfg(windows)]
+    #[test]
+    fn held_signal_keeps_its_fence_until_it_is_given() {
+        let null = std::ptr::null();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let fence_iid = &crate::fence::FENCE_IIDS[0];
+        let (mut gate, mut later) = (null, null);
+        assert_eq!(crate::fence::create(null, 0, 0, fence_iid, &mut gate), S_OK);
+        assert_eq!(
+            crate::fence::create(null, 0, 0, fence_iid, &mut later),
+            S_OK
+        );
+        let watched = crate::fence::tests::watch(later);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        // The queue waits for `gate`, then is told to signal `later`.
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(signal(q, later, 5), S_OK);
+        assert_eq!(crate::fence::completed(later), 0, "held behind the wait");
+        // The title lets go of `later`: the held signal still holds it.
+        assert_eq!(release(later), 1, "the held signal keeps a reference");
+        assert_eq!(watched.destroyed(), None);
+        // The wait is met: the queue gives the signal, then lets go.
+        assert_eq!(crate::fence::signal(gate, 1), S_OK);
+        // Whichever call gave the signal is done with the queue.
+        drop(lock(&RELEASING));
+        assert_eq!(
+            watched.destroyed(),
+            Some(5),
+            "set by the held signal, then destroyed"
+        );
+        assert_eq!(release(gate), 0);
+        assert_eq!(release(q), 0);
     }
 
     #[test]

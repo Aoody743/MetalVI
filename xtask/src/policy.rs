@@ -231,4 +231,58 @@ mod tests {
         let blob = format!("const DATA: &str = \"{}\";", "A1".repeat(400));
         assert!(!check("src/blob.rs", blob.as_bytes()).is_empty());
     }
+
+    #[test]
+    fn accepts_own_svg_artwork() {
+        // docs/asset-policy.md: our own vector logo as text SVG under docs/images/.
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><rect/></svg>";
+        assert!(check("docs/images/metalvi-icon.svg", svg).is_empty());
+    }
+
+    #[test]
+    fn rejects_svg_with_raster_or_embedded_data() {
+        assert!(
+            !check("docs/images/logo.svg", b"<svg><image href='x'/></svg>").is_empty(),
+            "embedded raster image is rejected"
+        );
+        assert!(
+            !check("docs/images/logo.svg", b"<svg>data:image/png;base64,AAAA</svg>").is_empty(),
+            "data URI is rejected"
+        );
+        assert!(
+            !check("icons/logo.svg", b"<svg/>").is_empty(),
+            "SVG outside docs/images/ is not allowlisted"
+        );
+    }
+
+    #[test]
+    fn rejects_binary_content_and_signatures_in_allowed_extension() {
+        assert!(
+            !check("notes.txt", b"hello\x00world").is_empty(),
+            "NUL bytes mark the file as binary"
+        );
+        assert!(
+            !check("notes.txt", b"PK\x03\x04\x14\x00").is_empty(),
+            "archive signature wins over the allowed .txt extension"
+        );
+    }
+
+    #[test]
+    fn extension_check_is_case_insensitive() {
+        assert!(check("src/lib.RS", b"fn main() {}").is_empty());
+        assert!(!check("tex.DDS", b"x").is_empty());
+    }
+
+    #[test]
+    fn encoded_run_boundary_and_base64_alphabet() {
+        // Exactly MAX_ENCODED_RUN alphanumerics stays under the threshold.
+        let at_boundary = vec![b'a'; super::MAX_ENCODED_RUN];
+        assert!(check("src/boundary.rs", &at_boundary).is_empty());
+        // The base64 alphabet (`+`, `/`, `=`) counts as payload too.
+        let long_b64 = "A+/".repeat(180);
+        assert!(
+            !check("src/blob.rs", long_b64.as_bytes()).is_empty(),
+            "long base64-alphabet run is rejected"
+        );
+    }
 }

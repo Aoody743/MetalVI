@@ -7,6 +7,7 @@ Prints half-wave sync timeouts by pipeline and site, and loop-budget stops by
 pipeline, as logged by victory-gpu's backend/metal_diag.rs after each command
 buffer ("Metal: half-wave sync timed out", "Metal: a loop budget cut").
 """
+import argparse
 import collections
 import re
 import sys
@@ -37,23 +38,41 @@ def main(path):
     budget = collections.Counter()
     budget_lines = 0
     loops = collections.defaultdict(list)
-    with open(path, "rb") as f:
+    parse_errors = 0
+    try:
+        f = open(path, "rb")
+    except OSError as e:
+        print(f"error: cannot read {path}: {e.strerror or e}", file=sys.stderr)
+        sys.exit(2)
+    with f:
         for raw in f:
             line = ANSI.sub("", raw.decode("utf-8", "replace"))
             if "half-wave sync timed out" in line:
                 f_ = fields(line)
-                n = int(f_.get("timeouts", 0))
+                try:
+                    n = int(f_.get("timeouts", 0))
+                    site_entries = []
+                    for s in filter(None, f_.get("sites", "").split(",")):
+                        site, count = s.split(":")
+                        site_entries.append((int(site), int(count)))
+                except (TypeError, ValueError):
+                    parse_errors += 1
+                    continue
                 for p in pipelines(f_.get("ops")):
                     timeouts[p] += n
                     buffers[p] += 1
-                    for s in filter(None, f_.get("sites", "").split(",")):
-                        site, count = s.split(":")
-                        sites[p][int(site)] += int(count)
+                    for site, count in site_entries:
+                        sites[p][site] += count
             elif "a loop budget" in line:
                 f_ = fields(line)
+                try:
+                    waves = int(f_.get("threads", f_.get("waves", 0)))
+                except (TypeError, ValueError):
+                    parse_errors += 1
+                    continue
                 budget_lines += 1
                 for p in pipelines(f_.get("ops")):
-                    budget[p] += int(f_.get("threads", f_.get("waves", 0)))
+                    budget[p] += waves
                     if f_.get("loops"):
                         loops[p].append(f_["loops"])
     print(f"half-wave sync timeouts: {sum(timeouts.values())} host waves")
@@ -65,7 +84,13 @@ def main(path):
         print(f"  {p}: {n}")
         for rec in loops[p][:3]:
             print(f"    {rec}")
+    if parse_errors:
+        print(f"warning: {parse_errors} diagnostic line(s) could not be parsed; "
+              f"the counters above exclude those lines", file=sys.stderr)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("log", help="game.log produced by a Metal run")
+    main(ap.parse_args().log)

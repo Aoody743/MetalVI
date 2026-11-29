@@ -161,6 +161,9 @@ fn panicking_prebuild_leaves_the_key_to_its_use() {
 }
 
 fn fixtures() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("F37_DXIL_DIR") {
+        return Some(std::path::PathBuf::from(p));
+    }
     let default = std::path::Path::new(r"Z:\Users\aoody743\Documents\GTA VI\metal-backend\flash\F37");
     default.join("rect_gs_a.dxil").exists().then(|| default.to_path_buf())
 }
@@ -266,8 +269,9 @@ fn draw_rects(b: &MetalBackend, g: &Arc<MetalGraphics>) -> Vec<u32> {
 /// compute) caches `None` from a worker too.
 #[test]
 fn prebuilt_rect_pipelines_draw_identically() {
+    victory_metal::require_metal!();
     let Some(dir) = fixtures() else {
-        println!("SKIP: F37 rectangle fixtures not found");
+        eprintln!("skipped: F37 rectangle fixtures not found (set F37_DXIL_DIR)");
         return;
     };
     let _pool = victory_metal::Pool::new();
@@ -341,7 +345,7 @@ fn package_pipelines_prebuilt_in_parallel() {
         std::path::PathBuf::from(r"Z:\Users\aoody743\Documents\GTA VI\metal-backend\framepkg\framepkg-f000941-32")
     });
     if !dir.join("graphics.bin").exists() {
-        println!("SKIP: no frame package");
+        eprintln!("skipped: no frame package (set VICTORY_FRAMEPKG)");
         return;
     }
     let limit = std::env::var("VICTORY_PREBUILD_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
