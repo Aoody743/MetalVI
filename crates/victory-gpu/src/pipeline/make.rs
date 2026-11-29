@@ -83,11 +83,12 @@ fn too_dear(shaders: &[Arc<Shader>]) -> bool {
 /// at the world's first frame, each 5 to 9 s of AMD's compiler. They stood in
 /// the queue before the passes that make the picture, and with the structure
 /// builder off there is no hit to shade.
-/// `VICTORY_RT_RESOLVE=1` makes them, as does the builder being on.
+/// `VICTORY_RT_RESOLVE=1` makes them, as does the builder being asked for
+/// (`VICTORY_RT_BUILDER=on`; `warm --metal` then warms them too).
 fn without_structures(shaders: &[Arc<Shader>]) -> bool {
     static MADE: OnceLock<bool> = OnceLock::new();
     let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
-    let made = *MADE.get_or_init(|| on("VICTORY_RT_RESOLVE") || on("VICTORY_BVH_BUILDER"));
+    let made = *MADE.get_or_init(|| on("VICTORY_RT_RESOLVE") || super::builder_asked());
     !made && named(shaders, b"CS_RaytracingResolve")
 }
 
@@ -293,6 +294,22 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// Whether `p` (made: [`now`]) has its Metal pipeline, made now if not yet
+/// (for the structure builder's all-or-none rule on Metal). One the title
+/// has released (no address to name it by) cannot be dispatched any more
+/// and counts as having one.
+#[cfg(windows)]
+pub(crate) fn metal_now(p: &Arc<Pending>) -> bool {
+    let title = p.title();
+    if title == 0 {
+        return true;
+    }
+    let (Some(host), Some(m)) = (p.host(), crate::backend::metal::backend()) else {
+        return false;
+    };
+    m.compute_pipeline(title, host).is_some()
 }
 
 /// Translates the containers of compute programs and makes their host

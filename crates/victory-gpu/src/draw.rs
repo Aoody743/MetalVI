@@ -1995,10 +1995,18 @@ impl State {
             return;
         }
         if metal {
+            let builder = crate::pipeline::is_builder(self.pipeline as This);
             if self.metal_dispatch(p, [x, y, z], limit) {
                 DISPATCHED.fetch_add(1, Ordering::Relaxed);
+                if builder {
+                    crate::pipeline::builder_dispatched(&p.name);
+                }
             } else {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
+                // A dropped stage of the structure builder: the others stop too.
+                if builder {
+                    crate::pipeline::builder_off("the Metal path dropped one of its dispatches");
+                }
             }
             return;
         }
@@ -3762,7 +3770,15 @@ impl State {
         // Native mesh records contain only three group counts, not draw arguments.
         #[cfg(windows)]
         if kind == DISPATCH && crate::backend::metal::mode() != crate::backend::metal::Mode::Off {
-            self.metal_dispatch_indirect(p, arguments, stride, max, count);
+            let recorded = self.metal_dispatch_indirect(p, arguments, stride, max, count);
+            if crate::pipeline::is_builder(self.pipeline as This) {
+                if recorded {
+                    crate::pipeline::builder_dispatched(&p.name);
+                } else {
+                    // A dropped stage of the structure builder: the others stop too.
+                    crate::pipeline::builder_off("the Metal path dropped one of its indirect dispatches");
+                }
+            }
         } else if crate::backend::metal_draw::draws_on() && (kind == DRAW || kind == INDEXED || kind == MESH) && !made_rects {
             self.metal_draw(crate::backend::metal_draw::DrawKindIn::Indirect { indexed: kind == INDEXED, records: arguments, stride, max, count });
             if metal_draws_alone() {
