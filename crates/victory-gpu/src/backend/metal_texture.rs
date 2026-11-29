@@ -1505,6 +1505,8 @@ pub(crate) mod recheck {
     use std::sync::Mutex;
 
     const STEP: usize = 64 << 10;
+    /// Presents between two scans of the heaps at least.
+    const MIN_ROUND_FRAMES: u64 = 30;
     const SAMPLE: usize = 256;
 
     struct Entry {
@@ -1535,6 +1537,8 @@ pub(crate) mod recheck {
         prints: HashMap<usize, Entry>,
         /// Last round: prints, those bound, those forgotten (texture gone).
         round: [u64; 3],
+        /// The present the last round started at.
+        rebuilt: u64,
         /// Round-robin order (texture handles); rebuilt when exhausted.
         order: Vec<usize>,
         cursor: usize,
@@ -1622,6 +1626,11 @@ pub(crate) mod recheck {
             let rebuild = {
                 let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(st) = g.as_ref() else { return };
+                if st.cursor >= st.order.len() && frame < st.rebuilt + MIN_ROUND_FRAMES {
+                    // A round ended early (few bound): the heaps are scanned
+                    // again only every `MIN_ROUND_FRAMES` presents.
+                    break;
+                }
                 st.cursor >= st.order.len()
             };
             if rebuild {
@@ -1636,6 +1645,7 @@ pub(crate) mod recheck {
                 let forgotten = (before - st.prints.len()) as u64;
                 st.order = st.prints.keys().copied().filter(|k| bound.contains(k)).collect();
                 st.cursor = 0;
+                st.rebuilt = frame;
                 st.round = [st.prints.len() as u64, st.order.len() as u64, forgotten];
                 ROUNDS.fetch_add(1, Relaxed);
                 let n = ROUNDS.load(Relaxed);

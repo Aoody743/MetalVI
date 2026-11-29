@@ -637,6 +637,16 @@ pub(crate) struct MetalHeap {
 // The entries and stride table are only written under the heaps lock.
 unsafe impl Send for MetalHeap {}
 
+impl MetalHeap {
+    /// The texture view ids its title slots hold (`DescriptorEntry::texture`).
+    pub(crate) fn texture_views(&self, out: &mut std::collections::HashSet<u64>) {
+        // SAFETY: the entries' memory holds `count` entries; a racing write
+        // replaces a whole entry's words, and a torn read only makes one id wrong.
+        let entries = unsafe { std::slice::from_raw_parts(self.entries.cast_const(), self.count as usize) };
+        out.extend(entries.iter().filter(|e| e.gpu_va == 0 && e.texture_view_id != 0).map(|e| e.texture_view_id));
+    }
+}
+
 /// Title descriptor slots written since the last [`MetalBackend::sync_heap`]:
 /// `heap -> (index -> handle)`. Always a leaf lock.
 static DIRTY_SLOTS: Mutex<Option<HashMap<usize, HashMap<u32, u64>>>> = Mutex::new(None);
@@ -2298,13 +2308,12 @@ impl MetalBackend {
     /// any view heap's title slots now: what shaders can bind, directly or
     /// picked by index (`metal_texture::recheck`).
     pub(crate) fn heap_texture_views(&self) -> std::collections::HashSet<u64> {
-        let heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = std::collections::HashSet::new();
-        for h in heaps.values() {
-            // SAFETY: the entries' memory holds `count` entries, written only under this lock.
-            let entries = unsafe { std::slice::from_raw_parts(h.entries.cast_const(), h.count as usize) };
-            out.extend(entries.iter().filter(|e| e.gpu_va == 0 && e.texture_view_id != 0).map(|e| e.texture_view_id));
+        for h in self.heaps.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            h.texture_views(&mut out);
         }
+        // The independent binding layer's heaps (`VICTORY_METAL_PREP`, the default).
+        prep::texture_views(&mut out);
         out
     }
 
