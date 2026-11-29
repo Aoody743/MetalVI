@@ -195,6 +195,9 @@ impl MetalBackend {
         if st.views.len() as u32 >= COPIES {
             static FULL: std::sync::Once = std::sync::Once::new();
             FULL.call_once(|| tracing::warn!(COPIES, "Metal: title memory by address: every view number is taken; further pages read 0"));
+            // The structure builder's stages would store into pages that
+            // drop the stores from here on: none runs any more.
+            crate::pipeline::builder_off("title memory by address has no view numbers left");
             return;
         }
         let window = address & !(WINDOW - 1);
