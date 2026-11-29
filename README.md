@@ -23,9 +23,9 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 ## Where it stands (2026-11-29)
 
-The game boots, runs its menus, loads into the 3D world and plays the opening cutscene. **The 3D scene now draws and is lit**: the G-buffer is complete (streets, people, cars), and since 2026-11-29 the light volumes draw in full, so characters, grass, trees and buildings are lit. Exposure and bloom are still wrong: night street scenes drown in glow. It is **very slow: about 0.35 fps in 3D on an M1 Max** (Series X profile, new execution timeline and preparation path, stalls included), one frame every ~3 seconds, so the audio runs ahead of the picture. **It is not playable.**
+The game boots, runs its menus, loads into the 3D world and plays the opening cutscene. **The 3D scene now draws and is lit**: the G-buffer is complete (streets, people, cars), and since 2026-11-29 the light volumes draw in full, so characters, grass, trees and buildings are lit. Exposure and bloom are still wrong: night street scenes drown in glow. It is **very slow: about 0.8 fps in 3D on an M1 Max** (Series X profile, stalls included), one frame every ~1.2 seconds, so the audio runs ahead of the picture. **It is not playable.**
 
-Why it is still slow: the GPU does about 1.2 s of work per 3D frame (the console target is 33 ms), and it is busy only about half the time because work waits on synchronization. Switching off the old D3D12-era machinery freed CPU and memory but did not change the frame time, so it stays opt-in (`VICTORY_METAL_HOST_DRAWS=0`). The next step is finding which passes cost the most GPU time, with per-pass timing on recorded frames.
+Why it is still slow: since 2026-11-29 same-target draws share one render pass (pass merging, on by default), which halved the frame time from ~2.4 s to ~1.2 s. Of those 1.2 s the GPU does only about 0.55 s of work (the console target is 33 ms); the rest is the GPU waiting between the ~2,000 command buffers a frame. Cutting that wait (cheaper ordering between command buffers, fewer encoder stalls) is the current step. Switching off the old D3D12-era machinery freed CPU and memory but did not change the frame time, so it stays opt-in (`VICTORY_METAL_HOST_DRAWS=0`).
 
 > ⚠️ **Safety:** experimental Metal paths have frozen whole Macs before (GPU work that ran for seconds; once a kernel panic). Runs now go through a supervisor with a GPU-time fuse, clamped indirect arguments, loop budgets and a hang watch, and none of the recent runs froze the machine. Still, **don't run the full game on a Mac that holds work you care about.**
 
@@ -38,7 +38,7 @@ Measured on an M1 Max (64 GB, macOS 15.7.9), Series X profile.
 | Boot, menus, loading | ✅ first picture after ~20–25 s |
 | Into the 3D world, opening cutscene | ✅ reached after ~85–95 s |
 | 3D picture | 🚧 G-buffer complete; light volumes fixed (lit characters and scenery); exposure/bloom wrong |
-| Real 3D frame rate, stalls included | ⚠️ ~0.25 fps (old paths) · ~0.35 fps (new execution timeline + new preparation path) |
+| Real 3D frame rate, stalls included | ⚠️ ~0.8 fps (~1.2 s a frame, pass merging on) · ~0.4 fps with `VICTORY_METAL_PASS_MERGE=0` |
 | Stability | ✅ recent runs: no crash, no GPU hang, no machine freeze |
 | Shader translation | ✅ all 25,758 programs of our corpus translate; 2 that crash Apple's converter are refused instead of killing the process |
 | Mesh pipelines over Metal's 32 KiB output limit | ✅ 24 / 24 fit (output reordering, unread components trimmed, clip distances done in the pixel shader for the last one) |
@@ -68,8 +68,8 @@ flowchart LR
 | --- | --- | --- |
 | Zero-copy title memory | Game memory wrapped as no-copy `MTLBuffer` spans; pages the title maps out of order are mirrored in order so a span never goes stale; everything reachable by address is resident | ✅ |
 | Shader path | RDNA2 → DXIL recompiler, Apple's Metal Shader Converter in process, disk cache, offline warm, optional binary archive (`VICTORY_METAL_ARCHIVE`) | ✅ |
-| Execution timeline | One Metal queue per title queue, fences and labels as `MTLSharedEvent`s, completion threads, ops split into bounded command buffers | 🚧 opt-in |
-| Independent preparation | Metal descriptor heaps written from the title's own descriptor writes, root state and buffers tracked by title address, draws and dispatches built without the D3D12 path; a **shadow** mode compares every field with the old path while the picture still comes from it | 🚧 opt-in |
+| Execution timeline | One Metal queue per title queue, fences and labels as `MTLSharedEvent`s, completion threads, ops split into bounded command buffers | ✅ default |
+| Independent preparation | Metal descriptor heaps written from the title's own descriptor writes, root state and buffers tracked by title address, draws and dispatches built without the D3D12 path; a **shadow** mode compares every field with the old path while the picture still comes from it | ✅ default (shadow mode on request) |
 | Texture ownership | Knows which writer touched a texture's bytes, to replace per-frame hashing (judge-only mode for now) | 🚧 opt-in |
 | Safety | GPU-time fuse, clamped indirect arguments, loop budgets, hang watch, external supervisor | ✅ |
 | Tooling | Frame packages (record one frame, replay it offline in a test), standard run reports, per-pass screenshot diffs | 🚧 |
