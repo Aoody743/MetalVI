@@ -183,11 +183,11 @@ impl Fixture {
     /// Runs `ops` on the old path with the switch as given: the colour
     /// texture afterwards, command buffers and render passes it took.
     fn run(&self, ops: &[Arc<MetalOp>], merge: bool) -> (Vec<f32>, u64, u64) {
-        ON_FOR_TEST.set(Some(merge));
+        ON_FOR_TEST.store(if merge { 1 } else { 2 }, Ordering::Relaxed);
         let (b, p) = (diag::GPU_BUFFERS.load(Ordering::Relaxed), diag::RENDER_PASSES.load(Ordering::Relaxed));
         assert!(self.backend.run(ops), "run failed");
         let counts = (diag::GPU_BUFFERS.load(Ordering::Relaxed) - b, diag::RENDER_PASSES.load(Ordering::Relaxed) - p);
-        ON_FOR_TEST.set(None);
+        ON_FOR_TEST.store(0, Ordering::Relaxed);
         (self.read(&self.color), counts.0, counts.1)
     }
 }
@@ -222,11 +222,29 @@ fn same_target_draws_merge_into_one_pass() {
     assert_eq!(FOLDED.load(Ordering::Relaxed) - folded, 1, "the clear is the load action");
 
     // The timeline plans the same run as one merged chunk.
-    ON_FOR_TEST.set(Some(true));
+    ON_FOR_TEST.store(1, Ordering::Relaxed);
     assert_eq!(crate::backend::metal::exec_compute::chunk_plan(&ops, 256), (5, true));
-    ON_FOR_TEST.set(Some(false));
+    ON_FOR_TEST.store(2, Ordering::Relaxed);
     assert!(!crate::backend::metal::exec_compute::chunk_plan(&ops, 256).1);
-    ON_FOR_TEST.set(None);
+    // And runs it as one command buffer (the clear folded on the encoder
+    // thread too), drawing the same.
+    ON_FOR_TEST.store(1, Ordering::Relaxed);
+    let t = victory_metal::exec::Timeline::new(f.backend.device.clone(), victory_metal::exec::Config { max_segments_per_cb: 1, ..Default::default() }, victory_metal::exec::Hooks::default()).unwrap();
+    for q in 0..2 {
+        t.queue(q).add_residency_set(f.backend.chunks().residency());
+    }
+    let rings: Vec<_> = t.ring_buffers().iter().map(|r| r.handle()).collect();
+    f.backend.chunks().residency().add(&rings);
+    f.backend.chunks().residency().commit();
+    let segs = crate::backend::metal::exec_compute::general_segments(f.backend, &ops, None);
+    assert_eq!(segs.len(), 1, "one chunk");
+    let folded = FOLDED.load(Ordering::Relaxed);
+    t.submit(0, segs).unwrap();
+    assert!(t.drain(std::time::Duration::from_secs(5)).unwrap(), "everything ran");
+    assert!(t.stopped().is_none(), "{:?}", t.stopped());
+    assert_eq!(FOLDED.load(Ordering::Relaxed) - folded, 1);
+    assert_eq!(f.read(&f.color), vec![2.5; 16], "the timeline's merged pass draws the same");
+    ON_FOR_TEST.store(0, Ordering::Relaxed);
 }
 
 /// Nothing that reads or writes the attachments between draws joins a run:

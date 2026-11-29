@@ -52,17 +52,18 @@ pub(crate) const DEFAULT_DRAWS: usize = 64;
 /// Leading clears one run may fold (one per attachment at most).
 const MAX_CLEARS: usize = 9;
 
+/// Tests: 1 on, 2 off, 0 the environment (process-wide: the timeline's
+/// encoder thread sees it too; the tests that set it run one per process).
 #[cfg(test)]
-thread_local! {
-    /// Tests: `Some` overrides the switch on this thread.
-    pub(crate) static ON_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
+pub(crate) static ON_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// `VICTORY_METAL_PASS_MERGE=on|1` merges; `off|0` or unset does not.
 pub(crate) fn on() -> bool {
     #[cfg(test)]
-    if let Some(v) = ON_FOR_TEST.get() {
-        return v;
+    match ON_FOR_TEST.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_on(std::env::var("VICTORY_METAL_PASS_MERGE").ok().as_deref()))
