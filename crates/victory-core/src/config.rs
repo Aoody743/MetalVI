@@ -189,10 +189,29 @@ mod tests {
     }
 
     #[test]
-    fn example_config_parses() {
+    fn example_config_parses_into_expected_structure() {
         let text = include_str!("../../../victory.example.toml");
-        let parsed: FileConfig = toml::from_str(text).unwrap();
-        assert!(parsed.paths.game_dir.is_some());
+        let parsed: FileConfig =
+            toml::from_str(text).expect("victory.example.toml must parse as a valid config");
+        let paths = parsed.paths;
+
+        // The example ships one real game dump; cache_dir/data_dir stay
+        // commented out so the built-in defaults apply, and test_titles is empty.
+        assert_eq!(
+            paths.game_dir,
+            Some(PathBuf::from(r"D:\victory-data\game"))
+        );
+        assert_eq!(paths.cache_dir, None);
+        assert_eq!(paths.data_dir, None);
+        assert!(paths.test_titles.is_empty());
+
+        // Resolving the example with a neutral environment keeps the shipped
+        // game_dir and falls back to the default `<base>/victory/{cache,data}`.
+        let cfg = Config::resolve(paths, None, |_| None).unwrap();
+        assert_eq!(cfg.game_dir, Some(PathBuf::from(r"D:\victory-data\game")));
+        assert!(cfg.test_titles.is_empty());
+        assert!(cfg.cache_dir.ends_with(PathBuf::from("victory").join("cache")));
+        assert!(cfg.data_dir.ends_with(PathBuf::from("victory").join("data")));
     }
 
     #[test]
