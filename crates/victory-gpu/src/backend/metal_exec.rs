@@ -417,16 +417,41 @@ pub(crate) fn settle_for_present(force: bool) -> Option<Vec<(victory_metal::even
 /// Waits until everything given to the queues has run: before page-mapping
 /// changes and presents. `force`: waits not met are passed first (a present:
 /// a wait is not kept across frames).
+/// See [`drain`] (`VICTORY_METAL_DRAIN_FIRST=1`, default off until a game run
+/// with a face check passes).
+fn drain_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_DRAIN_FIRST").as_deref() == Ok("1"))
+}
+
 pub(crate) fn drain(force: bool, why: &'static str) {
     if !on() {
         return;
     }
     let Some(t) = timeline() else { return };
     let _split = super::metal_split::scope(super::metal_split::B::Wait);
-    if force {
-        let _ = t.force();
-    }
-    match t.drain(Duration::from_secs(5)) {
+    // `VICTORY_METAL_DRAIN_FIRST=1`: a present first lets everything run that
+    // can (producers already committed or queued finish, the waits they meet
+    // become met) and forces only what is still held after that: waits whose
+    // producer never came. Forcing at once dropped every pending segment's
+    // waits, so a consumer could run before or beside its producer on the
+    // other queue (audit 2026-11-30; the 6b82 runaways read records a
+    // producer had not written yet, it seems).
+    let result = if force && drain_first() {
+        match t.drain(Duration::from_secs(5)) {
+            Ok(false) => {
+                let _ = t.force();
+                t.drain(Duration::from_secs(5))
+            }
+            other => other,
+        }
+    } else {
+        if force {
+            let _ = t.force();
+        }
+        t.drain(Duration::from_secs(5))
+    };
+    match result {
         Ok(true) => {}
         // Left at waits on the CPU: none of it is on the GPU.
         Ok(false) => {
