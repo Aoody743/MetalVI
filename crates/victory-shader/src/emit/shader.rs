@@ -94,6 +94,14 @@ pub const SLOT_WAVE_SCRATCH: u8 = 249;
 pub const SLOT_DIAG: u8 = 248;
 /// Dwords of the [`SLOT_DIAG`] buffer.
 pub const DIAG_DWORDS: u32 = 1024;
+/// The GPU stop word (`victory_metal::stop`), right after the counters in
+/// the [`SLOT_DIAG`] buffer (which is [`DIAG_BUFFER_BYTES`] long; the host
+/// never zeroes it): compute loops poll it every 256 back edges and leave
+/// the program once it is non-zero, so a safety stop drains direct
+/// dispatches too.
+pub const DIAG_STOP: u32 = DIAG_DWORDS;
+/// Bytes of the [`SLOT_DIAG`] buffer: the counters, then the stop word.
+pub const DIAG_BUFFER_BYTES: u32 = 8192;
 /// See [`SLOT_DIAG`].
 pub const DIAG_HALF_SYNC_TIMEOUTS: u32 = 0;
 /// See [`SLOT_DIAG`].

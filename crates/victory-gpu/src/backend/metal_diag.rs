@@ -36,7 +36,8 @@ pub(crate) fn gpu(backend: &super::MetalBackend) -> u64 {
         .diag
         .get_or_init(|| {
             use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-            let bytes = (DIAG_DWORDS as usize * 4).max(4096);
+            // The counters, then the stop word (`DIAG_STOP`).
+            let bytes = (victory_shader::emit::DIAG_BUFFER_BYTES as usize).max(4096);
             // SAFETY: a fresh zeroed page-aligned allocation kept for the run.
             let mem = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
             if mem.is_null() {
@@ -46,10 +47,24 @@ pub(crate) fn gpu(backend: &super::MetalBackend) -> u64 {
             let buffer = unsafe { backend.device.wrap(mem, bytes as u64) }.ok()?;
             backend.add_resident(&[buffer.handle()]);
             PTR.store(mem.cast(), Ordering::Release);
+            // Compute loops poll this word (`victory_shader::emit::DIAG_STOP`):
+            // a safety stop raises it with the indirect translation's.
+            // SAFETY: an aligned word inside the allocation, never freed.
+            unsafe { victory_metal::stop::also(mem.cast::<u32>().add(victory_shader::emit::DIAG_STOP as usize)) };
             Some(buffer)
         })
         .as_ref()
         .map_or(0, |b| b.gpu_address)
+}
+
+/// Tests: sets the stop word shaders poll (`DIAG_STOP`) directly.
+#[cfg(test)]
+pub(crate) fn set_stop(value: u32) {
+    let p = PTR.load(Ordering::Acquire);
+    assert!(!p.is_null(), "diag buffer not made yet");
+    // SAFETY: inside the mapping, which lives for the run.
+    unsafe { p.add(victory_shader::emit::DIAG_STOP as usize).write_volatile(value) };
+    std::sync::atomic::fence(Ordering::SeqCst);
 }
 
 /// What a completed command buffer's shaders counted, as (dword, count),

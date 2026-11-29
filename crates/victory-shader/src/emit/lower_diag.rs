@@ -82,4 +82,52 @@ impl Lower<'_> {
         self.cur = after;
     }
 
+    /// A compute loop's back edge from the current block, now terminated:
+    /// every 256th back edge of the invocation (`spent`, its count) reads
+    /// the stop word (`shader.rs` `DIAG_STOP`) atomically, and a raised
+    /// word leaves the program. A safety stop raises it
+    /// (`victory_metal::stop`): a dispatch already on the GPU then ends
+    /// within 256 iterations a thread instead of running to its budget,
+    /// also after the process is gone (11-29: three runaway command
+    /// buffers held the GPU until a reboot).
+    pub(super) fn poll_stop(&mut self, spent: V) {
+        use super::super::shader::{DIAG_STOP, SLOT_DIAG};
+        if self.s.threads.is_none() || self.s.mesh.is_some() || self.s.pixel {
+            return;
+        }
+        let latch = self.cur;
+        let (check, after) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.move_term(latch, after);
+        let (mask, zero) = (self.s.m.i32(255), self.s.m.i32(0));
+        let low = self.s.m.bin(latch, Bin::And, spent, mask);
+        let poll = self.s.m.cmp(latch, pred::EQ, low, zero);
+        self.s.m.terminate(latch, Term::CondBr(poll, check, after));
+        // An atomic `or 0`: the value in memory, not a cached one (the CPU
+        // writes it while the command buffer runs).
+        let uav = self.s.root_uav_handle(SLOT_DIAG);
+        let (or, byte) = (self.s.m.i32(2), self.s.m.i32(DIAG_STOP * 4));
+        let iu = self.s.m.undef(self.s.t.i32);
+        let word = self.s.op(check, "atomicBinOp.i32", Attr::NoUnwind, self.s.t.i32, 78, &[uav, or, byte, iu, iu, zero]);
+        let stopped = self.s.m.cmp(check, pred::NE, word, zero);
+        let abort = self.abort_block();
+        self.s.m.terminate(check, Term::CondBr(stopped, abort, after));
+        for t in &mut self.tail {
+            if *t == Some(latch) {
+                *t = Some(after);
+            }
+        }
+        for (_, incoming) in self.counters.values_mut() {
+            for (_, from) in incoming.iter_mut() {
+                if *from == latch {
+                    *from = after;
+                }
+            }
+        }
+        for e in self.edges.values_mut() {
+            if *e == latch {
+                *e = after;
+            }
+        }
+        self.cur = after;
+    }
 }
