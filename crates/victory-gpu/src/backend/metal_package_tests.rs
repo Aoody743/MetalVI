@@ -566,9 +566,10 @@ fn replay_package() {
     }
     if timing != super::inspect::Timing::Off {
         let t = &report.gpu_times;
-        println!("timing: total {:.3} ms GPU over {} ops", t.total_ns as f64 / 1e6, report.ops_run);
-        for (key, ns, ops, buffers) in t.table() {
-            println!("timing: {:10.3} ms {:5.1}% ops {ops:5} buffers {buffers:5} {key}", ns as f64 / 1e6, 100.0 * ns as f64 / t.total_ns.max(1) as f64);
+        println!("timing: total {:.3} ms GPU over {} ops, {} command buffers, {} render passes (pass merge {})",
+            t.total_ns as f64 / 1e6, report.ops_run, t.buffers, t.passes, if crate::backend::metal::pass_merge::on() { "on" } else { "off" });
+        for (key, ns, ops, buffers, passes) in t.table() {
+            println!("timing: {:10.3} ms {:5.1}% ops {ops:5} buffers {buffers:5} passes {passes:5} {key}", ns as f64 / 1e6, 100.0 * ns as f64 / t.total_ns.max(1) as f64);
         }
     }
     let cmp = replay::compare_reference(&pkg).unwrap();
@@ -583,8 +584,26 @@ fn replay_package() {
         println!("  texture {id} (resource {:?}, format {:?}, {}x{}): {n} bytes differ, first at {first:#x}",
             def.map(|d| d.key), def.map(|d| d.pixel), def.map_or(0, |d| d.width), def.map_or(0, |d| d.height));
     }
-    // The replayed textures, laid out as the reference, for offline comparison.
-    match replay::dump_textures(&backend, &pkg, out.as_deref()) {
+    // Hashes of what the replay left: equal hashes between two replays
+    // (say `VICTORY_METAL_PASS_MERGE` off and on) mean identical output.
+    let hashes = replay::texture_hashes(&backend, &pkg);
+    let mut all = blake3::Hasher::new();
+    for (id, h) in &hashes {
+        println!("texhash: {id} {}", h.as_deref().unwrap_or("unreadable"));
+        all.update(&id.to_le_bytes());
+        all.update(h.as_deref().unwrap_or("-").as_bytes());
+    }
+    println!("texhash-all: {} over {} textures; memhash: {}", &all.finalize().to_hex()[..16], hashes.len(), replay::memory_hash(&pkg));
+    // The replayed textures, laid out as the reference, for offline
+    // comparison (`VICTORY_FRAMEPKG_DUMP=0`: not written, the hashes above
+    // are enough to tell two replays apart; `=<id>,<id>..`: only those).
+    let dump = std::env::var("VICTORY_FRAMEPKG_DUMP").unwrap_or_default();
+    if dump.trim() == "0" {
+        assert_eq!(report.failed_run, None);
+        return;
+    }
+    let only: Option<Vec<u32>> = (!dump.trim().is_empty()).then(|| dump.split(',').filter_map(|v| v.trim().parse().ok()).collect());
+    match replay::dump_textures(&backend, &pkg, out.as_deref(), only.as_deref()) {
         Ok(n) => println!("replayed textures written: {n} ({})", out.as_ref().map_or_else(|| "replay/textures.*".into(), |o| o.display().to_string())),
         Err(e) => println!("replayed textures not written: {e}"),
     }
@@ -842,6 +861,7 @@ fn synthetic_draw_package_replays_pixel_identical() {
             pso: sample_pso,
             dss: backend.device.depth_stencil_state(&always).unwrap(),
             depth_write: false,
+            stencil_write: false,
             raster: [0, 0, 0, 1],
             bias: [0.0; 3],
             stages: vec![(vs.top_level.clone(), STAGE_VERTEX), (ps_top.clone(), STAGE_FRAGMENT)],
@@ -873,6 +893,7 @@ fn synthetic_draw_package_replays_pixel_identical() {
             pso: backend.device.render_pipeline_desc((&flat_lib, "vs_flat"), Some((&flat_lib, "fs_flat")), &desc).unwrap(),
             dss: backend.device.depth_stencil_state(&less).unwrap(),
             depth_write: true,
+            stencil_write: false,
             raster: [0, 0, 0, 1],
             bias: [0.0; 3],
             stages: vec![(vtop.clone(), STAGE_VERTEX)],
@@ -930,6 +951,7 @@ fn synthetic_draw_package_replays_pixel_identical() {
                 stencil_ref: 0,
                 primitive: 3,
                 kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+                after_barrier: false,
             }))
         };
         let flat_draw = |color: [f32; 4], z: f32, at: [f32; 2], size: f32, indexed: bool| {
@@ -959,6 +981,7 @@ fn synthetic_draw_package_replays_pixel_identical() {
                 stencil_ref: 0,
                 primitive: 3,
                 kind,
+                after_barrier: false,
             }))
         };
         let clear_colour = Arc::new(MetalOp::Clear(MetalClear { target: attach(&rt, K_RT), color: Some([0.1, 0.2, 0.3, 1.0]), depth: None, stencil: None, has_stencil: false, rects: Vec::new() }));
@@ -1167,6 +1190,7 @@ fn synthetic_rect_draw_package_replays_pixel_identical() {
             pso,
             dss: backend.device.depth_stencil_state(&always).unwrap(),
             depth_write: false,
+            stencil_write: false,
             raster: [0, 0, 0, 1],
             bias: [0.0; 3],
             stages: vec![(v.shader.shader.top_level.clone(), STAGE_OBJECT), (f.top_level.clone(), STAGE_FRAGMENT)],
@@ -1207,6 +1231,7 @@ fn synthetic_rect_draw_package_replays_pixel_identical() {
                 stencil_ref: 0,
                 primitive: 3,
                 kind: DrawKind::Geometry { draw: g.config.draw(9, 1, 0, 0, None).unwrap(), _index: None },
+                after_barrier: false,
             })),
         ];
         let mut rec = Recorder::new(&dir, 3, 64 << 20).unwrap();

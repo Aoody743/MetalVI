@@ -472,6 +472,7 @@ mod draws {
             pso,
             dss,
             depth_write: true,
+            stencil_write: false,
             raster: [0; 4],
             bias: [0.0; 3],
             stages: Vec::new(),
@@ -498,6 +499,7 @@ mod draws {
             stencil_ref: 0,
             primitive: 3,
             kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+            after_barrier: false,
         }));
         let copy = |src: &Arc<MetalTexture>, dst: &Arc<MetalTexture>| {
             Arc::new(MetalOp::Copy(MetalTexCopy {
@@ -638,6 +640,7 @@ mod draws {
             pso: backend.device.render_pipeline_desc((&lib, "vs"), None, &desc).unwrap(),
             dss: backend.device.depth_stencil_state(&DepthStencilDesc { depth_write: false, depth_compare: 7, ..Default::default() }).unwrap(),
             depth_write: false,
+            stencil_write: false,
             raster: [0; 4],
             bias: [0.0; 3],
             stages: Vec::new(),
@@ -669,6 +672,7 @@ mod draws {
             stencil_ref: 0,
             primitive: 3,
             kind: DrawKind::Indirect { records, records_offset: 0, records_va: 0, stride: 16, max: 150, count: Some((count, 0)), count_va: None, index: None },
+            after_barrier: false,
         }));
         let ops = vec![draw];
         assert!(encodable(&ops) && !compute_only(&ops));

@@ -71,6 +71,10 @@ pub(crate) struct MetalGraphics {
     pub(crate) pso: RenderPipeline,
     pub(crate) dss: DepthStencilState,
     pub(crate) depth_write: bool,
+    /// The stencil test is on and may change the stencil
+    /// ([`stencil_writes`]): a draw that may sample the stencil after it
+    /// does not share its render pass (`pass_merge`).
+    pub(crate) stencil_write: bool,
     /// Fill, cull, depth clip, winding (Metal values).
     pub(crate) raster: [u8; 4],
     /// Depth bias, slope scale, clamp.
@@ -90,6 +94,13 @@ pub(crate) struct MetalGraphics {
     pub(crate) depth: u32,
     pub(crate) stencil: u32,
     pub(crate) samples: u8,
+}
+
+/// Whether depth-stencil state `d` may change the stencil: the test is on,
+/// some write-mask bit is set and some operation of a face is not Keep (0).
+pub(crate) fn stencil_writes(d: &DepthStencilDesc) -> bool {
+    let face = |f: &victory_metal::render::StencilFace| f.write_mask != 0 && (f.stencil_fail != 0 || f.depth_fail != 0 || f.pass != 0);
+    d.stencil && (face(&d.front) || face(&d.back))
 }
 
 pub(crate) const STAGE_VERTEX: u8 = 0;
@@ -351,14 +362,16 @@ impl MetalBackend {
             write_mask: f.write_mask,
         };
         let ds = &m.depth_stencil;
-        let dss = self
-            .depth_stencil(&DepthStencilDesc {
+        let ds_desc = DepthStencilDesc {
                 depth_compare: ds.depth_compare as u64 as u8,
                 depth_write: ds.depth_write,
                 stencil: input.depth_stencil.stencil_enable,
                 front: face(&ds.front),
                 back: face(&ds.back),
-            })
+            };
+        let stencil_write = stencil_writes(&ds_desc);
+        let dss = self
+            .depth_stencil(&ds_desc)
             .ok_or("no depth-stencil state")?;
         let r = &m.raster;
         Ok(MetalGraphics {
@@ -367,6 +380,7 @@ impl MetalBackend {
             pso,
             dss,
             depth_write: ds.depth_write,
+            stencil_write,
             vertex_slots,
             raster: [
                 r.fill.map_or(0, |v| v as u64 as u8),
@@ -487,7 +501,7 @@ pub(crate) struct Attachment {
 }
 
 impl Attachment {
-    fn same(&self, o: &Attachment) -> bool {
+    pub(crate) fn same(&self, o: &Attachment) -> bool {
         self.texture.handle() == o.texture.handle() && self.level == o.level && self.slice == o.slice
     }
 }
@@ -605,6 +619,11 @@ pub(crate) struct MetalDraw {
     /// MTLPrimitiveType.
     pub(crate) primitive: u8,
     pub(crate) kind: DrawKind,
+    /// A title barrier (or a command that orders like one, or the start of
+    /// its list) comes between this draw and the draw recorded before it:
+    /// a merged render pass ends before it (`pass_merge`). Replayed frame
+    /// packages do not record it (false).
+    pub(crate) after_barrier: bool,
 }
 
 pub(crate) struct VertexFetch {

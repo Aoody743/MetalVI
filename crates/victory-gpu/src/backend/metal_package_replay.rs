@@ -717,6 +717,7 @@ impl Replayer<'_> {
             stencil_ref: d.stencil_ref,
             primitive: d.primitive,
             kind,
+            after_barrier: false,
         }))
     }
 
@@ -1070,13 +1071,13 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
                 break 'runs;
             }
             if inspect.timing != super::inspect::Timing::Off && !ops.is_empty() {
-                let (ns, buffers) = gpu_clock();
-                let (ns, buffers) = (ns - before.0, buffers - before.1);
+                let (ns, buffers, passes) = gpu_clock();
+                let (ns, buffers, passes) = (ns - before.0, buffers - before.1, passes - before.2);
                 let key = match (inspect.timing, step.as_slice()) {
                     (super::inspect::Timing::Ops, [(_, op)]) => op_pipeline(op, pkg),
                     _ => format!("run {run}"),
                 };
-                r.report.gpu_times.add(&key, ns, ops.len() as u64, buffers);
+                r.report.gpu_times.add(&key, ns, ops.len() as u64, buffers, passes);
             }
             if let (Some(a), Some(b)) = (step.first(), step.last()) {
                 watcher.check(m, &r, *run, (a.0, b.0), first);
@@ -1101,10 +1102,36 @@ fn fill_texture(m: &MetalBackend, r: &Replayer<'_>, id: u32, texel: &[u8]) -> St
     if draw::write_metal_texture(m, t, def, &bytes) { "done".into() } else { "write failed".into() }
 }
 
-/// GPU time of every command buffer completed so far, and their number.
-fn gpu_clock() -> (u64, u64) {
+/// GPU time of every command buffer completed so far, their number, and
+/// the render passes encoded.
+fn gpu_clock() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (metal::diag::GPU_NS_TOTAL.load(Relaxed), metal::diag::GPU_BUFFERS.load(Relaxed))
+    (metal::diag::GPU_NS_TOTAL.load(Relaxed), metal::diag::GPU_BUFFERS.load(Relaxed), metal::diag::RENDER_PASSES.load(Relaxed))
+}
+
+/// A short hash of every reference texture as replayed (blake3, first 8
+/// bytes), in reference order: two replays are pixel-identical when these
+/// agree. `None`: the texture could not be read back.
+pub(crate) fn texture_hashes(m: &MetalBackend, pkg: &Package) -> Vec<(u32, Option<String>)> {
+    pkg.texture_reference
+        .iter()
+        .map(|v| {
+            let def = pkg.texture_defs.get(v.id as usize);
+            let t = def.and_then(|def| m.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&(def.key as usize)).cloned().flatten());
+            let h = def.zip(t).and_then(|(def, t)| draw::read_metal_texture(m, &t, def)).map(|b| blake3::hash(&b).to_hex()[..16].to_string());
+            (v.id, h)
+        })
+        .collect()
+}
+
+/// A hash of the reference pages as the replay left them (blake3, first 8 bytes).
+pub(crate) fn memory_hash(pkg: &Package) -> String {
+    let mut h = blake3::Hasher::new();
+    for m in &pkg.reference {
+        // SAFETY: placed by `place`; the GPU is done (every run was waited for).
+        h.update(unsafe { std::slice::from_raw_parts(m.va as *const u8, m.len as usize) });
+    }
+    h.finalize().to_hex()[..16].to_string()
 }
 
 /// What a timed op is counted under: its pipeline's name, or its kind.
@@ -1253,8 +1280,8 @@ pub(crate) fn compare_textures(m: &MetalBackend, pkg: &Package) -> Result<Compar
 
 /// Writes the replayed contents of every reference texture into
 /// `<package>/replay/textures.{idx,bin}` (the reference's record format and
-/// layout). Returns how many were written.
-pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package, out: Option<&Path>) -> Result<usize, String> {
+/// layout). `only`: just these textures. Returns how many were written.
+pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package, out: Option<&Path>, only: Option<&[u32]>) -> Result<usize, String> {
     use std::io::Write;
     let dir = out.map_or_else(|| pkg.dir.join("replay"), Path::to_path_buf);
     crate::make_dir(&dir).map_err(|e| e.to_string())?;
@@ -1262,7 +1289,7 @@ pub(crate) fn dump_textures(m: &MetalBackend, pkg: &Package, out: Option<&Path>)
     let mut idx = Vec::new();
     let mut at = 0u64;
     let mut n = 0;
-    for v in &pkg.texture_reference {
+    for v in pkg.texture_reference.iter().filter(|v| only.is_none_or(|o| o.contains(&v.id))) {
         let Some(def) = pkg.texture_defs.get(v.id as usize) else { continue };
         let t = m.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&(def.key as usize)).cloned().flatten();
         let Some(bytes) = t.and_then(|t| draw::read_metal_texture(m, &t, def)) else { continue };

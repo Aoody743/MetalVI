@@ -1012,6 +1012,7 @@ pub(crate) fn build_graphics(m: &MetalBackend, def: &GraphicsDef) -> Result<Meta
         pso,
         dss,
         depth_write: def.depth_write,
+        stencil_write: crate::backend::metal_draw::stencil_writes(&s.dss),
         raster: def.raster,
         bias: def.bias,
         stages,

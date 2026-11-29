@@ -160,7 +160,10 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 #[cfg(windows)]
 fn metal_ordered(this: This) {
     if crate::backend::metal::mode() == crate::backend::metal::Mode::Compute && !this.is_null() {
-        with_state(this, |_, s| s.metal_since_barrier = false);
+        with_state(this, |_, s| {
+            s.metal_since_barrier = false;
+            s.metal_draw_since_barrier = false;
+        });
     }
 }
 

@@ -736,6 +736,7 @@ impl DrawFixture {
             pso,
             dss,
             depth_write: false,
+            stencil_write: false,
             raster: [0; 4],
             bias: [0.0; 3],
             stages: vec![(TopLevel::new(Vec::new(), 0), STAGE_VERTEX), (fs_top, STAGE_FRAGMENT)],

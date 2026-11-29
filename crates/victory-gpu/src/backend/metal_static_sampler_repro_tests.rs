@@ -343,6 +343,7 @@ fn static_sampler_r8_draw_and_compute_repro() {
         pso,
         dss,
         depth_write: false,
+        stencil_write: false,
         raster: [0, 0, 0, 1],
         bias: [0.0; 3],
         stages: vec![(vs.top_level.clone(), STAGE_VERTEX), (top.clone(), STAGE_FRAGMENT)],
@@ -414,6 +415,7 @@ fn static_sampler_r8_draw_and_compute_repro() {
             stencil_ref: 0,
             primitive: 3, // Triangle
             kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+            after_barrier: false,
         };
         let clear = MetalClear {
             target: att.clone(),

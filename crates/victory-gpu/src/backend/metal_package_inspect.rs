@@ -178,9 +178,11 @@ pub(crate) fn steps<T>(ops: Vec<(u64, T)>, inspect: &Inspect) -> (Vec<Vec<(u64, 
 /// `VICTORY_FRAMEPKG_TIMING`.
 #[derive(Clone, Default)]
 pub(crate) struct GpuTimes {
-    /// Key -> (GPU ns, ops, command buffers).
-    by: std::collections::HashMap<String, (u64, u64, u64)>,
+    /// Key -> (GPU ns, ops, command buffers, render passes).
+    by: std::collections::HashMap<String, (u64, u64, u64, u64)>,
     pub(crate) total_ns: u64,
+    pub(crate) buffers: u64,
+    pub(crate) passes: u64,
 }
 
 impl std::fmt::Debug for GpuTimes {
@@ -190,17 +192,20 @@ impl std::fmt::Debug for GpuTimes {
 }
 
 impl GpuTimes {
-    pub(crate) fn add(&mut self, key: &str, ns: u64, ops: u64, buffers: u64) {
+    pub(crate) fn add(&mut self, key: &str, ns: u64, ops: u64, buffers: u64, passes: u64) {
         let e = self.by.entry(key.to_owned()).or_default();
         e.0 += ns;
         e.1 += ops;
         e.2 += buffers;
+        e.3 += passes;
         self.total_ns += ns;
+        self.buffers += buffers;
+        self.passes += passes;
     }
 
-    /// The keys by GPU time, largest first: (key, ns, ops, buffers).
-    pub(crate) fn table(&self) -> Vec<(String, u64, u64, u64)> {
-        let mut v: Vec<_> = self.by.iter().map(|(k, &(ns, ops, b))| (k.clone(), ns, ops, b)).collect();
+    /// The keys by GPU time, largest first: (key, ns, ops, buffers, render passes).
+    pub(crate) fn table(&self) -> Vec<(String, u64, u64, u64, u64)> {
+        let mut v: Vec<_> = self.by.iter().map(|(k, &(ns, ops, b, p))| (k.clone(), ns, ops, b, p)).collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         v
     }
@@ -481,11 +486,11 @@ mod tests {
     #[test]
     fn gpu_times_sum_by_key_largest_first() {
         let mut t = GpuTimes::default();
-        t.add("a", 10, 1, 1);
-        t.add("b", 30, 1, 2);
-        t.add("a", 25, 2, 1);
-        assert_eq!(t.total_ns, 65);
-        assert_eq!(t.table(), vec![("a".to_owned(), 35, 3, 2), ("b".to_owned(), 30, 1, 2)]);
+        t.add("a", 10, 1, 1, 1);
+        t.add("b", 30, 1, 2, 0);
+        t.add("a", 25, 2, 1, 3);
+        assert_eq!((t.total_ns, t.buffers, t.passes), (65, 4, 4));
+        assert_eq!(t.table(), vec![("a".to_owned(), 35, 3, 2, 4), ("b".to_owned(), 30, 1, 2, 0)]);
     }
 
     #[test]

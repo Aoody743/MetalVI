@@ -444,6 +444,26 @@ pub(crate) fn general_segments(m: &'static super::MetalBackend, ops: &[Arc<Metal
 /// the packing guard's included), at most `max_ops` ops and
 /// `VICTORY_METAL_PASS_DISPATCHES` dispatches.
 pub(crate) fn chunk_len(ops: &[Arc<MetalOp>], max_ops: usize) -> usize {
+    chunk_plan(ops, max_ops).0
+}
+
+/// [`chunk_len`], and whether the chunk is a run of same-target draws
+/// merged past the estimate cut (`VICTORY_METAL_PASS_MERGE`: the run, up to
+/// `max_ops`, in one command buffer and one render pass; see `pass_merge`).
+pub(crate) fn chunk_plan(ops: &[Arc<MetalOp>], max_ops: usize) -> (usize, bool) {
+    let end = chunk_len_unmerged(ops, max_ops);
+    if pass_cap() != 1 && super::pass_merge::on() {
+        let g = super::pass_merge::group(ops);
+        let len = g.len.min(max_ops.max(1));
+        if len > end {
+            super::pass_merge::note(&g);
+            return (len, true);
+        }
+    }
+    (end, false)
+}
+
+fn chunk_len_unmerged(ops: &[Arc<MetalOp>], max_ops: usize) -> usize {
     let cap = pass_cap();
     let fit = work::prefix(ops, if cap == 1 { 1 } else { max_ops.max(1) }).max(1).min(ops.len());
     let mut end = 0;
@@ -465,13 +485,14 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
     let mut out = Vec::new();
     let mut i = 0;
     while i < ops.len() {
-        let end = i + chunk_len(&ops[i..], max_ops);
+        let (n, merged) = chunk_plan(&ops[i..], max_ops);
+        let end = i + n;
         let chunk: Vec<Arc<MetalOp>> = ops[i..end].to_vec();
         i = end;
         GENERAL[0].fetch_add(chunk.len() as u64, Ordering::Relaxed);
         GENERAL[1].fetch_add(1, Ordering::Relaxed);
         let ring_bytes = super::MetalBackend::ring_bytes(&chunk);
-        let estimate = work::reservation(&chunk);
+        let estimate = if merged { super::pass_merge::reservation(&chunk) } else { work::reservation(&chunk) };
         let groups = chunk.iter().map(|o| match &**o {
             MetalOp::Dispatch(c) => c.groups.iter().copied().fold(1u64, u64::saturating_mul),
             MetalOp::DispatchIndirect(c) => u64::from(c.max).saturating_mul(u64::from(victory_metal::indirect::GROUPS_PER_RECORD)).saturating_mul(segments_of(o)),

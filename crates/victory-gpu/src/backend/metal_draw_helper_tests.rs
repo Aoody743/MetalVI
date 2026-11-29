@@ -257,6 +257,7 @@ fn targets_require_exact_formats_and_sample_count() {
         cost_ns: Default::default(),
         name: String::new(),
         depth_write: true,
+        stencil_write: false,
         pso: device
             .render_pipeline(&lib, "f71_vs", &lib, "f71_fs", color, 1)
             .unwrap(),

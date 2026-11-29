@@ -104,6 +104,7 @@ vertex float4 vs(uint id [[vertex_id]]) {
         pso,
         dss,
         depth_write: true,
+        stencil_write: false,
         raster: [0; 4],
         bias: [0.0; 3],
         stages: Vec::new(),
@@ -150,6 +151,7 @@ vertex float4 vs(uint id [[vertex_id]]) {
             first: 0,
             first_instance: 0,
         },
+        after_barrier: false,
     };
     let copy = |src: &Arc<MetalTexture>, dst: &Arc<MetalTexture>| {
         Arc::new(MetalOp::Copy(MetalTexCopy {

@@ -24,6 +24,8 @@ pub(crate) static LAST_GPU_NS: AtomicU64 = AtomicU64::new(0);
 /// command buffer).
 pub(crate) static GPU_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GPU_BUFFERS: AtomicU64 = AtomicU64::new(0);
+/// Render passes `run_batch` encoded (draw runs, clears, rectangle clears).
+pub(crate) static RENDER_PASSES: AtomicU64 = AtomicU64::new(0);
 /// The last non-empty counts reported (for tests).
 #[cfg(test)]
 pub(crate) static LAST: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
