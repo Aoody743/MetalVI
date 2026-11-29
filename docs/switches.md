@@ -74,6 +74,9 @@
 | `VICTORY_METAL_PACKAGE_FROM_RUN` | 未设置：None（可选） [.ok()] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_package.rs:873 | direct |
 | `VICTORY_METAL_PACKAGE_SECONDS_FROM` | 未设置：`VICTORY_METAL_PACKAGE_SECONDS` 从后端第一次提交算起 | `3d`：从第一个慢帧（第 300 帧以后、离上一帧 ≥500 ms 的 present，即 3D 开始）算起；序章对白跟着音频走，同一镜头在 3D 开始后的时间稳定（amb1/char2A/char2B：62–68 s）。（手工补录，char-2） | crates/victory-gpu/src/backend/metal_package.rs | direct |
 | `VICTORY_METAL_PACKAGE_TEXCHECK` | 未设置：关 | `1`：录帧包时把每张标题填充的纹理在 Metal 里的内容和当时的标题内存（按同样的方式去 tile）逐 mip/slice 比较，写到包旁边的 `textures.check`（same / diff:% / nomem）。（手工补录，char-2） | crates/victory-gpu/src/backend/metal_package_draw.rs | direct |
+| `VICTORY_METAL_PACKAGE_TRIGGER` | 未设置：关 | `<路径>`（同时要设 `VICTORY_METAL_PACKAGE_SECONDS`，任意值，被它取代）：该文件出现后第一次 present 之后的第 2 帧被录成帧包。序章镜头在各局里的时间差几十秒（char3Q 在 3D 后 77 s 是云，char3P 67 s 是对白），所以由看着游戏内截图的人在镜头出现时建文件。（手工补录，char-3） | crates/victory-gpu/src/backend/metal_package.rs | direct |
+| `VICTORY_METAL_STALE_CHECK` | 未设置：关（只在 diagnostics 构建里有） | `<路径>`：每次填充标题纹理时记下所读标题内存每 64 KiB 的哈希；该文件出现时（每次 present 看一次，看完删掉）重新哈希所有已填充纹理的内存，记录哪些 Metal 副本在填充后内存又变了（`Metal stale texture copies`）。（手工补录，char-3） | crates/victory-gpu/src/backend/metal_texture.rs | direct |
+| `VICTORY_METAL_STALE_REFILL` | 未设置：关（diagnostics） | `1`：`VICTORY_METAL_STALE_CHECK` 找到的过期副本立刻重新填充（实验：看画面是否跟着变）。会改变画面，不是默认配置。（手工补录，char-3） | crates/victory-gpu/src/backend/metal_texture.rs | direct |
 | `VICTORY_FRAMEPKG_STOP_AFTER` | 未判定：经本地 helper 读取，默认值见 helper 实现 [helper-arg] | From the switches named in the module comment (`get` reads one). | crates/victory-gpu/src/backend/metal_package_inspect.rs:101 | helper |
 | `VICTORY_FRAMEPKG_STEP` | 未判定：经本地 helper 读取，默认值见 helper 实现 [helper-arg] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_package_inspect.rs:104 | helper |
 | `VICTORY_FRAMEPKG_OUT` | 未判定：经本地 helper 读取，默认值见 helper 实现 [helper-arg] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_package_inspect.rs:105 | helper |
