@@ -61,6 +61,17 @@ fn writeback_enabled() -> bool {
     *ENABLED.get_or_init(|| enabled(std::env::var_os("VICTORY_TEXTURE_BACK").as_deref()))
 }
 
+/// Whether [`MetalBackend::writeback_all`] encodes every texture into one
+/// blit and one compute encoder, through one private staging buffer it does
+/// not fill first (`VICTORY_METAL_WRITEBACK_FAST=1`). Off (the default), each
+/// texture gets a shared staging buffer filled with zeros on the CPU and an
+/// encoder pair of its own: LAT-1 measured 8.4 ms (p50) of encoder thread
+/// time a writeback, 45 textures, about 28 writebacks a 3D frame.
+fn fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_METAL_WRITEBACK_FAST").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn wants_writeback(desc: &ResourceDesc) -> bool {
     writeback_enabled() && writeback_layout(desc).is_some()
 }
@@ -238,93 +249,139 @@ impl Tiler {
         plan: &Plan,
         bytes: u32,
     ) -> Result<()> {
-        let pipeline = match bytes {
-            4 => &self.tile4,
-            8 => &self.tile8,
-            _ => return Err(Error("Metal writeback: unsupported element size".into())),
-        };
-        if !offset.is_multiple_of(u64::from(bytes))
-            || offset
-                .checked_add(plan.tiled_size)
-                .is_none_or(|end| end > dst.len)
-        {
-            return Err(Error("Metal writeback: invalid destination range".into()));
+        self.encode_batch(device, cb, &[Job { texture, dst, offset, plan, bytes }], false)
+    }
+
+    /// Encodes `jobs` into `cb`: their texels into staging (one blit
+    /// encoder), then tiled into title memory (one compute encoder).
+    /// `private`: one Metal-private staging buffer for all, not filled
+    /// first (every byte the tiling reads is a texel the blit wrote: rows
+    /// are read `w` texels wide, the 256-byte row padding never). Otherwise
+    /// a zero-filled shared buffer (as before).
+    fn encode_batch(&self, device: &Device, cb: &CommandBuffer, jobs: &[Job<'_>], private: bool) -> Result<()> {
+        let mut bases = Vec::with_capacity(jobs.len());
+        let mut size = 0u64;
+        for job in jobs {
+            match job.bytes {
+                4 | 8 => {}
+                _ => return Err(Error("Metal writeback: unsupported element size".into())),
+            }
+            if !job.offset.is_multiple_of(u64::from(job.bytes))
+                || job
+                    .offset
+                    .checked_add(job.plan.tiled_size)
+                    .is_none_or(|end| end > job.dst.len)
+            {
+                return Err(Error("Metal writeback: invalid destination range".into()));
+            }
+            bases.push(size);
+            size = (size + job.plan.staging_size as u64).next_multiple_of(256);
+        }
+        if size == 0 {
+            return Ok(());
         }
         let _pool = victory_metal::Pool::new();
         // Owned storage is safe to keep in flight via the retaining command
         // buffer; it never wraps or aliases the title's memory.
-        let staging = device.shared_buffer(&vec![0; plan.staging_size])?;
+        let staging = if private {
+            device.private_buffer(size)?
+        } else {
+            device.shared_buffer(&vec![0; usize::try_from(size).map_err(|_| Error("Metal writeback: staging too large".into()))?])?
+        };
         let mut blit = cb.blit_encoder()?;
-        for c in &plan.copies {
-            blit.copy_from_texture_to_buffer(
-                texture,
-                c.slice,
-                c.mip,
-                [0; 3],
-                [u64::from(c.params.w), u64::from(c.params.h), 1],
-                &staging,
-                c.offset,
-                c.row,
-                c.image,
-            );
+        for (job, &base) in jobs.iter().zip(&bases) {
+            for c in &job.plan.copies {
+                blit.copy_from_texture_to_buffer(
+                    job.texture,
+                    c.slice,
+                    c.mip,
+                    [0; 3],
+                    [u64::from(c.params.w), u64::from(c.params.h), 1],
+                    &staging,
+                    base + c.offset,
+                    c.row,
+                    c.image,
+                );
+            }
         }
         blit.finish();
 
         // Do not expose the Rust struct's uninitialized tail padding to Metal.
-        let args: Vec<_> = plan
-            .copies
+        let args: Vec<Vec<_>> = jobs
             .iter()
-            .map(|c| {
-                let mut params = [0; PARAM_SIZE];
-                // SAFETY: the homogeneous repr(C) fields before the tail are initialized.
-                let fields = unsafe {
-                    core::slice::from_raw_parts(
-                        core::ptr::from_ref(&c.params).cast::<u8>(),
-                        PARAM_DATA,
-                    )
-                };
-                params[..PARAM_DATA].copy_from_slice(fields);
-                let mut pitch = [0; 16];
-                pitch[..8].copy_from_slice(&u64::from(c.row).to_le_bytes());
-                pitch[8..].copy_from_slice(&u64::from(c.image).to_le_bytes());
-                (params, pitch)
+            .map(|job| {
+                job.plan
+                    .copies
+                    .iter()
+                    .map(|c| {
+                        let mut params = [0; PARAM_SIZE];
+                        // SAFETY: the homogeneous repr(C) fields before the tail are initialized.
+                        let fields = unsafe {
+                            core::slice::from_raw_parts(core::ptr::from_ref(&c.params).cast::<u8>(), PARAM_DATA)
+                        };
+                        params[..PARAM_DATA].copy_from_slice(fields);
+                        let mut pitch = [0; 16];
+                        pitch[..8].copy_from_slice(&u64::from(c.row).to_le_bytes());
+                        pitch[8..].copy_from_slice(&u64::from(c.image).to_le_bytes());
+                        (params, pitch)
+                    })
+                    .collect()
             })
             .collect();
-        let mut steps = Vec::with_capacity(2 + 4 * plan.copies.len());
-        steps.push(Compute::Pipeline {
-            pipeline,
-            threads_per_group: [8, 8, 1],
-        });
-        steps.push(Compute::Buffer {
-            buffer: dst,
-            offset,
-            index: 1,
-        });
-        for (c, (params, pitch)) in plan.copies.iter().zip(&args) {
+        let mut steps = Vec::with_capacity(jobs.iter().map(|j| 2 + 4 * j.plan.copies.len()).sum());
+        let mut bound: Option<u32> = None;
+        for ((job, &base), args) in jobs.iter().zip(&bases).zip(&args) {
+            if bound != Some(job.bytes) {
+                bound = Some(job.bytes);
+                steps.push(Compute::Pipeline {
+                    pipeline: if job.bytes == 4 { &self.tile4 } else { &self.tile8 },
+                    threads_per_group: [8, 8, 1],
+                });
+            }
             steps.push(Compute::Buffer {
-                buffer: &staging,
-                offset: c.offset,
-                index: 0,
+                buffer: job.dst,
+                offset: job.offset,
+                index: 1,
             });
-            steps.push(Compute::Bytes {
-                bytes: params,
-                index: 2,
-            });
-            steps.push(Compute::Bytes {
-                bytes: pitch,
-                index: 3,
-            });
-            steps.push(Compute::Dispatch {
-                groups: [
-                    u64::from(c.params.w.div_ceil(8)),
-                    u64::from(c.params.h.div_ceil(8)),
-                    1,
-                ],
-            });
+            for (c, (params, pitch)) in job.plan.copies.iter().zip(args) {
+                steps.push(Compute::Buffer {
+                    buffer: &staging,
+                    offset: base + c.offset,
+                    index: 0,
+                });
+                steps.push(Compute::Bytes {
+                    bytes: params,
+                    index: 2,
+                });
+                steps.push(Compute::Bytes {
+                    bytes: pitch,
+                    index: 3,
+                });
+                steps.push(Compute::Dispatch {
+                    groups: [
+                        u64::from(c.params.w.div_ceil(8)),
+                        u64::from(c.params.h.div_ceil(8)),
+                        1,
+                    ],
+                });
+            }
         }
         cb.compute(&steps)
     }
 }
+
+/// One texture of a writeback: its staged copies tiled into `dst` at
+/// `offset`.
+struct Job<'a> {
+    texture: &'a Texture,
+    dst: &'a Buffer,
+    offset: u64,
+    plan: &'a Plan,
+    bytes: u32,
+}
+
+/// Writebacks encoded and their encoder thread time, for the log line.
+static ENCODED: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
 
 impl MetalBackend {
     /// Whether [`Self::writeback_all`] has anything to write back now (the
@@ -350,6 +407,7 @@ impl MetalBackend {
         if !writeback_enabled() {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let candidates: Vec<(usize, std::sync::Arc<MetalTexture>)> = self
             .textures
             .lock()
@@ -358,21 +416,91 @@ impl MetalBackend {
             .filter_map(|(&k, t)| t.as_ref().map(|t| (k, t.clone())))
             .filter(|(_, t)| t.desc.flags & UNORDERED != 0 && wants_writeback(&t.desc))
             .collect();
-        for (key, tex) in candidates {
-            let (memory, _) = crate::resource::texture_memory(key as crate::object::This)
-                .ok_or_else(|| Error(format!("Metal writeback: missing backing for {key:#x}")))?;
-            let subresources: Vec<(u32, u32)> =
-                (0..tex.slices.max(1)).flat_map(|s| (0..tex.mips.max(1)).map(move |m| (s, m))).collect();
-            let resource = WritebackResource { texture: &tex, va: memory as u64, subresources: &subresources };
-            // SAFETY: the texture is held (Arc) through the submission, which
-            // is waited for before the title's fences are signalled; remaps
-            // keep wrappers showing their old pages (re-wrapping is off).
-            if !unsafe { self.writeback(cb, &resource) }? {
-                return Err(Error(format!("Metal writeback: requested texture {key:#x} was not encoded")));
+        let n = candidates.len();
+        if fast() {
+            self.writeback_batch(cb, &candidates)?;
+        } else {
+            for (key, tex) in candidates {
+                let (memory, _) = crate::resource::texture_memory(key as crate::object::This)
+                    .ok_or_else(|| Error(format!("Metal writeback: missing backing for {key:#x}")))?;
+                let subresources = all_subresources(&tex);
+                let resource = WritebackResource { texture: &tex, va: memory as u64, subresources: &subresources };
+                // SAFETY: the texture is held (Arc) through the submission, which
+                // is waited for before the title's fences are signalled; remaps
+                // keep wrappers showing their old pages (re-wrapping is off).
+                if !unsafe { self.writeback(cb, &resource) }? {
+                    return Err(Error(format!("Metal writeback: requested texture {key:#x} was not encoded")));
+                }
             }
+        }
+        let us = started.elapsed().as_micros() as u64;
+        let mut e = ENCODED.lock().unwrap_or_else(|e| e.into_inner());
+        e.0 += 1;
+        e.1 += us;
+        e.2 += n as u64;
+        if e.0.is_power_of_two() || e.0.is_multiple_of(1024) {
+            tracing::info!(
+                writebacks = e.0,
+                textures = n,
+                encode_us = us,
+                mean_us = e.1 / e.0,
+                fast = fast(),
+                "Metal: writeback encoded"
+            );
         }
         Ok(())
     }
+
+    /// [`Self::writeback_all`]'s fast form: every texture's checks first,
+    /// then one batch ([`Tiler::encode_batch`], private staging).
+    fn writeback_batch(&self, cb: &CommandBuffer, candidates: &[(usize, std::sync::Arc<MetalTexture>)]) -> Result<()> {
+        struct Ready {
+            tex: std::sync::Arc<MetalTexture>,
+            dst: Buffer,
+            offset: u64,
+            plan: Plan,
+            bytes: u32,
+            va: u64,
+            size: u64,
+        }
+        let mut ready = Vec::with_capacity(candidates.len());
+        for (key, tex) in candidates {
+            let (memory, _) = crate::resource::texture_memory(*key as crate::object::This)
+                .ok_or_else(|| Error(format!("Metal writeback: missing backing for {key:#x}")))?;
+            let Some((console, pixel, bytes)) = writeback_layout(&tex.desc) else {
+                return Err(Error(format!("Metal writeback: requested texture {key:#x} was not encoded")));
+            };
+            if tex.pixel != pixel {
+                return Err(Error("Metal writeback: incompatible texture format".into()));
+            }
+            let layout = &console.planes[0].layout;
+            let plan = Plan::new(layout, tex.slices, tex.mips, &all_subresources(tex))?;
+            let (dst, offset) = self
+                .chunks()
+                .window_buffer(memory as u64, layout.size)
+                .ok_or_else(|| Error("Metal writeback: no title memory window".into()))?;
+            ready.push(Ready { tex: tex.clone(), dst, offset, plan, bytes, va: memory as u64, size: layout.size });
+        }
+        static TILER: OnceLock<Result<Tiler>> = OnceLock::new();
+        let tiler = TILER
+            .get_or_init(|| Tiler::new(&self.device))
+            .as_ref()
+            .map_err(|e| Error(e.0.clone()))?;
+        let jobs: Vec<Job<'_>> = ready
+            .iter()
+            .map(|r| Job { texture: &r.tex.texture, dst: &r.dst, offset: r.offset, plan: &r.plan, bytes: r.bytes })
+            .collect();
+        tiler.encode_batch(&self.device, cb, &jobs, true)?;
+        for r in &ready {
+            super::metal_texown::note(super::metal_texown::Kind::GpuWriteBack, r.va as usize, r.size as usize);
+        }
+        Ok(())
+    }
+}
+
+/// Every (slice, mip) of a texture.
+fn all_subresources(tex: &MetalTexture) -> Vec<(u32, u32)> {
+    (0..tex.slices.max(1)).flat_map(|s| (0..tex.mips.max(1)).map(move |m| (s, m))).collect()
 }
 
 #[cfg(test)]
@@ -548,6 +676,143 @@ FILL(fill_u, uint)
     #[ignore = "requires Metal"]
     fn checked_upload_and_writeback_same_buffer() {
         round_trip(true);
+    }
+
+    /// `VICTORY_METAL_WRITEBACK_FAST`: every format and swizzle (8 textures,
+    /// 3 subresources each) in one batch, one command buffer, through one
+    /// private staging buffer nobody filled: title memory matches the CPU
+    /// tiling byte for byte, guard bytes around each destination included.
+    #[test]
+    #[ignore = "requires Metal"]
+    fn fast_batch_writeback_matches_cpu_tile() {
+        use victory_metal::sys::{self, WMTResourceOptions, WMTTextureType as Type, WMTTextureUsage};
+        use victory_metal::texture::TextureDescriptor;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        const OFFSET: usize = 256;
+        const GUARD: u8 = 0xa7;
+        let _pool = victory_metal::Pool::new();
+        let device = Device::first().unwrap();
+        let queue = device.new_queue(4).unwrap();
+        let tiler = Tiler::new(&device).unwrap();
+        let library = device.library_msl(FILL_MSL).unwrap();
+        let fill_f = device.compute_pipeline_from_library(&library, "fill_f").unwrap();
+        let fill_u = device.compute_pipeline_from_library(&library, "fill_u").unwrap();
+        let subresources = [(0, 0), (0, 3), (1, 1)];
+        struct Case {
+            name: String,
+            texture: Texture,
+            plan: Plan,
+            bytes: u32,
+            expected: Vec<u8>,
+            at: *const u8,
+            dst: Buffer,
+        }
+        // Dropped last: the pages outlive the pool draining the wrappers'
+        // autoreleased holders, which outlives the cases (their wrappers).
+        let mut pages = Vec::new();
+        let _buffer_pool = victory_metal::Pool::new();
+        let cb = queue.command_buffer().unwrap();
+        let mut cases = Vec::new();
+        let mut tag = 0u32;
+        for (side, format) in CASES {
+            let (pixel, bytes) = shape(&desc(side, format)).unwrap();
+            for swizzle in [Swizzle::SW_4KB_S, Swizzle::LINEAR] {
+                let console = ConsoleTexture::new(&TextureDesc {
+                    dimension: Dimension::Tex2d,
+                    width: side,
+                    height: side,
+                    depth_or_array: 2,
+                    mips: 4,
+                    format,
+                    samples: 1,
+                    swizzle,
+                })
+                .unwrap();
+                let layout = single_plane(&console, bytes).unwrap().clone();
+                let plan = Plan::new(&layout, 2, 4, &subresources).unwrap();
+                let texture = device
+                    .new_texture(&TextureDescriptor {
+                        pixel_format: pixel,
+                        width: side,
+                        height: side,
+                        depth: 1,
+                        array_length: 2,
+                        type_: Type::WMTTextureType2DArray,
+                        mipmap_level_count: 4,
+                        sample_count: 1,
+                        usage: WMTTextureUsage(2 | 16),
+                        options: WMTResourceOptions::WMTResourceStorageModePrivate,
+                    })
+                    .unwrap();
+                let size = (OFFSET * 2 + layout.size as usize).next_multiple_of(64 << 10);
+                let mut expected = vec![GUARD; size];
+                // SAFETY: isolated test pages, each wrapped only once and
+                // never remapped or added to any residency set.
+                let page = Pages(unsafe { VirtualAlloc(core::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) });
+                assert!(!page.0.is_null());
+                // SAFETY: freshly allocated range; no GPU work yet.
+                unsafe { page.0.cast::<u8>().write_bytes(GUARD, size) };
+                // SAFETY: as above.
+                let dst = unsafe { device.wrap(page.0, size as u64) }.unwrap();
+                let at = page.0.cast::<u8>().cast_const();
+                pages.push(page);
+                for c in &plan.copies {
+                    tag += 1;
+                    let (w, h) = (c.params.w, c.params.h);
+                    let mut linear = Vec::new();
+                    for y in 0..h {
+                        for x in 0..w {
+                            let a = 1 + x * 3 + y * 5 + tag * 100;
+                            let b = 2 + x * 7 + y * 2 + tag * 209;
+                            if format == 36 {
+                                linear.extend_from_slice(&(a as u16).to_le_bytes());
+                                linear.extend_from_slice(&(b as u16).to_le_bytes());
+                            } else {
+                                linear.extend_from_slice(&(a as f32).to_le_bytes());
+                                if format == 16 {
+                                    linear.extend_from_slice(&(b as f32).to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                    let row = (w * bytes) as usize;
+                    layout.tile(&mut expected[OFFSET..][..layout.size as usize], c.mip, c.slice, &linear, row, linear.len()).unwrap();
+                    // SAFETY: mip and slice exist in this private array texture.
+                    let raw = unsafe {
+                        let mut id = 0;
+                        sys::MTLTexture_newTextureView(
+                            texture.handle(),
+                            pixel,
+                            Type::WMTTextureType2D,
+                            c.mip as u16,
+                            1,
+                            c.slice as u16,
+                            1,
+                            super::super::metal_texture::identity(),
+                            &mut id,
+                        )
+                    };
+                    let view = Texture::from_object(victory_metal::Object::adopt(raw).unwrap());
+                    encode_fill(&cb, if format == 36 { &fill_u } else { &fill_f }, &view, tag, w, h);
+                }
+                cases.push(Case { name: format!("{side}x{side}f{format} {swizzle:?}"), texture, plan, bytes, expected, at, dst });
+            }
+        }
+        let jobs: Vec<Job<'_>> = cases
+            .iter()
+            .map(|c| Job { texture: &c.texture, dst: &c.dst, offset: OFFSET as u64, plan: &c.plan, bytes: c.bytes })
+            .collect();
+        tiler.encode_batch(&device, &cb, &jobs, true).unwrap();
+        cb.commit();
+        cb.wait().unwrap();
+        for c in &cases {
+            // SAFETY: GPU completion precedes this read; the pages are mapped.
+            let actual = unsafe { core::slice::from_raw_parts(c.at, c.expected.len()) };
+            let diff = actual.iter().zip(&c.expected).position(|(a, b)| a != b);
+            assert!(diff.is_none(), "{}: mismatch at {diff:?}", c.name);
+        }
+        println!("{} textures in one batch match", cases.len());
     }
 
     fn round_trip(upload: bool) {

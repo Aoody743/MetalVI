@@ -22,6 +22,7 @@ pub mod exec;
 pub mod indirect;
 pub mod ir;
 pub mod sampler;
+pub mod stop;
 pub mod sys;
 pub mod texture;
 #[cfg(test)]
