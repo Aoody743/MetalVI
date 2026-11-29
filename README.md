@@ -305,9 +305,39 @@ Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the con
 | `VICTORY_METAL_GPU_DETILE=0` | Detile textures on the CPU instead of the GPU |
 | `VICTORY_METAL_TEXTURES=0` | Leave texture slots empty (for bisecting) |
 | `VICTORY_METAL_CACHE=<dir>` | Where converted Metal pipelines are cached |
+| `VICTORY_METAL_PREWIRE_CAP_MB=<MiB>` | Override the cap for whole persistent sections wired ahead of use |
+| `VICTORY_METAL_SPAN_CAP_MB=<MiB>` | Override the cap for on-demand title-memory spans |
+| `VICTORY_METAL_PREWIRE_SECTIONS=0` | Skip whole-section prewiring and give automatic spans the available allowance up to their ceiling |
 | `VICTORY_PATCH_MASKED=none` | Keep the masked stores as they are (not recommended under Rosetta) |
 | `VICTORY_NO_HANG_WATCHDOG=1` | Turn off the game's hang watchdog |
 | `VICTORY_INSN_PATCH=0` | Trap-and-emulate console instructions every time |
+
+### Metal title-memory budgets
+
+At backend startup the two automatic caps share half of Metal's reported
+`recommendedMaxWorkingSetSize`, less the `currentAllocatedSize` sampled before
+title-memory wrappers are created, floored at zero. Half of the resulting
+allowance goes to on-demand spans (up to 6 GiB). The rest goes to whole-section
+prewiring (up to 32 GiB). If the allocation query is unavailable, the startup
+deduction is zero. If the recommendation is unavailable or zero, the automatic
+caps are 0 MiB for prewiring and up to 512 MiB for spans.
+
+The overrides accept unsigned integers in MiB (1 MiB = 1,048,576 bytes) and are
+read once at startup. Zero disables new wrappers of that kind. Unset, invalid
+and overflowing values select the automatic cap. A valid override is used as
+given and its full cap is reserved before calculating the other cap if that cap
+is automatic. Two valid overrides can exceed the automatic allowance.
+`VICTORY_METAL_PREWIRE_SECTIONS=0` takes precedence over the prewire override.
+
+On-demand requests covered by a resident wrapper reuse it. Distinct overlapping
+wrappers are charged by their lengths, so the caps can overestimate unique
+physical pages. The remaining working-set headroom allows for other Metal
+resources and unified-memory use. The recommendation is a performance estimate
+and does not measure free RAM or guarantee that allocations or wiring succeed.
+[Apple Metal device memory properties](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize)
+
+When a cap is reached, prewire requests fall back to on-demand spans and new
+on-demand spans can be refused, which can drop draws.
 
 ### Keyboard controls
 | Input | Action |

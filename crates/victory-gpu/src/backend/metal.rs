@@ -19,6 +19,8 @@ use victory_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE};
 
 use crate::pipeline::host::HostPipeline;
 
+use super::metal_budget::{Budgets, parse_cap_mib};
+
 /// What `VICTORY_METAL` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -118,19 +120,12 @@ fn wiring_gate(start: u64, len: u64, aliased: bool) -> Box<dyn std::any::Any> {
 /// whole at the next safe point. On by default
 /// (`VICTORY_METAL_PREWIRE_SECTIONS=0` turns it off): every stuck exit came
 /// from wiring during play, and this leaves one wiring per section instead
-/// of one per span. Up to `VICTORY_METAL_PREWIRE_CAP_MB` (default 32 GiB, the user's choice;
-/// the kernel's wire limit here is 52 GiB, 17.7 GiB were wired at the last
-/// freeze); sections past it get spans as before.
+/// of one per span. Sections past the backend's prewire cap get spans as before.
 static PREWIRE: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 fn prewire_sections() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_METAL_PREWIRE_SECTIONS").as_deref() != Ok("0"))
-}
-
-fn prewire_cap() -> u64 {
-    static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| std::env::var("VICTORY_METAL_PREWIRE_CAP_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(32768) << 20)
 }
 
 /// The runtime made a physical-page section with a never-remapped view at
@@ -178,7 +173,7 @@ impl MetalBackend {
         }
         let mut chunks = self.chunks();
         for (at, len) in pending {
-            if chunks.stats.prewired_bytes.saturating_add(len) > prewire_cap() {
+            if chunks.stats.prewired_bytes.saturating_add(len) > self.prewire_cap {
                 tracing::info!(at = format_args!("{at:#x}"), mb = len >> 20, prewired_mb = chunks.stats.prewired_bytes >> 20,
                     "Metal: a persistent section view left to spans (prewire cap)");
                 continue;
@@ -516,6 +511,7 @@ pub(crate) struct MetalBackend {
     pub(crate) device: Device,
     pub(crate) queue: Queue,
     pub(crate) chunks: Mutex<Chunks>,
+    prewire_cap: u64,
     /// By title pipeline object (its address); `None`: refused, not asked again.
     compute: Mutex<HashMap<usize, Option<Arc<MetalCompute>>>>,
     /// Metal view heaps (bind point 0), by title heap object.
@@ -658,15 +654,29 @@ impl MetalBackend {
         let device = Device::first()?;
         super::metal_archive::open(&device);
         let mut chunks = Chunks::sparse(&device)?;
-        // `VICTORY_METAL_SPAN_CAP_MB` (default 6144): what span buffers over
-        // title memory may hold before new ones are refused (their draws
-        // drop). Unbounded, they wired tens of GB for the GPU and stalled
-        // the window server in the kernel (2026-11-27, whole-machine hang).
-        chunks.span_cap = std::env::var("VICTORY_METAL_SPAN_CAP_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(6144)
-            << 20;
+        // Sample before any title wrappers are wired; their caps account for them separately.
+        let recommended = device.recommended_max_working_set_size();
+        let allocated = device.current_allocated_size();
+        let read_cap = |name| std::env::var(name).ok().as_deref().and_then(parse_cap_mib);
+        let prewire_override = if prewire_sections() {
+            read_cap("VICTORY_METAL_PREWIRE_CAP_MB")
+        } else {
+            Some(0)
+        };
+        let budgets = Budgets::new(
+            recommended,
+            allocated.unwrap_or(0),
+            prewire_override,
+            read_cap("VICTORY_METAL_SPAN_CAP_MB"),
+        );
+        tracing::info!(
+            recommended_mib = ?recommended.map(|n| n >> 20),
+            startup_allocated_mib = ?allocated.map(|n| n >> 20),
+            prewire_cap_mib = budgets.prewire >> 20,
+            span_cap_mib = budgets.span >> 20,
+            "Metal: title memory wrapper budgets"
+        );
+        chunks.span_cap = budgets.span;
         chunks.alias = Some(physical_alias);
         chunks.gate = Some(wiring_gate);
         let queue = device.new_queue(64)?;
@@ -675,6 +685,7 @@ impl MetalBackend {
             device,
             queue,
             chunks: Mutex::new(chunks),
+            prewire_cap: budgets.prewire,
             compute: Mutex::new(HashMap::new()),
             heaps: Mutex::new(HashMap::new()),
             typed: Mutex::new(HashMap::new()),
@@ -1814,10 +1825,9 @@ impl MetalBackend {
                 static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                     let what = describe_fault_ops(ops);
-                    // SAFETY: a live device.
-                    let allocated = unsafe { sys::MTLDevice_currentAllocatedSize(self.device.handle()) } >> 20;
-                    // SAFETY: a live device.
-                    let recommended = unsafe { sys::MTLDevice_recommendedMaxWorkingSetSize(self.device.handle()) } >> 20;
+                    let allocated = self.device.current_allocated_size().unwrap_or(0) >> 20;
+                    let recommended =
+                        self.device.recommended_max_working_set_size().unwrap_or(0) >> 20;
                     tracing::warn!(dispatches, draws, clears, first = ?what, allocated_mb = allocated, recommended_mb = recommended, error = %e, "Metal: a submission failed on the GPU");
                 }
                 if draws + clears > 0 && !super::metal_draw::DRAWS_BROKEN.swap(true, std::sync::atomic::Ordering::Relaxed) {

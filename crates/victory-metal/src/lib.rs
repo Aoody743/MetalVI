@@ -188,6 +188,24 @@ impl Device {
         text(unsafe { sys::MTLDevice_name(self.handle()) })
     }
 
+    /// Metal's working-set recommendation in bytes, if the DLL exports the query.
+    pub fn recommended_max_working_set_size(&self) -> Option<u64> {
+        if sys::symbol(b"MTLDevice_recommendedMaxWorkingSetSize\0").is_null() {
+            return None;
+        }
+        // SAFETY: the export exists and the device is live.
+        Some(unsafe { sys::MTLDevice_recommendedMaxWorkingSetSize(self.handle()) })
+    }
+
+    /// Metal resource allocation size in bytes, if the DLL exports the query.
+    pub fn current_allocated_size(&self) -> Option<u64> {
+        if sys::symbol(b"MTLDevice_currentAllocatedSize\0").is_null() {
+            return None;
+        }
+        // SAFETY: the export exists and the device is live.
+        Some(unsafe { sys::MTLDevice_currentAllocatedSize(self.handle()) })
+    }
+
     /// Memory the caller already has, as a shared buffer without a copy
     /// (`newBufferWithBytesNoCopy`). The buffer keeps the physical pages
     /// mapped at `at` when it is made; after a remap, wrap again (T4).
