@@ -363,11 +363,27 @@ pub(crate) struct Options {
     pub(crate) inspect: super::inspect::Inspect,
 }
 
+/// `VICTORY_FRAMEPKG_RECONVERT=1`: compute pipelines are converted again
+/// from their recorded DXIL with the converter's current settings (to
+/// compare bounds-check policies, BOUNDS-1). Off by default: the package's
+/// stored conversions are used.
+fn reconvert() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_reconvert(std::env::var("VICTORY_FRAMEPKG_RECONVERT").ok().as_deref()))
+}
+
+pub(crate) fn parse_reconvert(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "1")
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Report {
     pub(crate) runs: u32,
     pub(crate) ops_run: u64,
     pub(crate) pipelines_built: u32,
+    /// Compute pipelines converted again from their DXIL instead of the
+    /// package's stored conversion (`VICTORY_FRAMEPKG_RECONVERT=1`).
+    pub(crate) reconverted: u32,
     pub(crate) pipeline_errors: Vec<String>,
     pub(crate) layout_mismatches: u32,
     pub(crate) skipped_unsupported: u64,
@@ -738,7 +754,15 @@ impl Replayer<'_> {
         let made = match def.source.as_ref() {
             None => Err("no source recorded".to_string()),
             Some(DefSource::Dxil { dxil, params, samplers, vmsc }) => {
-                let converted = vmsc.as_deref().and_then(victory_metal::msc::Converted::from_bytes);
+                // `VICTORY_FRAMEPKG_RECONVERT=1`: the stored conversion is
+                // passed over, so the converter's current settings apply (the
+                // bounds-check policy, `VICTORY_METAL_BOUNDS_CHECK` /
+                // `_ALLOW`); graphics pipelines are stored converted only.
+                let stored = if reconvert() { None } else { vmsc.as_deref() };
+                if stored.is_none() && vmsc.is_some() {
+                    self.report.reconverted += 1;
+                }
+                let converted = stored.and_then(victory_metal::msc::Converted::from_bytes);
                 let made = match converted {
                     Some(c) => self.m.device.compute_pipeline_converted(&c).map(|p| (p, c)),
                     None => self.m.device.compute_pipeline_dxil(dxil, params, samplers),

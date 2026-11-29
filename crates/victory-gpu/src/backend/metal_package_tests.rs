@@ -1357,3 +1357,13 @@ fn package_textures_go_through_stencil_twins() {
     assert_eq!(draw::read_texture(&backend, &twin.stencil.texture, &mask_def).unwrap(), mask, "the stencil twin");
     assert_eq!(draw::read_texture(&backend, &b.texture, &def).unwrap(), bytes, "and the texture itself");
 }
+
+#[test]
+fn reconvert_is_off_unless_one() {
+    use super::replay::parse_reconvert;
+    assert!(!parse_reconvert(None));
+    assert!(!parse_reconvert(Some("0")));
+    assert!(!parse_reconvert(Some("yes")));
+    assert!(parse_reconvert(Some("1")));
+    assert!(parse_reconvert(Some(" 1 ")));
+}
