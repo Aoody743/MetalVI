@@ -339,8 +339,8 @@ fn mesh_kept(pipeline: usize) -> bool {
 }
 
 /// Draws go to Metal alone, with no D3D12 host recording (stage O, O1):
-/// with `VICTORY_METAL_PREP=on` and Metal draws on, unless
-/// `VICTORY_METAL_HOST_DRAWS=1`. The independent binding layer builds them from the title's
+/// `VICTORY_METAL_HOST_DRAWS=0` with `VICTORY_METAL_PREP=on` and Metal
+/// draws on (opt-in: the 2D screens turned green without the host prepare). The independent binding layer builds them from the title's
 /// state; the host prepare (descriptor tables, host shadow copies of vertex
 /// and index buffers, resource states) and the host draw are skipped. Off
 /// by default only where the layer is off: there Metal draws still need the record step.
@@ -348,9 +348,11 @@ fn mesh_kept(pipeline: usize) -> bool {
 pub(crate) fn metal_draws_alone() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Unset: Metal alone whenever the layer is on (stage O, 11-29: runs
-        // O1/O1c drew the same picture, no slower); `1` keeps the host.
-        let on = std::env::var("VICTORY_METAL_HOST_DRAWS").as_deref() != Ok("1")
+        // Opt-in again (`0`): with Metal alone the 2D screens before 3D
+        // (intro, loading) turned all green (runs o1, o1c and every default
+        // run from 108d4b2 on); their textures depend on something the host
+        // prepare does. It also made frames no faster.
+        let on = std::env::var("VICTORY_METAL_HOST_DRAWS").as_deref() == Ok("0")
             && crate::backend::metal::prep::mode() == crate::backend::metal::prep::Mode::On;
         if on {
             tracing::warn!("VICTORY_METAL_HOST_DRAWS=0: draws go to Metal alone (no D3D12 host recording)");

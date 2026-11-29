@@ -25,7 +25,7 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 The game boots, runs its menus, loads into the 3D world and plays the opening cutscene. **The 3D scene now draws and is lit**: the G-buffer is complete (streets, people, cars), and since 2026-11-29 the light volumes draw in full, so characters, grass, trees and buildings are lit. Exposure and bloom are still wrong: night street scenes drown in glow. It is **very slow: about 0.35 fps in 3D on an M1 Max** (Series X profile, new execution timeline and preparation path, stalls included), one frame every ~3 seconds, so the audio runs ahead of the picture. **It is not playable.**
 
-Why it is still slow: the GPU does about 1.2 s of work per 3D frame (the console target is 33 ms), and it is busy only about half the time because work waits on synchronization. Switching off the old D3D12-era machinery (done, on by default) freed CPU and memory but did not change the frame time. The next step is finding which passes cost the most GPU time, with per-pass timing on recorded frames.
+Why it is still slow: the GPU does about 1.2 s of work per 3D frame (the console target is 33 ms), and it is busy only about half the time because work waits on synchronization. Switching off the old D3D12-era machinery freed CPU and memory but did not change the frame time, and it turned the 2D screens before 3D green, so it is opt-in again (`VICTORY_METAL_HOST_DRAWS=0`). The next step is finding which passes cost the most GPU time, with per-pass timing on recorded frames.
 
 > ⚠️ **Safety:** experimental Metal paths have frozen whole Macs before (GPU work that ran for seconds; once a kernel panic). Runs now go through a supervisor with a GPU-time fuse, clamped indirect arguments, loop budgets and a hang watch, and none of the recent runs froze the machine. Still, **don't run the full game on a Mac that holds work you care about.**
 
@@ -44,7 +44,7 @@ Measured on an M1 Max (64 GB, macOS 15.7.9), Series X profile.
 | Mesh pipelines over Metal's 32 KiB output limit | ✅ 24 / 24 fit (output reordering, unread components trimmed, clip distances done in the pixel shader for the last one) |
 | Execution timeline (async queues, events, completion threads) | ✅ on by default since 2026-11-29 |
 | Independent preparation path (compute + draws) | ✅ validated in game, on by default since 2026-11-29: shadow mode finds 5 differences in 57,000 draws (timing races), the picture matches, the old preparation calls drop to zero |
-| Turning off the old D3D12-era machinery | ✅ on by default: draws go to Metal alone, D3D12 host copies, descriptor mirroring and write watch are skipped (per-frame texture hashing stays for now) |
+| Turning off the old D3D12-era machinery | 🔄 works, opt-in (`VICTORY_METAL_HOST_DRAWS=0`): draws go to Metal alone, D3D12 host copies, descriptor mirroring and write watch are skipped; as a default it turned the 2D screens before 3D (intro, loading) green, so the host prepare still does something those textures need |
 | Playable | ❌ not yet |
 
 ## Architecture
@@ -104,7 +104,7 @@ flowchart LR
 | Later | Native ARM64 Wine + FEX, off Rosetta | ⏳ |
 
 Recent milestones:
-- **2026-11-29 (morning)** — the execution timeline, the independent preparation path and stage O are on by default; Metal pipelines are now built ahead of first use on worker threads (no compiling left on the game's threads at 3D entry); the stall when the game enters 3D drops from 16–17 s to ~5.5 s (now the first 3D frame's own GPU work) (rectangle pipelines translated a pixel-shader variant nobody used — 9 s — and re-specialized shared functions); the "stuck residency commit" reports were a stale hang-watch label.
+- **2026-11-29 (morning)** — the execution timeline and the independent preparation path are on by default (stage O was too, until it turned the intro and loading screens green; it is opt-in again); Metal pipelines are now built ahead of first use on worker threads (no compiling left on the game's threads at 3D entry); the stall when the game enters 3D drops from 16–17 s to ~5.5 s (now the first 3D frame's own GPU work) (rectangle pipelines translated a pixel-shader variant nobody used — 9 s — and re-specialized shared functions); the "stuck residency commit" reports were a stale hang-watch label.
 - **2026-11-29 (night)** — the independent preparation path passes in game (two of its bugs found by shadow mode and fixed: descriptors the title copies itself, and a per-remap walk that tripled frame time); first 3D frame package recorded and replayed; replaying it showed the indirect clamp cutting every light volume to a sliver — fixed, and scenes are now lit; a per-frame time split shows where the time goes.
 - **2026-11-29** — independent preparation for compute and draws merged; mirror eviction and batched residency wiring (opt-in); the hang watch publishes its phases soundly (community PR #1); the frame-package recorder records only the descriptor slots a frame uses and guards disk space — a recorded loading-screen frame replays offline, a 3D frame is next.
 - **2026-11-28** — execution timeline merged; every shader of the corpus translates; all over-limit mesh pipelines fit; stale title-memory spans eliminated; Series S multi-plane present fixed; switched to one console profile (Series X).
