@@ -304,6 +304,14 @@ pub enum Work {
 /// Something a segment keeps alive until it retires ([`Segment::keep`]).
 pub type Kept = Arc<dyn std::any::Any + Send + Sync>;
 
+/// Says what a segment's work is (its ops and programs) for a safety stop's
+/// report ([`Segment::describe`]); called only when one happens.
+pub type Describe = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// A command buffer in flight for a safety stop's report: queue, sequence,
+/// label, what its segments hold.
+type Flying = (QueueId, u64, &'static str, Vec<Describe>);
+
 /// A piece of a queue's timeline: waits, then work, then signals and
 /// bottom-of-pipe writes.
 pub struct Segment {
@@ -320,6 +328,9 @@ pub struct Segment {
     /// completed (the whole buffer's: exact when it holds one segment);
     /// also after a stop when the time was measured (a fused buffer).
     pub observe: Option<Box<dyn FnOnce(u64) + Send>>,
+    /// What the work is, for the report of a safety stop while its command
+    /// buffer is in flight (which ops and programs a hung buffer holds).
+    pub describe: Option<Describe>,
     /// Run on the encoder thread once the segment's waits are met (or on the
     /// GPU), before its command buffer's `prepare` hook (host work: before
     /// it runs): the title's deferred texture checks, whose uploads the
@@ -348,6 +359,7 @@ impl Segment {
             writes: Vec::new(),
             estimate_ns: 0,
             observe: None,
+            describe: None,
             before: None,
             keep: Vec::new(),
             forced: false,
@@ -594,6 +606,9 @@ struct Inner {
     /// its bookkeeping ([`Encoder::enqueued`]).
     #[cfg(test)]
     after_commit: Mutex<Option<AfterCommit>>,
+    /// Command buffers committed and not completed yet: (queue, sequence,
+    /// label, what their segments hold), for a safety stop's report.
+    flying: Mutex<Vec<Flying>>,
 }
 
 #[derive(Clone, Default)]
@@ -641,7 +656,7 @@ enum Msg {
 
 /// An encoded command buffer: it, whether it has GPU work, per segment its
 /// signals / CPU-signal flag / writes, the signals and tag writes it
-/// commits, and the segments' GPU-time observers.
+/// commits, the segments' GPU-time observers and their descriptions.
 type Encoded = (
     CommandBuffer,
     bool,
@@ -649,6 +664,7 @@ type Encoded = (
     Vec<(FenceId, u64)>,
     Vec<(TagId, u64)>,
     Vec<Box<dyn FnOnce(u64) + Send>>,
+    Vec<Describe>,
 );
 
 /// What the completion thread finishes for one command buffer.
@@ -690,6 +706,8 @@ impl Inner {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
+        let flying = self.describe_flying();
+        let reason = if flying.is_empty() { reason } else { format!("{reason}; in flight: {flying}") };
         *lock(&self.reason) = Some(reason.clone());
         self.release();
         (self.hooks.stop)(&reason);
@@ -700,6 +718,22 @@ impl Inner {
         if let Some(w) = lock(&self.wake).as_ref() {
             let _ = w.send(Msg::Progress);
         }
+    }
+
+    /// What each command buffer in flight holds (at most about 8 KiB of text).
+    fn describe_flying(&self) -> String {
+        let flying: Vec<Flying> =
+            lock(&self.flying).iter().map(|(q, seq, label, d)| (*q, *seq, *label, d.clone())).collect();
+        let mut out = String::new();
+        for (q, seq, label, describes) in flying {
+            if out.len() > 8192 {
+                out.push_str(" ...");
+                break;
+            }
+            let what: Vec<String> = describes.iter().map(|d| d()).collect();
+            out.push_str(&format!("[queue {q} command buffer {seq} ({label}): {}] ", if what.is_empty() { "no description".into() } else { what.join(" | ") }));
+        }
+        out.trim_end().to_string()
     }
 
     /// Sets every fence, tag and chain event to its maximum: command buffers
@@ -834,6 +868,7 @@ impl Inner {
         if let Err(reason) = ok {
             self.fault(reason);
         }
+        lock(&self.flying).retain(|f| !(f.0 == q && f.1 == flight.seq));
         // Observers learn from (and log) measured times: also after a stop,
         // so a fused command buffer and those beside it are named; and the
         // command buffer that failed itself (a GPU fault: no time, 0).
@@ -938,6 +973,7 @@ impl Timeline {
             progress_at: Mutex::new(Instant::now()),
             #[cfg(test)]
             after_commit: Mutex::new(None),
+            flying: Mutex::new(Vec::new()),
         });
         let (tx, rx) = mpsc::channel();
         *lock(&inner.wake) = Some(tx.clone());
@@ -1686,8 +1722,10 @@ impl Encoder {
             let mut tagged = Vec::new();
             let mut encoders = 0usize;
             let mut observers = Vec::new();
+            let mut describes = Vec::new();
             for mut s in segs {
                 observers.extend(s.observe.take());
+                describes.extend(s.describe.take());
                 if s.forced && !s.waits.is_empty() {
                     lock(&inner.stats).forced += 1;
                 }
@@ -1730,9 +1768,9 @@ impl Encoder {
             }
             cb.encode_signal(&qs.chain, seq);
             cb.encode_signal(&qs.done, seq);
-            Ok((cb, has_work, done, signalled, tagged, observers))
+            Ok((cb, has_work, done, signalled, tagged, observers, describes))
         })();
-        let (cb, has_work, done, signalled, tagged, observers) = match encoded {
+        let (cb, has_work, done, signalled, tagged, observers, describes) = match encoded {
             Ok(e) => e,
             Err(e) => {
                 lock(&qs.ring).fifo.give_back(token);
@@ -1781,6 +1819,7 @@ impl Encoder {
         if has_writes {
             qs.writes_out.fetch_add(1, Ordering::AcqRel);
         }
+        lock(&inner.flying).push((q, seq, label, describes));
         let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() }, keeps: keeps.clone() };
         if cfg.sync {
             cb.commit();

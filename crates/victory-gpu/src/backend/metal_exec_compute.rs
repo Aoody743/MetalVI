@@ -118,6 +118,50 @@ fn patched_top(e: &mut Encoding<'_>, top: &[u8], tables: &[(u32, DescriptorEntry
     Ok(top)
 }
 
+/// A safety stop's description of `ops` ([`Segment::describe`]).
+fn describe(ops: &[Arc<MetalOp>], extra: String) -> victory_metal::exec::Describe {
+    let ops = Sendable(ops.to_vec());
+    Arc::new(move || {
+        let ops = &ops;
+        format!("{}{extra}", describe_ops(&ops.0))
+    })
+}
+
+/// What `ops` are: kinds and programs by count (the 8 most frequent), with
+/// direct dispatches' groups and indirect dispatches' records.
+pub(crate) fn describe_ops(ops: &[Arc<MetalOp>]) -> String {
+    let mut by: std::collections::HashMap<String, (u32, u64)> = std::collections::HashMap::new();
+    for op in ops {
+        let (key, n) = match &**op {
+            MetalOp::Dispatch(c) => (format!("dispatch {}", c.pso.name), c.groups.iter().product::<u64>()),
+            MetalOp::DispatchIndirect(c) => (format!("indirect {}", c.pso.name), u64::from(c.max)),
+            MetalOp::Draw(d) => (format!("draw {}", d.pso.name), 0),
+            MetalOp::Clear(_) => ("clear".into(), 0),
+            MetalOp::Copy(_) => ("texture copy".into(), 0),
+            MetalOp::FloatRowReadback { .. } => ("readback".into(), 0),
+            MetalOp::BufferCopy { .. } => ("buffer copy".into(), 0),
+            MetalOp::Resolve(_) => ("resolve".into(), 0),
+            MetalOp::Ambient(_) => ("ambient".into(), 0),
+        };
+        let e = by.entry(key).or_default();
+        e.0 += 1;
+        e.1 = e.1.saturating_add(n);
+    }
+    let mut kinds: Vec<(String, (u32, u64))> = by.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    let parts: Vec<String> = kinds
+        .iter()
+        .take(8)
+        .map(|(k, (c, n))| match (*n, k.starts_with("indirect")) {
+            (0, _) => format!("{c}x {k}"),
+            (n, true) => format!("{c}x {k} ({n} records)"),
+            (n, false) => format!("{c}x {k} ({n} groups)"),
+        })
+        .collect();
+    let more = if kinds.len() > 8 { format!(", +{} more kinds", kinds.len() - 8) } else { String::new() };
+    format!("{} ops: {}{more}", ops.len(), parts.join(", "))
+}
+
 fn observer(ops: Vec<Arc<MetalOp>>) -> Box<dyn FnOnce(u64) + Send> {
     let ops = Sendable(ops);
     Box::new(move |ns| {
@@ -147,6 +191,7 @@ pub(crate) fn segments(ops: &[Arc<MetalOp>]) -> Vec<Segment> {
                 ENCODED[0].fetch_add(k as u64, Ordering::Relaxed);
                 let mut seg = Segment::new("title compute", Work::Compute(items)).estimate(work::reservation(chunk));
                 seg.observe = Some(observer(chunk.to_vec()));
+                seg.describe = Some(describe(chunk, String::new()));
                 out.push(seg);
                 i += k;
             }
@@ -260,6 +305,7 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
     // its in-flight reservation; logged when long, so a fuse names it).
     let mut seg = Segment::new("title indirect compute", Work::Encode { ring_bytes: tables * 24, groups, encode });
     seg.observe = Some(observer(vec![op.clone()]));
+    seg.describe = Some(describe(std::slice::from_ref(&op), format!(", records {first}..{}", first + max)));
     seg.estimate(estimate)
         .write(None, move || {
             if let Some(c) = for_report.get() {
@@ -415,7 +461,9 @@ fn writeback(m: &'static super::MetalBackend) -> Segment {
         blit.finish();
         Ok(())
     });
-    Segment::new("title writeback", Work::Encode { ring_bytes: victory_metal::exec::ring::ALIGN, groups: 0, encode })
+    let mut seg = Segment::new("title writeback", Work::Encode { ring_bytes: victory_metal::exec::ring::ALIGN, groups: 0, encode });
+    seg.describe = Some(Arc::new(|| "F44 writeback of the whitelisted UAV textures".into()));
+    seg
 }
 
 /// Ops per command buffer through [`general_segments`]
@@ -553,6 +601,7 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
                     d.report(&cb, &report_ops.0);
                 }
             });
+        seg.describe = Some(describe(&chunk, String::new()));
         seg.observe = Some(observer(chunk));
         out.push(seg);
     }

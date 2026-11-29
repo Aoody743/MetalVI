@@ -3296,6 +3296,13 @@ mod fuse {
     }
 
     pub(super) fn stop() {
+        // First the GPU stop word: indirect work in command buffers already
+        // committed then drains instead of running on after the process
+        // (`victory_metal::stop`). Not in this crate's tests, which trip the
+        // fuse on purpose while other tests in the process still translate.
+        if !cfg!(test) {
+            victory_metal::stop::raise();
+        }
         let _gate = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
         TRIPPED.store(true, Ordering::Release);
     }

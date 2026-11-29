@@ -1037,18 +1037,21 @@ fn fault_hang_detected() {
     let n2 = never.clone();
     let t = g.timeline(Config { hang_ms: 300, ..cfg(false) });
     let start = Instant::now();
-    t.submit(0, vec![Segment::new("hangs", Work::Encode {
+    let mut seg = Segment::new("hangs", Work::Encode {
         ring_bytes: 0,
         groups: 0,
         encode: Box::new(move |e| {
             e.cb.encode_wait(&n2, 1);
             Ok(())
         }),
-    })])
-    .unwrap();
+    });
+    seg.describe = Some(std::sync::Arc::new(|| "3 ops: 3x dispatch spin".into()));
+    t.submit(0, vec![seg]).unwrap();
     assert!(t.drain(SECOND).is_err());
     let why = t.stopped().unwrap();
     assert!(why.contains("did not complete within 300 ms"), "{why}");
+    // The report names what the hung command buffer holds.
+    assert!(why.contains("in flight: [queue 0 command buffer") && why.contains("(hangs): 3 ops: 3x dispatch spin]"), "{why}");
     assert!(start.elapsed() < Duration::from_secs(2));
     // Let the stuck command buffer finish.
     never.signal(1);
