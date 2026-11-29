@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use victory_metal::Buffer;
-use victory_metal::ir::{DescriptorEntry, TopLevel};
+use victory_metal::ir::{DescriptorEntry, ResourceType, TopLevel};
 use victory_metal::msc::{RootParam, StaticSampler};
 
 use super::{
@@ -361,6 +361,8 @@ pub(crate) struct Options {
     pub(crate) runs: Option<(u32, u32)>,
     /// F7: stop, step and watch ([`super::inspect`]).
     pub(crate) inspect: super::inspect::Inspect,
+    /// Pipelines translated again ([`Retranslate`]).
+    pub(crate) retranslate: Retranslate,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -397,6 +399,97 @@ pub(crate) struct Report {
     pub(crate) unplaced_title: u64,
     /// `VICTORY_FRAMEPKG_TIMING`: GPU time by pipeline (or run).
     pub(crate) gpu_times: super::inspect::GpuTimes,
+    /// `VICTORY_FRAMEPKG_RETRANSLATE`: pipelines made anew from the
+    /// console container with this build's translator.
+    pub(crate) retranslated: Vec<String>,
+}
+
+/// `VICTORY_FRAMEPKG_RETRANSLATE=<console hash>,..`: those compute
+/// pipelines (named `[compute <hash>]` in the package) are not made from the
+/// translation the package holds but translated again, with this build's
+/// translator and its switches (say `VICTORY_GROUP_BASE_2D=1`), from the
+/// console container in `VICTORY_FRAMEPKG_SHADERS` (default the F85 shader
+/// dump, `<hash>.compute.cdxil`). Their recorded top levels are carried over
+/// location by location (same kind, space and slot; constants up to the
+/// shorter size); words the new translation adds keep its template (0), and
+/// an indirect dispatch's group base place is the new translation's. Off by
+/// default.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Retranslate {
+    pub(crate) hashes: Vec<String>,
+    pub(crate) dir: PathBuf,
+}
+
+impl Retranslate {
+    pub(crate) fn from_env() -> Self {
+        let hashes = std::env::var("VICTORY_FRAMEPKG_RETRANSLATE")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        let dir = std::env::var_os("VICTORY_FRAMEPKG_SHADERS")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from(r"Z:\Users\aoody743\Documents\GTA VI\metal-backend\flash\F85\all-shaders"), PathBuf::from);
+        Self { hashes, dir }
+    }
+
+    /// The console hash of a package pipeline name (`[compute <hash>]`), if listed.
+    fn wants(&self, name: &str) -> Option<String> {
+        let h = name.strip_prefix("[compute ")?.get(..16)?.to_ascii_lowercase();
+        self.hashes.contains(&h).then_some(h)
+    }
+}
+
+/// How a retranslated pipeline's top level takes the recorded one.
+struct Remap {
+    /// The recorded pipeline's template (its own address values).
+    old_template: Vec<u8>,
+    /// (old offset, new offset, bytes) per location both layouts have.
+    moves: Vec<(u32, u32, u32)>,
+    /// Where the new translation reads its first group's number.
+    group_base_at: Option<usize>,
+}
+
+impl Remap {
+    fn new(old: &TopLevel, old_template: &[u8], new: &TopLevel, group_base_at: Option<usize>) -> Self {
+        let size = |t: &TopLevel, i: usize| -> u32 {
+            let l = &t.layout[i];
+            let end = t.layout.iter().map(|m| m.offset).filter(|&o| o > l.offset).min().unwrap_or(t.bytes.len() as u32);
+            match l.kind {
+                ResourceType::Constant => end.saturating_sub(l.offset),
+                _ => 8u32.min(end.saturating_sub(l.offset)),
+            }
+        };
+        let mut moves = Vec::new();
+        for (j, n) in new.layout.iter().enumerate() {
+            if let Some(i) = old.layout.iter().position(|o| o.kind == n.kind && o.space == n.space && o.slot == n.slot) {
+                moves.push((old.layout[i].offset, n.offset, size(old, i).min(size(new, j))));
+            }
+        }
+        Self { old_template: old_template.to_vec(), moves, group_base_at }
+    }
+
+    fn at(&self, old: u32) -> Option<u32> {
+        self.moves.iter().find(|m| m.0 == old).map(|m| m.1)
+    }
+
+    /// The new top level from the recorded one (`old`, resolved against the
+    /// old template); address slots the recording left to the pipeline
+    /// itself (`template_refs`) keep the new template's values.
+    fn top(&self, old: &[u8], new_template: &[u8], template_refs: &[u32]) -> Vec<u8> {
+        let mut out = new_template.to_vec();
+        for &(o, n, len) in &self.moves {
+            if template_refs.contains(&o) {
+                continue;
+            }
+            let (o, n, len) = (o as usize, n as usize, len as usize);
+            if o + len <= old.len() && n + len <= out.len() {
+                out[n..n + len].copy_from_slice(&old[o..o + len]);
+            }
+        }
+        out
+    }
 }
 
 /// Fake title-heap keys for the replayed heaps in `MetalBackend::heaps`.
@@ -412,6 +505,9 @@ struct Replayer<'a> {
     /// outside them name memory the package does not hold.
     placed: Vec<(u64, u64)>,
     report: Report,
+    retranslate: Retranslate,
+    /// Retranslated pipelines by package pipeline id.
+    remaps: HashMap<u32, Remap>,
 }
 
 impl Replayer<'_> {
@@ -734,7 +830,48 @@ impl Replayer<'_> {
         }
     }
 
+    /// A listed pipeline translated again ([`Retranslate`]).
+    fn retranslated(&mut self, def: &PipelineDef, hash: &str) -> Result<MetalCompute, String> {
+        let path = self.retranslate.dir.join(format!("{hash}.compute.cdxil"));
+        let bytes = crate::read_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        victory_shader::emit::set_metal_host();
+        let host = victory_shader::emit::translate(&bytes).map_err(|e| e.to_string())?;
+        let (params, samplers) = (metal::root_params(&host), metal::static_samplers(&host));
+        let (pso, mut c) = self.m.device.compute_pipeline_dxil(&host.dxil, &params, &samplers).map_err(|e| e.to_string())?;
+        self.m.bind_static_samplers(&mut c.top_level, params.len(), &samplers)?;
+        let (old, _) = TopLevel::from_layout_bytes(&def.layout).ok_or("the recorded layout does not read")?;
+        let group_base_at = host
+            .user_data
+            .iter()
+            .find(|u| u.root == victory_shader::native::RootType::Other(victory_shader::emit::USER_GROUP_BASE))
+            .and_then(|u| Some(c.top_level.constants_offset(victory_shader::emit::USER_DATA_SPACE, 0)? as usize + u.index as usize * 4));
+        let remap = Remap::new(&old, &def.template, &c.top_level, group_base_at);
+        self.report.retranslated.push(format!(
+            "{} ({}): user data {} words (group base {}), {} of {} locations carried over",
+            def.id,
+            def.name,
+            host.user_data_dwords(),
+            group_base_at.map_or_else(|| "none".to_string(), |a| format!("at {a}")),
+            remap.moves.len(),
+            c.top_level.layout.len()
+        ));
+        self.remaps.insert(def.id, remap);
+        Ok(MetalCompute { cost_ns: Default::default(), name: format!("{} (retranslated)", def.name), pso, threadgroup: c.threadgroup.map(u64::from), top_level: c.top_level })
+    }
+
     fn pipeline(&mut self, def: &PipelineDef) -> Option<Arc<MetalCompute>> {
+        if let Some(hash) = self.retranslate.wants(&def.name) {
+            return match self.retranslated(def, &hash) {
+                Ok(p) => {
+                    self.report.pipelines_built += 1;
+                    Some(Arc::new(p))
+                }
+                Err(e) => {
+                    self.report.pipeline_errors.push(format!("{} ({}) retranslated: {e}", def.id, def.name));
+                    None
+                }
+            };
+        }
         let made = match def.source.as_ref() {
             None => Err("no source recorded".to_string()),
             Some(DefSource::Dxil { dxil, params, samplers, vmsc }) => {
@@ -823,6 +960,15 @@ impl Replayer<'_> {
             self.report.skipped_memory_directory += 1;
             return None;
         }
+        if let Some(remap) = self.remaps.remove(&c.pipeline) {
+            // Retranslated: the recorded top level, carried over to the new layout.
+            let old = resolve_top(self, &c.top, &remap.old_template);
+            let template_refs: Vec<u32> = c.top.refs.iter().filter(|(_, r)| matches!(r, Ref::Template)).map(|(at, _)| *at).collect();
+            let top = remap.top(&old, &pso.top_level.bytes, &template_refs);
+            let tables = c.tables.iter().filter_map(|(at, e)| Some((remap.at(*at)?, resolve_entry(self, e)))).collect();
+            self.remaps.insert(c.pipeline, remap);
+            return Some((pso, top, tables));
+        }
         let top = resolve_top(self, &c.top, &pso.top_level.bytes);
         let tables = c.tables.iter().map(|(at, e)| (*at, resolve_entry(self, e))).collect();
         Some((pso, top, tables))
@@ -868,6 +1014,10 @@ impl Replayer<'_> {
                     None => None,
                 };
                 let (pso, top, tables) = self.compute(c, pipelines)?;
+                let group_base_at = match self.remaps.get(&c.pipeline) {
+                    Some(remap) => remap.group_base_at,
+                    None => group_base_at.map(|v| v as usize),
+                };
                 Some(MetalOp::DispatchIndirect(MetalDispatchIndirect {
                     pso,
                     heap: self.heap_buffer(c.heap),
@@ -881,7 +1031,7 @@ impl Replayer<'_> {
                     count,
                     records_va: *records_va,
                     count_va: *count_va,
-                    group_base_at: group_base_at.map(|v| v as usize),
+                    group_base_at,
                 }))
             }
             POp::BufferCopy { dst, src, bytes } => Some(MetalOp::BufferCopy { dst: *dst as usize, src: *src as usize, bytes: *bytes as usize }),
@@ -961,7 +1111,17 @@ impl Replayer<'_> {
 /// Replays `pkg` on `m`; its memory must have been placed ([`place`]).
 pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<Report, String> {
     let _pool = victory_metal::Pool::new();
-    let mut r = Replayer { m, pkg, heaps: HashMap::new(), textures: HashMap::new(), nulls: HashMap::new(), placed: pkg.ranges(), report: Report::default() };
+    let mut r = Replayer {
+        m,
+        pkg,
+        heaps: HashMap::new(),
+        textures: HashMap::new(),
+        nulls: HashMap::new(),
+        placed: pkg.ranges(),
+        report: Report::default(),
+        retranslate: opts.retranslate.clone(),
+        remaps: HashMap::new(),
+    };
     let mut pipelines: Vec<Option<Arc<MetalCompute>>> = Vec::new();
     for def in &pkg.pipelines {
         let p = r.pipeline(def);
@@ -1322,4 +1482,81 @@ pub(crate) fn dump_reference_memory(pkg: &Package, dir: &Path) -> Result<u64, St
     }
     bin.flush().map_err(|e| e.to_string())?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod retranslate_tests {
+    use super::*;
+    use victory_metal::ir::Location;
+
+    fn loc(kind: ResourceType, space: u32, slot: u32, offset: u32) -> Location {
+        Location { kind, space, slot, offset, size: 8 }
+    }
+
+    /// A recorded top level carried to a new translation's layout: the user
+    /// data constants grew by one word (a group base) and every later location
+    /// moved; constants and addresses land at their new places, the new word
+    /// and the pipeline's own (template) slots keep the new template, and
+    /// table and group-base places follow.
+    #[test]
+    fn a_recorded_top_level_follows_its_locations_into_a_longer_layout() {
+        let ud = victory_shader::emit::USER_DATA_SPACE;
+        // Old: user data 12 bytes (3 words) at 0, a table at 16, a sampler table (template) at 24.
+        let old = TopLevel::new(
+            vec![loc(ResourceType::Constant, ud, 0, 0), loc(ResourceType::Table, 0, 1, 16), loc(ResourceType::Table, 0, 2, 24)],
+            32,
+        );
+        // New: user data 16 bytes (4 words) at 0, the same table at 16, the sampler table at 24, a new UAV at 32.
+        let mut new = TopLevel::new(
+            vec![loc(ResourceType::Constant, ud, 0, 0), loc(ResourceType::Table, 0, 1, 16), loc(ResourceType::Table, 0, 2, 24), loc(ResourceType::Uav, 9, 9, 32)],
+            40,
+        );
+        new.bytes[24..32].copy_from_slice(&0x5a5a_u64.to_le_bytes());
+        let old_template = {
+            let mut t = vec![0u8; 32];
+            t[24..32].copy_from_slice(&0x1111_u64.to_le_bytes());
+            t
+        };
+        let remap = Remap::new(&old, &old_template, &new, Some(12));
+        assert_eq!(remap.moves, vec![(0, 0, 16), (16, 16, 8), (24, 24, 8)]);
+        let mut recorded = vec![0u8; 32];
+        for (i, w) in [7u32, 8, 9].iter().enumerate() {
+            recorded[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        recorded[16..24].copy_from_slice(&0xabcd_u64.to_le_bytes());
+        recorded[24..32].copy_from_slice(&0x1111_u64.to_le_bytes());
+        let top = remap.top(&recorded, &new.bytes, &[24]);
+        let word = |at: usize| u32::from_le_bytes(top[at..at + 4].try_into().unwrap());
+        assert_eq!([word(0), word(4), word(8), word(12)], [7, 8, 9, 0], "the user data, and the new word left 0");
+        assert_eq!(u64::from_le_bytes(top[16..24].try_into().unwrap()), 0xabcd, "the table address carried over");
+        assert_eq!(u64::from_le_bytes(top[24..32].try_into().unwrap()), 0x5a5a, "the pipeline's own value from the new template");
+        assert_eq!(remap.at(16), Some(16));
+        assert_eq!(remap.at(20), None);
+        assert_eq!(remap.group_base_at, Some(12));
+    }
+
+    /// Locations that moved: a longer constant block pushes the table on.
+    #[test]
+    fn moved_locations_are_found_by_kind_space_and_slot() {
+        let ud = victory_shader::emit::USER_DATA_SPACE;
+        let old = TopLevel::new(vec![loc(ResourceType::Constant, ud, 0, 0), loc(ResourceType::Table, 0, 1, 16)], 24);
+        let new = TopLevel::new(vec![loc(ResourceType::Constant, ud, 0, 0), loc(ResourceType::Table, 0, 1, 24)], 32);
+        let remap = Remap::new(&old, &[0; 24], &new, None);
+        assert_eq!(remap.moves, vec![(0, 0, 16), (16, 24, 8)]);
+        assert_eq!(remap.at(16), Some(24));
+        let mut recorded = vec![1u8; 24];
+        recorded[16..24].copy_from_slice(&0x77_u64.to_le_bytes());
+        let top = remap.top(&recorded, &new.bytes, &[]);
+        assert_eq!(&top[0..16], &[1u8; 16]);
+        assert_eq!(&top[16..24], &[0u8; 8], "the new constant bytes past the old block");
+        assert_eq!(u64::from_le_bytes(top[24..32].try_into().unwrap()), 0x77);
+    }
+
+    #[test]
+    fn retranslate_names_parse() {
+        let r = Retranslate { hashes: vec!["06bb6e728c7c99bf".into()], dir: PathBuf::new() };
+        assert_eq!(r.wants("[compute 06BB6E728C7C99BF]").as_deref(), Some("06bb6e728c7c99bf"));
+        assert_eq!(r.wants("[compute b48d48f8304e5bd3]"), None);
+        assert_eq!(r.wants("flat"), None);
+    }
 }

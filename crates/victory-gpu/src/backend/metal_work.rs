@@ -341,6 +341,8 @@ fn estimate(op: &MetalOp) -> Option<u64> {
 }
 
 pub(super) fn reservation(ops: &[Arc<MetalOp>]) -> u64 {
+    // `VICTORY_METAL_COUNT_WATCH` (diagnostic, off): loop bounds read as the command buffer is planned.
+    super::count_watch::note_encode(ops);
     if ops.is_empty() { return WINDOW_NS; }
     ops.iter().fold(0u64, |n, op| n.saturating_add(estimate(op).unwrap_or(WINDOW_NS)))
 }
@@ -353,6 +355,8 @@ const LOG_NS: u64 = 100_000_000;
 pub(super) static OVERRUNS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
+    // `VICTORY_METAL_COUNT_WATCH` (diagnostic, off): the same bounds read again.
+    super::count_watch::note_complete(ops, ns);
     if ns == 0 {
         // A command buffer that failed (a GPU fault: the timeline calls
         // its observers with no time) or measured nothing: name what it
