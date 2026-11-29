@@ -277,10 +277,14 @@ fn merge_stops_at_an_attachment_read() {
     let ops = vec![f.draw(dw, &td, false), f.draw(dw, &td, false), f.draw(ro, &td, false), f.draw(ro, &td, false)];
     assert_eq!(group_capped(&ops, 64), Group { len: 2, clears: 0, stop: Stop::DepthRead });
     assert_eq!(group_capped(&ops[2..], 64), Group { len: 2, clears: 0, stop: Stop::Other }, "read-only draws merge with each other");
+    // A rectangle clear first (never folded): each run starts from 0.
+    let zero = Fixture::clear(&f.color_at, Some(0.0), None, vec![victory_metal::clear_resolve::ClearRect { left: 0, top: 0, right: 4, bottom: 4 }]);
+    let ops: Vec<_> = std::iter::once(zero.clone()).chain(ops).collect();
     let (off, ..) = f.run(&ops, false);
     let (on, _, on_passes) = f.run(&ops, true);
+    assert_eq!(off, vec![1.0; 16]);
     assert_eq!(on, off);
-    assert_eq!(on_passes, 2, "split where depth may be read");
+    assert_eq!(on_passes, 3, "the rectangle clear, then split where depth may be read");
     // Read-only first, then a writer: fine (nothing written before is read).
     let ops = vec![f.draw(ro, &td, false), f.draw(dw, &td, false)];
     assert_eq!(group_capped(&ops, 64).len, 2);
@@ -320,10 +324,12 @@ fn merge_stops_at_an_attachment_read() {
     assert_eq!(group_capped(&ops, 64).len, 0, "other targets: another pass");
     let ops = vec![f.draw(add, &t, false), f.draw(add, &t, false), f.draw(add, &t, false), f.draw(mul, &t, false)];
     assert_eq!(group_capped(&ops, 2), Group { len: 2, clears: 0, stop: Stop::Cap });
+    let ops: Vec<_> = std::iter::once(zero).chain(ops).collect();
     let (off, ..) = f.run(&ops, false);
     let (on, _, on_passes) = f.run(&ops, true);
+    assert_eq!(off, vec![1.5; 16]);
     assert_eq!(on, off);
-    assert_eq!(on_passes, 1, "4 draws at the default cap");
+    assert_eq!(on_passes, 2, "the rectangle clear, then 4 draws in one pass at the default cap");
 }
 
 /// Which clears fold: whole-view, of an attachment of the run, one per
