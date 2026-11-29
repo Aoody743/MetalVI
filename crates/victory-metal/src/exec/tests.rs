@@ -2381,6 +2381,37 @@ fn fence_chain_all_orders_mixed_command_buffers() {
     }
 }
 
+/// P1: with serialized encoders, closures (render, compute, blit) and a
+/// signal share one command buffer with what follows; the order holds
+/// (each step reads what the one before wrote) and another queue's GPU
+/// wait for the signal lets its reader see everything before it.
+#[test]
+#[ignore = "requires Metal"]
+fn serialized_closures_and_signals_share_a_command_buffer() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let p = Passes::new(&g);
+    const ROUNDS: u64 = 10;
+    let t = g.timeline(Config { fence_chain_all: true, max_in_flight: 8, max_segments_per_cb: 16, ..cfg(false) });
+    for round in 1..=ROUNDS {
+        for i in [0, 1, 2, 5, 6] {
+            g.set(i, 0);
+        }
+        let segs = [Step::Sum, Step::RenderCopy, Step::ComputeCopy, Step::Sum, Step::BlitCopy].map(|s| encode_step(&p, &g.buf, s));
+        let mut segs: Vec<Segment> = segs.into_iter().collect();
+        segs.push(Segment::new("signal", Work::None).signal(F0, round));
+        t.submit(0, segs).unwrap();
+        t.submit(1, vec![Segment::new("reader", Work::Compute(vec![g.add(6, 5, 0)])).wait_fence(F0, round)]).unwrap();
+        assert!(t.drain(SECOND).unwrap(), "everything ran");
+        let got = [0, 1, 2, 5, 6].map(|i| g.get(i));
+        assert_eq!(got, [32768, 16384, 16384, 32768, 32768], "round {round}: p[0], p[1], p[2], p[5], p[6]");
+    }
+    let s = t.stats();
+    println!("serialized sharing: committed {:?} encoder_fences {}", s.committed, s.encoder_fences);
+    assert!(t.stopped().is_none());
+    assert_eq!(s.committed[0], ROUNDS, "one command buffer a round on queue 0");
+}
+
 /// LAT-1 measurement: GPU idle between consecutive command buffers of one
 /// queue that are all committed before the first runs (many in flight):
 /// tiny render, compute and blit command buffers, chained by the chain

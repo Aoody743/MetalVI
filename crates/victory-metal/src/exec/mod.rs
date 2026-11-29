@@ -434,10 +434,16 @@ impl Segment {
             Work::None | Work::Host(_) => 0,
         }
     }
-    /// Whether the command buffer ends after this segment: signals and
-    /// writes are due when it completes, and closures get one of their own.
-    fn ends_cb(&self) -> bool {
-        !self.signals.is_empty() || !self.writes.is_empty() || matches!(self.work, Work::Encode { .. })
+    /// Whether the command buffer ends after this segment: writes are due
+    /// when it completes. Without serialized encoders (`serial`, the
+    /// queue's fence orders every encoder, [`Config::fence_chain_all`])
+    /// signals and closures also end it; with them a signal is encoded
+    /// where the segment ends and a closure's encoders are ordered like the
+    /// rest, so both share the command buffer with what follows (P1: about
+    /// 1,200 command buffers a 3D frame did 50-100 µs of GPU work each and
+    /// waited about 0.5 ms each, 2026-11-29 M4 trace).
+    fn ends_cb(&self, serial: bool) -> bool {
+        !self.writes.is_empty() || (!serial && (!self.signals.is_empty() || matches!(self.work, Work::Encode { .. })))
     }
 }
 
@@ -1737,9 +1743,10 @@ impl Encoder {
         let mut groups = segs[0].groups();
         let mut estimate = segs[0].estimate_ns;
         let mut ring_bytes = segs[0].ring_bytes();
-        while !segs.last().expect("one").ends_cb() && segs.len() < cfg.max_segments_per_cb {
+        let serial = cfg.fence_chain && cfg.fence_chain_all;
+        while !segs.last().expect("one").ends_cb(serial) && segs.len() < cfg.max_segments_per_cb {
             let Some(next) = self.pending[q].front() else { break };
-            if matches!(next.work, Work::Host(_) | Work::Encode { .. }) {
+            if matches!(next.work, Work::Host(_)) || (!serial && matches!(next.work, Work::Encode { .. })) {
                 break;
             }
             // Later segments join only if their waits are met on the CPU.
