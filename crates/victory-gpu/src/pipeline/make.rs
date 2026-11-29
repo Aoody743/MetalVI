@@ -84,12 +84,25 @@ fn too_dear(shaders: &[Arc<Shader>]) -> bool {
 /// the queue before the passes that make the picture, and with the structure
 /// builder off there is no hit to shade.
 /// `VICTORY_RT_RESOLVE=1` makes them, as does the builder being asked for
-/// (`VICTORY_RT_BUILDER=on`; `warm --metal` then warms them too).
+/// (`VICTORY_RT_BUILDER=on`; `warm --metal` then warms them too);
+/// `VICTORY_RT_RESOLVE=0` leaves them out even then (a first run of the
+/// builder alone: a cold cache has 1,000 of them to compile).
 fn without_structures(shaders: &[Arc<Shader>]) -> bool {
     static MADE: OnceLock<bool> = OnceLock::new();
-    let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
-    let made = *MADE.get_or_init(|| on("VICTORY_RT_RESOLVE") || super::builder_asked());
+    let made = *MADE.get_or_init(|| {
+        resolve_made(std::env::var("VICTORY_RT_RESOLVE").ok().as_deref(), super::builder_asked())
+    });
     !made && named(shaders, b"CS_RaytracingResolve")
+}
+
+/// Whether the hit-shading programs are made: `VICTORY_RT_RESOLVE` (`1`
+/// yes, `0` no), else whether the builder is asked for.
+pub(crate) fn resolve_made(switch: Option<&str>, builder: bool) -> bool {
+    match switch.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => builder,
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input

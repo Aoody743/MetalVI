@@ -631,6 +631,14 @@ pub(super) fn report(cb: &victory_metal::CommandBuffer, counter: Option<victory_
                 String::new()
             };
             tracing::warn!(records, total, pipelines, "Metal: indirect arguments clamped; not a correctness sample");
+            // A clamped stage of the ray-tracing structure builder ran in
+            // part: the stages after it would build from what it never
+            // wrote. The builder stops (what is already recorded still runs).
+            // shortcut: the counter is per buffer, so any clamp in a buffer
+            // with a builder dispatch counts as the builder's.
+            if ops.iter().any(|op| matches!(&**op, MetalOp::DispatchIndirect(c) if crate::pipeline::is_builder_name(&c.pso.name))) {
+                crate::pipeline::builder_off("its indirect dispatch was clamped (VICTORY_METAL_INDIRECT_GROUPS)");
+            }
         }
         for (op_index, pipeline, trace) in traces.drain(..) {
             // SAFETY: the owning command buffer completed successfully above.

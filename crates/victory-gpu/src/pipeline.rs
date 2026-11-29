@@ -500,6 +500,18 @@ pub(crate) fn builder_dispatched(what: &str) {
     }
 }
 
+/// The host pipelines' names of the builder, once it runs (for logs that
+/// only have a name, e.g. the frame package's runs).
+#[cfg(windows)]
+static BUILDER_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether `name` is a host pipeline name of the running builder.
+#[cfg(windows)]
+pub(crate) fn is_builder_name(name: &str) -> bool {
+    let names = BUILDER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    !names.is_empty() && names.iter().any(|n| n == name)
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
@@ -525,6 +537,8 @@ pub(crate) fn builder_runs() -> bool {
         );
         return false;
     }
+    *BUILDER_NAMES.lock().unwrap_or_else(|e| e.into_inner()) =
+        b.pipelines.iter().filter_map(|p| p.host().map(|h| h.name.clone())).collect();
     tracing::info!(
         pipelines = b.pipelines.len(),
         metal,
@@ -1072,6 +1086,18 @@ mod tests {
         // Anything else stays off, reported.
         assert_eq!(sw(Some("true"), Some("1")), Err("true".to_owned()));
         assert_eq!(sw(Some("ON"), None), Err("ON".to_owned()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hit_shading_follows_the_builder_unless_asked() {
+        use super::make::resolve_made;
+        assert!(!resolve_made(None, false));
+        assert!(resolve_made(None, true));
+        assert!(resolve_made(Some("1"), false));
+        assert!(!resolve_made(Some("0"), true));
+        assert!(resolve_made(Some("yes"), true));
+        assert!(!resolve_made(Some("yes"), false));
     }
 
     #[cfg(all(windows, feature = "diagnostics"))]
