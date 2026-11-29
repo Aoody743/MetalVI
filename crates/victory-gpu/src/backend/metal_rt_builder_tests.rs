@@ -57,6 +57,8 @@ fn run_prefix_sum(backend: &MetalBackend, shader: &victory_shader::emit::HostSha
                         (RootType::Constants, 2, 0) => flag,
                         (RootType::Descriptor, 0, d) => (data_buf.gpu_address >> (32 * d)) as u32,
                         (RootType::Descriptor, 1, d) => (totals_buf.gpu_address >> (32 * d)) as u32,
+                        // The views begin on the buffers' first byte.
+                        (RootType::Other(victory_shader::emit::USER_VIEW_BIAS), _, _) => 0,
                         other => panic!("unexpected user data {other:?}"),
                     };
                     words[u.index as usize] = value;
