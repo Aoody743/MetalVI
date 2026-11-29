@@ -265,6 +265,66 @@ fn held_queue_at_pending_limit_does_not_block_producer_queue() {
     assert_eq!(t.stats().forced, 0);
 }
 
+/// RT-3 at frame 1026: one title thread submits a compute part held at a
+/// memory value, more compute work past the pending limit, and only then
+/// the graphics work that writes the value. The compute queue is held at
+/// a wait on the CPU, so the submitter is not made to wait at its limit
+/// (it would wait for itself); past the hard cap it waits again.
+#[test]
+#[ignore = "requires Metal"]
+fn submitter_is_not_blocked_by_a_queue_held_at_a_wait() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    let t = g.timeline(Config { max_pending: 4, ..cfg(false) });
+    let memory = Arc::new(AtomicU64::new(0));
+    let read = memory.clone();
+    let done = std::thread::scope(|scope| {
+        let t = &t;
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || {
+            let held = Segment::new("held", Work::None)
+                .wait_tag(0x7a9, 1, true, Arc::new(move || read.load(Ordering::Acquire) >= 1));
+            t.submit(1, vec![held]).unwrap();
+            // Past the limit (4), within the hard cap (64), in submissions
+            // of 3 as the title's are: each waits until the queue is seen
+            // held, then goes in.
+            for _ in 0..10 {
+                t.submit(1, (0..3).map(|_| Segment::new("more", Work::None)).collect()).unwrap();
+            }
+            let writer = Segment::new("writer", Work::None).write(Some((0x7a9, 1)), move || memory.store(1, Ordering::Release));
+            let _ = tx.send(t.submit(0, vec![writer]));
+        });
+        let done = rx.recv_timeout(SECOND);
+        if done.is_err() {
+            t.stop("the submitter waited for a queue held at a wait");
+        }
+        done
+    });
+    done.expect("the writer's submission was reached").unwrap();
+    assert!(t.drain(SECOND).unwrap(), "the writer released the held queue");
+    assert_eq!(t.stats().forced, 0);
+
+    // The hard cap still holds a submitter back.
+    let t = g.timeline(Config { max_pending: 1, ..cfg(false) });
+    t.submit(1, vec![Segment::new("held", Work::None).wait_tag(0x7aa, 1, true, Arc::new(|| false))]).unwrap();
+    let start = Instant::now();
+    while !t.report(SECOND).contains("admission_held=true") && start.elapsed() < SECOND {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    t.submit(1, (0..HELD_PENDING_FACTOR - 1).map(|_| Segment::new("more", Work::None)).collect()).unwrap();
+    let blocked = std::thread::scope(|scope| {
+        let t = &t;
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(t.submit(1, vec![Segment::new("past the cap", Work::None)]));
+        });
+        let blocked = rx.recv_timeout(Duration::from_millis(300)).is_err();
+        t.stop("test done");
+        blocked
+    });
+    assert!(blocked, "past the hard cap the submitter waits");
+}
+
 /// A fence signal with no bottom-of-pipe writes on its queue is encoded on
 /// the GPU; the other queue's wait for it, given after the signal was
 /// committed, is a GPU wait.

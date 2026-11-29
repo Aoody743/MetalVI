@@ -565,6 +565,27 @@ struct Inner {
 struct Pending {
     segments: usize,
     submitters: usize,
+    /// The queue's front is held at a wait on the CPU (a fence or memory
+    /// value not reached): it does not move however long a submitter is
+    /// made to wait, so [`Timeline::submit`] takes more up to
+    /// [`HELD_PENDING_FACTOR`] × [`Config::max_pending`].
+    held: bool,
+}
+
+/// How far past [`Config::max_pending`] a queue held at a wait on the CPU
+/// takes submissions. RT-3 (frames 951, 978, 1026 with the builder on): the
+/// compute queue's front waited for a value the title had not submitted the
+/// writer of yet, its one submitting thread blocked at the limit (6,298 and
+/// 6,372 segments), the graphics queue empty, nothing in flight: a
+/// deadlock. Past this the submitter waits again, and the stall watch names
+/// the queue.
+pub const HELD_PENDING_FACTOR: usize = 16;
+
+impl Pending {
+    /// Whether a submitter must wait before adding to this queue.
+    fn full(&self, max: usize) -> bool {
+        self.segments >= if self.held { max.saturating_mul(HELD_PENDING_FACTOR) } else { max }
+    }
 }
 
 enum Msg {
@@ -946,9 +967,10 @@ impl Timeline {
             let mut p = lock(&self.inner.pending);
             // A queue holding a wait must not throttle another queue that
             // can submit the work that satisfies it.
-            if p[queue].segments >= self.inner.cfg.max_pending && !self.inner.is_stopped() {
+            let max = self.inner.cfg.max_pending;
+            if p[queue].full(max) && !self.inner.is_stopped() {
                 p[queue].submitters += 1;
-                while p[queue].segments >= self.inner.cfg.max_pending && !self.inner.is_stopped() {
+                while p[queue].full(max) && !self.inner.is_stopped() {
                     p = self.inner.pending_changed.wait(p).unwrap_or_else(|e| e.into_inner());
                 }
                 p[queue].submitters -= 1;
@@ -1233,8 +1255,8 @@ impl Encoder {
             let (n, ns) = *lock(&qs.in_flight);
             let oldest = lock(&qs.committed_at).front().map(|t| t.elapsed().as_millis());
             let mut line = format!(
-                "queue {q}: pending={} admission_segments={} blocked_submitters={} in_flight={n} ({} ms est) oldest_ms={oldest:?}",
-                pending.len(), admission[q].segments, admission[q].submitters, ns / 1_000_000
+                "queue {q}: pending={} admission_segments={} blocked_submitters={} admission_held={} in_flight={n} ({} ms est) oldest_ms={oldest:?}",
+                pending.len(), admission[q].segments, admission[q].submitters, admission[q].held, ns / 1_000_000
             );
             if let Some(s) = pending.front() {
                 let kind = match &s.work {
@@ -1305,8 +1327,11 @@ impl Encoder {
 
     /// The queue's front is blocked for `cause`.
     fn block(&mut self, q: QueueId, cause: Blocked) {
-        let mut st = lock(&self.inner.stats);
-        self.blocked[q].block(cause, Instant::now(), &mut st.blocked);
+        {
+            let mut st = lock(&self.inner.stats);
+            self.blocked[q].block(cause, Instant::now(), &mut st.blocked);
+        }
+        self.set_held(q, cause == Blocked::Held);
     }
 
     /// The queue moved or emptied: its blocked stretch ends.
@@ -1314,6 +1339,17 @@ impl Encoder {
         if self.blocked[q].is_open() {
             let mut st = lock(&self.inner.stats);
             self.blocked[q].end(Instant::now(), &mut st.blocked);
+        }
+        self.set_held(q, false);
+    }
+
+    /// Tells submitters whether queue `q` is held at a wait on the CPU
+    /// ([`Pending::held`]); a submitter waiting at the limit looks again.
+    fn set_held(&mut self, q: QueueId, held: bool) {
+        let mut p = lock(&self.inner.pending);
+        if p[q].held != held {
+            p[q].held = held;
+            self.inner.pending_changed.notify_all();
         }
     }
 

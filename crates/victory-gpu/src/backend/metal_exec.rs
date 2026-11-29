@@ -108,9 +108,7 @@ fn timeline() -> Option<&'static Timeline> {
                     }
                 }),
             };
-            // One segment per command buffer: segments are already cut where
-            // the old path cuts command buffers.
-            cfg.max_segments_per_cb = 1;
+            cfg.max_segments_per_cb = segments_per_cb();
             match Timeline::new(m.device.clone(), cfg, hooks) {
                 Ok(t) => {
                     for q in 0..2 {
@@ -221,6 +219,27 @@ pub(crate) fn queue_of(kind: u32) -> QueueId {
 struct Owned<T>(T);
 // SAFETY: see above; each value is touched by one thread at a time.
 unsafe impl<T> Send for Owned<T> {}
+
+/// Segments a timeline command buffer may take (`VICTORY_METAL_EXEC_SEGMENTS`,
+/// default 1: segments are cut where the old path cuts command buffers).
+/// More: compute segments in a row on one queue share a command buffer,
+/// each its own encoder ordered by the queue's fence (~25 µs on the GPU)
+/// instead of a command buffer each (~300 µs of commit, event wait and
+/// completion, LAT-1: 1,400–3,500 command buffers a 3D frame). A segment
+/// with signals or bottom-of-pipe writes still ends its command buffer
+/// (they are due at its completion), closures (`Work::Encode`, draws) and
+/// host work keep their own, a later segment joins only if its waits are
+/// met, and the GPU-time estimate and group budgets still cut.
+fn segments_per_cb() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_METAL_EXEC_SEGMENTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map_or(1, |n| n.min(256))
+    })
+}
 
 /// `ExecuteCommandLists` on the timeline (see the module comment), on
 /// title queue `queue` (its address, for the frame split's counts).
