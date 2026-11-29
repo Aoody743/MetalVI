@@ -424,10 +424,128 @@ fn measure_vmsc_dir(dir: &Path) -> (usize, u64) {
     (count, bytes)
 }
 
+/// Whether `name` is a compute conversion as `make_compute` reads it:
+/// `<32 hex>.vmsc` (graphics stages carry `.<Stage>` before `.vmsc`).
+pub fn is_compute_vmsc(name: &str) -> bool {
+    name.strip_suffix(".vmsc").is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// One archive file of [`archive_compute`].
+#[derive(Debug, Default)]
+pub struct ArchiveChunk {
+    pub path: PathBuf,
+    pub pipelines: usize,
+    pub added: u64,
+    pub failed: u64,
+    /// Already there from an earlier pass (not made again).
+    pub kept: bool,
+    pub bytes: u64,
+    pub error: Option<String>,
+}
+
+/// Offline compute pipeline archives (M4: in the A1 run of 2026-11-29 the
+/// game spent 208 s making 601 compute pipelines, 346 ms each on average,
+/// and its threads waited 17.7 s for them). Every compute conversion in
+/// `metal_cache` (`<hash>.vmsc`) is made into a Metal pipeline exactly as
+/// `make_compute` makes it (`compute_pipeline_converted`), through a binary
+/// archive; every `chunk` pipelines the archive is saved as
+/// `<out>/compute-NNN.metalar` and a new one started. Compute only: in game
+/// runs saves failed on render pipelines ("missing 'vertex' stage"), and one
+/// bad pipeline then costs one chunk, not all. A chunk file already there is
+/// kept (an interrupted pass resumes). The game looks in all of them with
+/// `VICTORY_METAL_ARCHIVE_READONLY=1 VICTORY_METAL_ARCHIVE=<a>;<b>;...`.
+/// `only`: just these file names (`VICTORY_METAL_USED_VMSC` lists of runs).
+pub fn archive_compute(
+    metal_cache: &Path,
+    out: &Path,
+    jobs: usize,
+    chunk: usize,
+    only: Option<&HashSet<String>>,
+) -> anyhow::Result<Vec<ArchiveChunk>> {
+    use std::sync::Arc;
+    use victory_metal::archive::{self, PipelineArchive};
+    anyhow::ensure!(!archive::read_only(), "VICTORY_METAL_ARCHIVE_READONLY=1 is set: nothing would be added");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(metal_cache)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| is_compute_vmsc(n) && only.is_none_or(|o| o.contains(n)))
+        })
+        .collect();
+    files.sort();
+    std::fs::create_dir_all(out)?;
+    let device = victory_metal::Device::first().map_err(|e| anyhow::anyhow!("{}", e.0))?;
+    let chunk = chunk.max(1);
+    let jobs = jobs.max(1);
+    let mut report = Vec::new();
+    for (i, part) in files.chunks(chunk).enumerate() {
+        let path = out.join(format!("compute-{i:03}.metalar"));
+        let mut c = ArchiveChunk { path: path.clone(), pipelines: part.len(), ..Default::default() };
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            c.kept = true;
+            c.bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            report.push(c);
+            continue;
+        }
+        let (a, _) = PipelineArchive::open(&device, &path).map_err(|e| anyhow::anyhow!("{}", e.0))?;
+        let a = Arc::new(a);
+        archive::install(Some(a.clone()));
+        let next = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..jobs.min(part.len()) {
+                s.spawn(|| {
+                    let _pool = Pool::new();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(file) = part.get(k) else { break };
+                        let made = crate::read_file(file)
+                            .ok()
+                            .and_then(|b| Converted::from_bytes(&b))
+                            .map(|conv| device.compute_pipeline_converted(&conv).is_ok());
+                        if made != Some(true) {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        archive::install(None);
+        let stats = a.stats();
+        c.added = stats.misses + stats.hits;
+        c.failed = failed.load(Ordering::Relaxed) as u64;
+        match a.save() {
+            Ok(bytes) => c.bytes = bytes,
+            Err(e) => c.error = Some(e.0),
+        }
+        println!(
+            "archive {} : {} pipelines, {} made, {} failed, {} bytes{}",
+            path.display(),
+            c.pipelines,
+            c.added,
+            c.failed,
+            c.bytes,
+            c.error.as_deref().map(|e| format!(", save failed: {e}")).unwrap_or_default()
+        );
+        report.push(c);
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn compute_vmsc_names() {
+        assert!(is_compute_vmsc("00011c310d90783f130360fd1da26130.vmsc"));
+        assert!(!is_compute_vmsc("0000cbf50c4b4ea5c81bcea73db08626.Fragment.vmsc"));
+        assert!(!is_compute_vmsc("00011c310d90783f130360fd1da26130.tmp12.vmsc"));
+        assert!(!is_compute_vmsc("abc.vmsc"));
+    }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 

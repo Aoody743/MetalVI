@@ -2713,6 +2713,7 @@ impl MetalBackend {
         {
             match self.device.compute_pipeline_converted(&converted) {
                 Ok(pso) => {
+                    note_used_vmsc(path);
                     self.bind_static_samplers(&mut converted.top_level, params.len(), &samplers)?;
                     return Ok(MetalCompute { cost_ns: Default::default(), name: p.name.clone(), pso, threadgroup: converted.threadgroup.map(u64::from), top_level: converted.top_level });
                 }
@@ -2725,12 +2726,31 @@ impl MetalBackend {
             if std::fs::write(&tmp, converted.to_bytes()).is_ok() {
                 let _ = std::fs::rename(&tmp, path);
             }
+            note_used_vmsc(path);
         }
         self.bind_static_samplers(&mut converted.top_level, params.len(), &samplers)?;
         Ok(MetalCompute { cost_ns: Default::default(), name: p.name.clone(), pso, threadgroup: converted.threadgroup.map(u64::from), top_level: converted.top_level })
     }
 }
 
+
+/// `VICTORY_METAL_USED_VMSC=<file>`: the cache file name of every compute
+/// pipeline the run made, one line each (appended). The offline archive
+/// build (`victory-warm-metal --archive <dir> --only <file>`) makes just
+/// those: about 0.5 MB of archive a pipeline, too much for all 10,755.
+fn note_used_vmsc(path: &std::path::Path) {
+    static FILE: OnceLock<Option<std::sync::Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| {
+        let to = std::env::var_os("VICTORY_METAL_USED_VMSC").filter(|v| !v.is_empty())?;
+        std::fs::OpenOptions::new().create(true).append(true).open(to).ok().map(std::sync::Mutex::new)
+    }) else {
+        return;
+    };
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        use std::io::Write;
+        let _ = writeln!(file.lock().unwrap_or_else(|e| e.into_inner()), "{name}");
+    }
+}
 
 /// Compute shaders whose Metal translation Metal Shader Converter 4.0.3
 /// crashes on (a bus error in its own optimizer, `InstCombinerImpl::
