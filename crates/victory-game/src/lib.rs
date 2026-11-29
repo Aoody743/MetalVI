@@ -50,3 +50,28 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
         .iter()
         .find(|b| b.blake3.eq_ignore_ascii_case(blake3_hex))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_known_build_by_hash() {
+        let known = KNOWN_BUILDS[0];
+        let found = identify(known.blake3).unwrap();
+        assert_eq!(found.label, known.label);
+        // The lookup is case-insensitive, so an uppercase hex matches too.
+        let upper = identify(&known.blake3.to_uppercase()).unwrap();
+        assert_eq!(upper.label, known.label);
+    }
+
+    #[test]
+    fn unknown_hash_does_not_match() {
+        assert!(identify("").is_none());
+        assert!(identify("b99f").is_none());
+        assert!(
+            identify("0000000000000000000000000000000000000000000000000000000000000000")
+                .is_none()
+        );
+    }
+}

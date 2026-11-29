@@ -1,3 +1,20 @@
 #!/bin/sh
 # Enforces the asset policy on every commit. Install with: cargo xtask install-hooks
-exec cargo xtask policy --staged
+# Rules: docs/asset-policy.md. To skip this hook for a single commit:
+#   git commit --no-verify
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-commit: cargo is not on PATH; this hook enforces the asset policy." >&2
+    echo "pre-commit: source your Rust environment (rustup), or bypass once with: git commit --no-verify" >&2
+    exit 127
+fi
+
+cargo --locked xtask policy --staged
+status=$?
+
+if [ "$status" -ne 0 ]; then
+    echo "pre-commit: asset-policy check failed; review the violations above and docs/asset-policy.md." >&2
+    echo "pre-commit: bypass this hook for one commit with: git commit --no-verify" >&2
+fi
+
+exit "$status"

@@ -44,7 +44,8 @@
 //!   synchronous path produces).
 //! * In-flight budget per queue: command buffers and estimated GPU time. When
 //!   full, the encoder thread moves on to other queues; game threads are
-//!   blocked only by a backlog of [`Config::max_pending`] segments.
+//!   blocked only by a backlog of [`Config::max_pending`] segments on
+//!   the queue they are submitting to.
 //! * The completion thread stops all new commits on: a GPU error, measured
 //!   GPU time over [`Config::fuse_ns`], no completion within
 //!   [`Config::hang_ms`], or its own exit. A command buffer already running
@@ -100,6 +101,10 @@ pub type FenceId = u64;
 /// A memory location waited on and written at the bottom of the pipe.
 pub type TagId = u64;
 
+/// How often the encoder thread looks again at a segment held at a wait on
+/// the CPU when nothing else wakes it.
+const HELD_POLL: Duration = Duration::from_millis(2);
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -141,7 +146,7 @@ pub struct Config {
     pub encoder_stall_ms: u64,
     /// Ring bytes per queue.
     pub ring_bytes: usize,
-    /// Segments game threads may queue ahead of the encoder.
+    /// Segments game threads may queue ahead of the encoder, per queue.
     pub max_pending: usize,
     /// Segments per command buffer.
     pub max_segments_per_cb: usize,
@@ -158,6 +163,11 @@ pub struct Config {
     /// (`VICTORY_METAL_EVENT_CHAIN=1`: always the event).
     pub fence_chain: bool,
     pub faults: Faults,
+    /// A segment held at a wait on the CPU this long runs as at a forced
+    /// point (a present), with the wait not met, and [`Hooks::held_forced`]
+    /// says so. `VICTORY_METAL_HELD_FORCE_MS` is an opt-in diagnostic;
+    /// the default (0) preserves the wait.
+    pub held_force_ms: u64,
 }
 
 impl Default for Config {
@@ -181,6 +191,7 @@ impl Default for Config {
             barriers: BarrierPolicy::Title,
             fence_chain: true,
             faults: Faults::default(),
+            held_force_ms: 0,
         }
     }
 }
@@ -204,6 +215,7 @@ impl Config {
             max_cb_ns: env_u64("VICTORY_METAL_CB_MAX_MS", 50).max(1) * 1_000_000,
             hang_ms: env_u64("VICTORY_METAL_HANG_MS", 2000).max(1),
             encoder_stall_ms: env_u64("VICTORY_METAL_ENCODER_STALL_MS", 60_000).max(1),
+            held_force_ms: env_u64("VICTORY_METAL_HELD_FORCE_MS", d.held_force_ms),
             max_segments_per_cb: if per_cb == 0 { usize::MAX } else { per_cb as usize },
             ..d
         }
@@ -226,6 +238,9 @@ pub struct Hooks {
     /// timestamps (ns, GPU clock; 0 if unknown). On the completion thread;
     /// must be cheap (the frame split's GPU-busy accounting).
     pub completed: Box<dyn Fn(QueueId, u64, u64) + Send + Sync>,
+    /// A segment held at a wait on the CPU for [`Config::held_force_ms`] was
+    /// run with the wait not met: what it waited for.
+    pub held_forced: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -236,6 +251,7 @@ impl Default for Hooks {
             fence_reached: Box::new(|_, _| {}),
             prepare: Box::new(|| true),
             completed: Box::new(|_, _, _| {}),
+            held_forced: Box::new(|_| {}),
         }
     }
 }
@@ -285,10 +301,23 @@ pub enum Work {
     Host(Box<dyn FnOnce() -> bool + Send>),
 }
 
+/// Something a segment keeps alive until it retires ([`Segment::keep`]).
+pub type Kept = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Says what a segment's work is (its ops and programs) for a safety stop's
+/// report ([`Segment::describe`]); called only when one happens.
+pub type Describe = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// A command buffer in flight for a safety stop's report: queue, sequence,
+/// label, what its segments hold.
+type Flying = (QueueId, u64, &'static str, Vec<Describe>);
+
 /// A piece of a queue's timeline: waits, then work, then signals and
 /// bottom-of-pipe writes.
 pub struct Segment {
     pub label: &'static str,
+    /// Logical title queue, when supplied by the backend for diagnostics.
+    pub source_queue: Option<usize>,
     pub waits: Vec<Wait>,
     pub work: Work,
     pub signals: Vec<(FenceId, u64)>,
@@ -299,18 +328,43 @@ pub struct Segment {
     /// completed (the whole buffer's: exact when it holds one segment);
     /// also after a stop when the time was measured (a fused buffer).
     pub observe: Option<Box<dyn FnOnce(u64) + Send>>,
+    /// What the work is, for the report of a safety stop while its command
+    /// buffer is in flight (which ops and programs a hung buffer holds).
+    pub describe: Option<Describe>,
     /// Run on the encoder thread once the segment's waits are met (or on the
     /// GPU), before its command buffer's `prepare` hook (host work: before
     /// it runs): the title's deferred texture checks, whose uploads the
     /// hook then flushes.
     pub before: Option<Box<dyn FnOnce() + Send>>,
+    /// Owned until the segment retires: dropped once it is done with
+    /// (completed and its signals given, host work run) or never will be
+    /// (refused, discarded, failed). A committed segment's are shared by its
+    /// command buffer's completion and the encoder's bookkeeping after the
+    /// commit, and dropped by whichever finishes last, with no timeline lock
+    /// held: what they keep (the title's fence its signals and waits name)
+    /// outlives every use of its id here.
+    keep: Vec<Kept>,
     forced: bool,
     held_counted: bool,
 }
 
 impl Segment {
     pub fn new(label: &'static str, work: Work) -> Self {
-        Self { label, waits: Vec::new(), work, signals: Vec::new(), writes: Vec::new(), estimate_ns: 0, observe: None, before: None, forced: false, held_counted: false }
+        Self {
+            label,
+            source_queue: None,
+            waits: Vec::new(),
+            work,
+            signals: Vec::new(),
+            writes: Vec::new(),
+            estimate_ns: 0,
+            observe: None,
+            describe: None,
+            before: None,
+            keep: Vec::new(),
+            forced: false,
+            held_counted: false,
+        }
     }
     pub fn wait_fence(mut self, fence: FenceId, value: u64) -> Self {
         self.waits.push(Wait::Fence { fence, value });
@@ -330,6 +384,13 @@ impl Segment {
     }
     pub fn estimate(mut self, ns: u64) -> Self {
         self.estimate_ns = ns;
+        self
+    }
+    /// Keeps `owned` until the segment retires (see the field). Its drop
+    /// may run on the caller's thread, the encoder thread or a completion
+    /// thread, and may call [`Timeline::forget_fence`].
+    pub fn keep(mut self, owned: impl std::any::Any + Send + Sync) -> Self {
+        self.keep.push(Arc::new(owned));
         self
     }
 
@@ -528,7 +589,7 @@ struct Inner {
     fences: Mutex<HashMap<FenceId, FenceState>>,
     tags: Mutex<HashMap<TagId, TagState>>,
     stats: Mutex<Stats>,
-    pending: Mutex<usize>,
+    pending: Mutex<Vec<Pending>>,
     pending_changed: Condvar,
     shutting_down: AtomicBool,
     /// Wakes the encoder thread (after a stop, so waiters are answered).
@@ -541,7 +602,44 @@ struct Inner {
     /// The last time anything moved: work started or committed, a
     /// completion, host work finished ([`Config::encoder_stall_ms`]).
     progress_at: Mutex<Instant>,
+    /// Tests: run on the encoder thread between an asynchronous commit and
+    /// its bookkeeping ([`Encoder::enqueued`]).
+    #[cfg(test)]
+    after_commit: Mutex<Option<AfterCommit>>,
+    /// Command buffers committed and not completed yet: (queue, sequence,
+    /// label, what their segments hold), for a safety stop's report.
+    flying: Mutex<Vec<Flying>>,
 }
+
+#[derive(Clone, Default)]
+struct Pending {
+    segments: usize,
+    submitters: usize,
+    /// The queue's front is held at a wait on the CPU (a fence or memory
+    /// value not reached): it does not move however long a submitter is
+    /// made to wait, so [`Timeline::submit`] takes more up to
+    /// [`HELD_PENDING_FACTOR`] × [`Config::max_pending`].
+    held: bool,
+}
+
+/// How far past [`Config::max_pending`] a queue held at a wait on the CPU
+/// takes submissions. RT-3 (frames 951, 978, 1026 with the builder on): the
+/// compute queue's front waited for a value the title had not submitted the
+/// writer of yet, its one submitting thread blocked at the limit (6,298 and
+/// 6,372 segments), the graphics queue empty, nothing in flight: a
+/// deadlock. Past this the submitter waits again, and the stall watch names
+/// the queue.
+pub const HELD_PENDING_FACTOR: usize = 16;
+
+impl Pending {
+    /// Whether a submitter must wait before adding to this queue.
+    fn full(&self, max: usize) -> bool {
+        self.segments >= if self.held { max.saturating_mul(HELD_PENDING_FACTOR) } else { max }
+    }
+}
+
+#[cfg(test)]
+type AfterCommit = Box<dyn Fn(&Inner, QueueId) + Send + Sync>;
 
 enum Msg {
     Submit(QueueId, Vec<Segment>),
@@ -551,12 +649,14 @@ enum Msg {
     Quiesce(mpsc::Sender<Result<()>>),
     /// Answer once everything submitted has completed.
     Drain(mpsc::Sender<Result<bool>>),
+    /// Answer with what each queue's front waits for ([`Timeline::report`]).
+    Report(mpsc::Sender<String>),
     Shutdown,
 }
 
 /// An encoded command buffer: it, whether it has GPU work, per segment its
 /// signals / CPU-signal flag / writes, the signals and tag writes it
-/// commits, and the segments' GPU-time observers.
+/// commits, the segments' GPU-time observers and their descriptions.
 type Encoded = (
     CommandBuffer,
     bool,
@@ -564,6 +664,7 @@ type Encoded = (
     Vec<(FenceId, u64)>,
     Vec<(TagId, u64)>,
     Vec<Box<dyn FnOnce(u64) + Send>>,
+    Vec<Describe>,
 );
 
 /// What the completion thread finishes for one command buffer.
@@ -582,6 +683,9 @@ struct Flight {
     ring: ring::Token,
     /// When it was committed (`VICTORY_METAL_CB_TRACE`).
     committed: Instant,
+    /// Its segments' kept objects (the encoder holds them too until its
+    /// bookkeeping after the commit is done).
+    keeps: Vec<Kept>,
 }
 
 /// `VICTORY_METAL_CB_TRACE=1`: one stderr line per completed command
@@ -602,13 +706,34 @@ impl Inner {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
+        let flying = self.describe_flying();
+        let reason = if flying.is_empty() { reason } else { format!("{reason}; in flight: {flying}") };
         *lock(&self.reason) = Some(reason.clone());
         self.release();
         (self.hooks.stop)(&reason);
-        self.pending_changed.notify_all();
+        {
+            let _pending = lock(&self.pending);
+            self.pending_changed.notify_all();
+        }
         if let Some(w) = lock(&self.wake).as_ref() {
             let _ = w.send(Msg::Progress);
         }
+    }
+
+    /// What each command buffer in flight holds (at most about 8 KiB of text).
+    fn describe_flying(&self) -> String {
+        let flying: Vec<Flying> =
+            lock(&self.flying).iter().map(|(q, seq, label, d)| (*q, *seq, *label, d.clone())).collect();
+        let mut out = String::new();
+        for (q, seq, label, describes) in flying {
+            if out.len() > 8192 {
+                out.push_str(" ...");
+                break;
+            }
+            let what: Vec<String> = describes.iter().map(|d| d()).collect();
+            out.push_str(&format!("[queue {q} command buffer {seq} ({label}): {}] ", if what.is_empty() { "no description".into() } else { what.join(" | ") }));
+        }
+        out.trim_end().to_string()
     }
 
     /// Sets every fence, tag and chain event to its maximum: command buffers
@@ -665,6 +790,12 @@ impl Inner {
         Ok((event, 0))
     }
 
+    fn forget_fence(&self, fence: FenceId) {
+        let gone = lock(&self.fences).remove(&fence);
+        // Its event (and what holds it) goes outside the lock.
+        drop(gone);
+    }
+
     fn tag(&self, tag: TagId) -> Result<(SharedEvent, u64, bool)> {
         let mut tags = lock(&self.tags);
         if let Some(t) = tags.get(&tag) {
@@ -675,9 +806,9 @@ impl Inner {
         Ok((event, 0, true))
     }
 
-    fn pending_done(&self, n: usize) {
+    fn pending_done(&self, queue: QueueId, n: usize) {
         let mut p = lock(&self.pending);
-        *p = p.saturating_sub(n);
+        p[queue].segments = p[queue].segments.saturating_sub(n);
         self.pending_changed.notify_all();
     }
 
@@ -737,6 +868,7 @@ impl Inner {
         if let Err(reason) = ok {
             self.fault(reason);
         }
+        lock(&self.flying).retain(|f| !(f.0 == q && f.1 == flight.seq));
         // Observers learn from (and log) measured times: also after a stop,
         // so a fused command buffer and those beside it are named; and the
         // command buffer that failed itself (a GPU fault: no time, 0).
@@ -770,6 +902,12 @@ impl Inner {
         if flight.has_writes {
             qs.writes_out.fetch_sub(1, Ordering::AcqRel);
         }
+        // After its signals were given (or skipped by a stop), with no lock
+        // held: dropping the last reference may destroy a title fence, which
+        // forgets its state here ([`Timeline::forget_fence`]). Before the
+        // budget is given back, so a queue with nothing in flight holds
+        // nothing of this command buffer's.
+        drop(flight.keeps);
         lock(&qs.committed_at).pop_front();
         *lock(&qs.done_at) = Instant::now();
         self.progressed();
@@ -826,13 +964,16 @@ impl Timeline {
             fences: Mutex::new(HashMap::new()),
             tags: Mutex::new(HashMap::new()),
             stats: Mutex::new(stats),
-            pending: Mutex::new(0),
+            pending: Mutex::new(vec![Pending::default(); n]),
             pending_changed: Condvar::new(),
             shutting_down: AtomicBool::new(false),
             wake: Mutex::new(None),
             commits: Mutex::new((0, vec![0; n])),
             commits_changed: Condvar::new(),
             progress_at: Mutex::new(Instant::now()),
+            #[cfg(test)]
+            after_commit: Mutex::new(None),
+            flying: Mutex::new(Vec::new()),
         });
         let (tx, rx) = mpsc::channel();
         *lock(&inner.wake) = Some(tx.clone());
@@ -898,12 +1039,16 @@ impl Timeline {
     }
 
     fn send(&self, msg: Msg) -> Result<()> {
-        lock(&self.tx).send(msg).map_err(|_| Error("encoder thread gone".into()))
+        let sent = lock(&self.tx).send(msg);
+        // A message not delivered (segments, and what they keep) is dropped
+        // here, after the lock.
+        sent.map_err(|_| Error("encoder thread gone".into()))
     }
 
     /// Hands a queue's segments to the encoder thread. Returns at once,
-    /// unless more than [`Config::max_pending`] segments wait, or in sync
-    /// mode, where it returns once nothing more can be encoded.
+    /// unless the destination queue has at least [`Config::max_pending`]
+    /// segments waiting, or in sync mode, where it returns once nothing
+    /// more can be encoded.
     pub fn submit(&self, queue: QueueId, segments: Vec<Segment>) -> Result<()> {
         if let Some(r) = self.stopped() {
             return Err(Error(format!("submission stopped: {r}")));
@@ -911,14 +1056,28 @@ impl Timeline {
         if queue >= self.inner.queues.len() {
             return Err(Error(format!("no queue {queue}")));
         }
+        let n = segments.len();
         {
             let mut p = lock(&self.inner.pending);
-            while *p >= self.inner.cfg.max_pending && !self.inner.is_stopped() {
-                p = self.inner.pending_changed.wait(p).unwrap_or_else(|e| e.into_inner());
+            // A queue holding a wait must not throttle another queue that
+            // can submit the work that satisfies it.
+            let max = self.inner.cfg.max_pending;
+            if p[queue].full(max) && !self.inner.is_stopped() {
+                p[queue].submitters += 1;
+                while p[queue].full(max) && !self.inner.is_stopped() {
+                    p = self.inner.pending_changed.wait(p).unwrap_or_else(|e| e.into_inner());
+                }
+                p[queue].submitters -= 1;
             }
-            *p += segments.len();
+            if self.inner.is_stopped() {
+                return Err(Error("submission stopped".into()));
+            }
+            p[queue].segments += n;
         }
-        self.send(Msg::Submit(queue, segments))?;
+        if let Err(e) = self.send(Msg::Submit(queue, segments)) {
+            self.inner.pending_done(queue, n);
+            return Err(e);
+        }
         if self.inner.cfg.sync {
             let (tx, rx) = mpsc::channel();
             self.send(Msg::Quiesce(tx))?;
@@ -942,6 +1101,25 @@ impl Timeline {
     /// The fence's completed value (0 if never signalled).
     pub fn fence_value(&self, fence: FenceId) -> u64 {
         lock(&self.inner.fences).get(&fence).map_or(0, |f| f.event.signaled_value())
+    }
+
+    /// Forgets a fence's state (its event and the values signalled and
+    /// enqueued), so a fence given the same id later starts fresh. Command
+    /// buffers already encoded keep the event they use.
+    ///
+    /// Caller contract: call it only once the fence is destroyed and no
+    /// segment that names `fence` is pending, in flight or in the encoder's
+    /// bookkeeping. The owner meets it by keeping the fence alive with
+    /// [`Segment::keep`] on every segment that names it, and calling this
+    /// from the fence's destruction. Forgetting earlier loses state those
+    /// segments rely on: a wait for a signal already committed would wait for
+    /// a new event nothing signals. Not checked here.
+    ///
+    /// Takes the fence map's lock and nothing else. Kept objects are dropped
+    /// only where no timeline lock is held, so a kept object's drop may call
+    /// this.
+    pub fn forget_fence(&self, fence: FenceId) {
+        self.inner.forget_fence(fence);
     }
 
     /// Runs what queues hold at waits that are not met (a present: a wait is
@@ -990,6 +1168,38 @@ impl Timeline {
     /// event committed work may wait on.
     pub fn stop(&self, reason: &str) {
         self.inner.fault(format!("stopped: {reason}"));
+    }
+
+    /// How long the timeline has made no progress (nothing started,
+    /// committed or completed), and whether it holds work (segments pending
+    /// or command buffers in flight).
+    pub fn stall(&self) -> (Duration, bool) {
+        let pending = lock(&self.inner.pending).iter().any(|p| p.segments > 0);
+        let busy = pending || self.inner.queues.iter().any(|q| lock(&q.in_flight).0 > 0);
+        (lock(&self.inner.progress_at).elapsed(), busy)
+    }
+
+    /// What each queue's next segment waits for, asked of the encoder
+    /// thread; if it does not answer within `timeout` (busy encoding, in a
+    /// prepare hook or in host work), says so with what is in flight.
+    pub fn report(&self, timeout: Duration) -> String {
+        let (tx, rx) = mpsc::channel();
+        if self.send(Msg::Report(tx)).is_ok()
+            && let Ok(r) = rx.recv_timeout(timeout)
+        {
+            return r;
+        }
+        let flights: Vec<String> = self
+            .inner
+            .queues
+            .iter()
+            .enumerate()
+            .map(|(q, qs)| {
+                let oldest = lock(&qs.committed_at).front().map(|t| t.elapsed().as_millis());
+                format!("queue {q}: in_flight={} oldest_ms={oldest:?}", lock(&qs.in_flight).0)
+            })
+            .collect();
+        format!("the encoder thread did not answer within {} ms (busy: encoding, a prepare hook or host work); {}", timeout.as_millis(), flights.join("; "))
     }
 
     /// Command buffers in flight per queue.
@@ -1092,7 +1302,24 @@ enum Ready {
 
 impl Encoder {
     fn run(&mut self, rx: mpsc::Receiver<Msg>) {
-        while let Ok(first) = rx.recv() {
+        loop {
+            // A segment held at a wait on the CPU is looked at again every
+            // few ms, not only when a message comes: a memory value the title
+            // writes from the CPU (or a shader writes) sends none, and a
+            // title thread waiting behind the held segment sends none either
+            // (the hang in runs rtK1/rtK2, 11-29, had no message to wake it).
+            let first = if self.any_held() {
+                match rx.recv_timeout(HELD_POLL) {
+                    Ok(m) => m,
+                    Err(mpsc::RecvTimeoutError::Timeout) => Msg::Progress,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(m) => m,
+                    Err(_) => return,
+                }
+            };
             let mut msg = Some(first);
             while let Some(m) = msg.take() {
                 match m {
@@ -1107,6 +1334,9 @@ impl Encoder {
                     }
                     Msg::Quiesce(tx) => self.quiesce.push(tx),
                     Msg::Drain(tx) => self.drains.push(tx),
+                    Msg::Report(tx) => {
+                        let _ = tx.send(self.describe());
+                    }
                     Msg::Shutdown => {
                         self.discard();
                         self.completion.clear();
@@ -1120,22 +1350,102 @@ impl Encoder {
         }
     }
 
+    /// Use the pump's last observation. Re-reading the wait here could see
+    /// a newly satisfied value and sleep before the pump gets to run it.
+    fn any_held(&self) -> bool {
+        !self.inner.is_stopped()
+            && self.blocked.iter().any(|b| matches!(b.open, Some((Blocked::Held, _))))
+    }
+
+    /// Per queue: segments pending, command buffers in flight (and the
+    /// oldest one's age), and what the next segment waits for, each wait
+    /// with where it stands now.
+    fn describe(&self) -> String {
+        let admission = lock(&self.inner.pending).clone();
+        let mut out = Vec::new();
+        for (q, pending) in self.pending.iter().enumerate() {
+            let qs = &self.inner.queues[q];
+            let (n, ns) = *lock(&qs.in_flight);
+            let oldest = lock(&qs.committed_at).front().map(|t| t.elapsed().as_millis());
+            let mut line = format!(
+                "queue {q}: pending={} admission_segments={} blocked_submitters={} admission_held={} in_flight={n} ({} ms est) oldest_ms={oldest:?}",
+                pending.len(), admission[q].segments, admission[q].submitters, admission[q].held, ns / 1_000_000
+            );
+            if let Some(s) = pending.front() {
+                let kind = match &s.work {
+                    Work::None => "none",
+                    Work::Compute(_) => "compute",
+                    Work::Encode { .. } => "encode",
+                    Work::Host(_) => "host",
+                };
+                let held = matches!(self.ready(s), Ready::Held);
+                line.push_str(&format!(" front={} work={kind} held={held} forced={}", s.label, s.forced));
+                if let Some(source) = s.source_queue {
+                    line.push_str(&format!(" source_queue={source:#x}"));
+                }
+                for w in &s.waits {
+                    match w {
+                        Wait::Fence { fence, value } => {
+                            let (signaled, enqueued) = lock(&self.inner.fences)
+                                .get(fence)
+                                .map_or((0, 0), |f| (f.event.signaled_value(), f.enqueued));
+                            line.push_str(&format!(" wait=fence:{fence:#x}>={value}(signaled={signaled},enqueued={enqueued})"));
+                        }
+                        Wait::Tag { tag, value, ge, met } => {
+                            let (enqueued, rising) = lock(&self.inner.tags).get(tag).map_or((0, true), |t| (t.enqueued, t.rising));
+                            let met = met();
+                            line.push_str(&format!(
+                                " wait=memory:{tag:#x}{}{value}(met={},enqueued={enqueued},rising={rising})",
+                                if *ge { ">=" } else { "?" },
+                                met
+                            ));
+                            if !met {
+                                line.push_str(" pending_tag_writes=[");
+                                for (id, queue) in self.pending.iter().enumerate() {
+                                    let first = queue.iter().enumerate().find_map(|(pos, segment)| {
+                                        segment.writes.iter().find_map(|w| {
+                                            let (at, write) = w.tag?;
+                                            (at == *tag && (!*ge || write >= *value)).then_some((pos, write, segment.source_queue))
+                                        })
+                                    });
+                                    if let Some((pos, write, source)) = first {
+                                        line.push_str(&format!(" q{id}:{pos}={write}"));
+                                        if let Some(source) = source {
+                                            line.push_str(&format!("@{source:#x}"));
+                                        }
+                                    }
+                                }
+                                line.push(']');
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(line);
+        }
+        out.join("; ")
+    }
+
     fn discard(&mut self) {
         self.unblock_all();
-        let n: usize = self.pending.iter().map(VecDeque::len).sum();
-        if n > 0 {
-            for q in &mut self.pending {
-                q.clear();
+        for (id, queue) in self.pending.iter_mut().enumerate() {
+            let n = queue.len();
+            if n > 0 {
+                // No lock held: what the segments keep goes with them.
+                queue.clear();
+                lock(&self.inner.stats).discarded += n as u64;
+                self.inner.pending_done(id, n);
             }
-            lock(&self.inner.stats).discarded += n as u64;
-            self.inner.pending_done(n);
         }
     }
 
     /// The queue's front is blocked for `cause`.
     fn block(&mut self, q: QueueId, cause: Blocked) {
-        let mut st = lock(&self.inner.stats);
-        self.blocked[q].block(cause, Instant::now(), &mut st.blocked);
+        {
+            let mut st = lock(&self.inner.stats);
+            self.blocked[q].block(cause, Instant::now(), &mut st.blocked);
+        }
+        self.set_held(q, cause == Blocked::Held);
     }
 
     /// The queue moved or emptied: its blocked stretch ends.
@@ -1143,6 +1453,17 @@ impl Encoder {
         if self.blocked[q].is_open() {
             let mut st = lock(&self.inner.stats);
             self.blocked[q].end(Instant::now(), &mut st.blocked);
+        }
+        self.set_held(q, false);
+    }
+
+    /// Tells submitters whether queue `q` is held at a wait on the CPU
+    /// ([`Pending::held`]); a submitter waiting at the limit looks again.
+    fn set_held(&mut self, q: QueueId, held: bool) {
+        let mut p = lock(&self.inner.pending);
+        if p[q].held != held {
+            p[q].held = held;
+            self.inner.pending_changed.notify_all();
         }
     }
 
@@ -1272,6 +1593,14 @@ impl Encoder {
         };
         let gpu_waits = match ready {
             Ready::Now(w) => w,
+            Ready::Held if cfg.held_force_ms > 0 && self.blocked[q].open.is_some_and(|(cause, since)| {
+                cause == Blocked::Held && since.elapsed() >= Duration::from_millis(cfg.held_force_ms)
+            }) => {
+                let what = self.describe();
+                self.pending[q].front_mut().expect("front exists").forced = true;
+                (inner.hooks.held_forced)(&what);
+                Vec::new()
+            }
             Ready::Held => {
                 if let Some(front) = self.pending[q].front_mut()
                     && !front.held_counted
@@ -1357,9 +1686,16 @@ impl Encoder {
         if !prepared {
             lock(&qs.ring).fifo.give_back(token);
             inner.fault(format!("queue {q}: preparing a command buffer failed"));
-            inner.pending_done(n);
+            inner.pending_done(q, n);
             return false;
         }
+        // What the segments keep, held by this thread until the end of this
+        // step (after the bookkeeping that follows the commit) and shared with
+        // the completion thread; encoding consumes the segments themselves.
+        let keeps: Vec<Kept> = segs
+            .iter_mut()
+            .flat_map(|s| std::mem::take(&mut s.keep))
+            .collect();
         let mut slice = if ring_bytes == 0 { RingSlice::empty(lock(&qs.ring).buffer.clone()) } else { lock(&qs.ring).slice(&token) };
         let _pool = Pool::new();
         let compute = |s: &Segment| matches!(&s.work, Work::Compute(items) if !items.is_empty());
@@ -1386,8 +1722,10 @@ impl Encoder {
             let mut tagged = Vec::new();
             let mut encoders = 0usize;
             let mut observers = Vec::new();
+            let mut describes = Vec::new();
             for mut s in segs {
                 observers.extend(s.observe.take());
+                describes.extend(s.describe.take());
                 if s.forced && !s.waits.is_empty() {
                     lock(&inner.stats).forced += 1;
                 }
@@ -1430,21 +1768,21 @@ impl Encoder {
             }
             cb.encode_signal(&qs.chain, seq);
             cb.encode_signal(&qs.done, seq);
-            Ok((cb, has_work, done, signalled, tagged, observers))
+            Ok((cb, has_work, done, signalled, tagged, observers, describes))
         })();
-        let (cb, has_work, done, signalled, tagged, observers) = match encoded {
+        let (cb, has_work, done, signalled, tagged, observers, describes) = match encoded {
             Ok(e) => e,
             Err(e) => {
                 lock(&qs.ring).fifo.give_back(token);
                 inner.fault(format!("queue {q}: encoding failed: {e}"));
-                inner.pending_done(n);
+                inner.pending_done(q, n);
                 return false;
             }
         };
         if inner.is_stopped() || (inner.hooks.stopped)() {
             lock(&qs.ring).fifo.give_back(token);
             inner.fault("outer safety stop".into());
-            inner.pending_done(n);
+            inner.pending_done(q, n);
             return false;
         }
         // No commit while a `gpu_idle` guard is held (bounded: a stop ends
@@ -1481,7 +1819,8 @@ impl Encoder {
         if has_writes {
             qs.writes_out.fetch_add(1, Ordering::AcqRel);
         }
-        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() } };
+        lock(&inner.flying).push((q, seq, label, describes));
+        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() }, keeps: keeps.clone() };
         if cfg.sync {
             cb.commit();
             drop(commits);
@@ -1490,18 +1829,31 @@ impl Encoder {
         } else {
             // Hand over before commit: a command buffer nobody finishes is
             // never committed.
-            let handed = self.completion[q].as_ref().is_some_and(|c| c.send(flight).is_ok());
-            if !handed {
+            let lost = match self.completion[q].as_ref() {
+                Some(c) => c.send(flight).err().map(|e| e.0),
+                None => Some(flight),
+            };
+            if let Some(lost) = lost {
                 commits.1[q] = seq - 1;
                 drop(commits);
+                // Not under the commit lock (its writes and kept objects).
+                drop(lost);
                 lock(&qs.in_flight).0 -= 1;
                 lock(&qs.committed_at).pop_back();
                 inner.fault(format!("completion thread of queue {q} is gone"));
-                inner.pending_done(n);
+                inner.pending_done(q, n);
                 return false;
             }
             cb.commit();
             drop(commits);
+            // The completion thread may already have finished this command
+            // buffer (and dropped its share of `keeps`): ours keeps the fences
+            // named here alive, so no fence made since at the same address can
+            // be given this bookkeeping.
+            #[cfg(test)]
+            if let Some(f) = lock(&inner.after_commit).as_ref() {
+                f(&inner, q);
+            }
             self.enqueued(&signalled, &tagged);
         }
         {
@@ -1509,8 +1861,10 @@ impl Encoder {
             st.encode_ns += started.elapsed().as_nanos() as u64;
             st.callback_ns += callback_ns;
         }
+        // After the bookkeeping, with no lock held (see `Segment::keep`).
+        drop(keeps);
         inner.progressed();
-        inner.pending_done(n);
+        inner.pending_done(q, n);
         true
     }
 
@@ -1542,6 +1896,9 @@ impl Encoder {
     fn host(&mut self, q: QueueId) -> bool {
         let inner = self.inner.clone();
         let s = self.pending[q].pop_front().expect("front exists");
+        // Until its signals were given (or it failed), dropped with no lock
+        // held.
+        let keep = s.keep;
         let Work::Host(run) = s.work else { unreachable!("host segment") };
         if s.forced && !s.waits.is_empty() {
             lock(&inner.stats).forced += 1;
@@ -1559,7 +1916,7 @@ impl Encoder {
         inner.progressed();
         if !ok {
             inner.fault(format!("queue {q}: host work ({}) failed", s.label));
-            inner.pending_done(1);
+            inner.pending_done(q, 1);
             return false;
         }
         for w in s.writes {
@@ -1585,7 +1942,8 @@ impl Encoder {
                 Err(e) => inner.fault(format!("fence event: {e}")),
             }
         }
-        inner.pending_done(1);
+        drop(keep);
+        inner.pending_done(q, 1);
         true
     }
 }

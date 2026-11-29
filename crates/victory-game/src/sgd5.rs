@@ -215,4 +215,57 @@ mod tests {
         truncated[r.offset + 4..r.offset + 8].copy_from_slice(&new_n.to_le_bytes());
         assert_eq!(records(&truncated).next().unwrap().unpack(), None);
     }
+
+    #[test]
+    fn rejects_record_with_short_length() {
+        let good = record_bytes("PS_short", 0x32, &[1; 16]);
+        let at = memchr::memmem::find(&good, &MARKER).unwrap();
+        let mut file = good.clone();
+        // `n` below the 12-byte header minimum on both copies.
+        file[at - 4..at].copy_from_slice(&11u32.to_le_bytes());
+        file[at + 4..at + 8].copy_from_slice(&11u32.to_le_bytes());
+        assert_eq!(records(&file).count(), 0);
+    }
+
+    #[test]
+    fn rejects_oversized_unpacked_size() {
+        let good = record_bytes("PS_bigdecl", 0x32, &[1; 16]);
+        let at = memchr::memmem::find(&good, &MARKER).unwrap();
+        let mut file = good.clone();
+        let oversized = (MAX_UNPACKED as u32).saturating_add(1);
+        file[at + 8..at + 12].copy_from_slice(&oversized.to_le_bytes());
+        assert_eq!(records(&file).count(), 0);
+    }
+
+    #[test]
+    fn truncated_header_yields_no_record() {
+        // A marker with fewer than the trailing header bytes is skipped, not
+        // an out-of-bounds read.
+        for trailing in 0..8usize {
+            let mut file = vec![0u8; trailing];
+            file.splice(0..0, MARKER.iter().copied());
+            assert!(records(&file).next().is_none());
+        }
+    }
+
+    #[test]
+    fn unreadable_name_keeps_kind() {
+        let good = record_bytes("PS_noname", 0x41, &[2; 8]);
+        let at = memchr::memmem::find(&good, &MARKER).unwrap();
+        let mut file = good;
+        file[at - 6] = 0x20; // NUL byte no longer a NUL: name unreadable.
+        let r = records(&file).next().unwrap();
+        assert!(r.name.is_none());
+        assert_eq!(r.kind, 0x41);
+        assert_eq!(r.unpack(), Some(vec![2; 8]));
+    }
+
+    #[test]
+    fn magic_detection_needs_the_four_byte_marker() {
+        assert!(!is_sgd5(&[]));
+        assert!(!is_sgd5(&[0x00; 16]));
+        let mut file = vec![0x00; 16];
+        file[4..8].copy_from_slice(MAGIC);
+        assert!(is_sgd5(&file));
+    }
 }

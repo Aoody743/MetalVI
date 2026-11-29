@@ -505,7 +505,8 @@ pub(crate) fn builder_dispatched(what: &str, kind: BuilderDispatch) {
     if kind != BuilderDispatch::Groups {
         static SEEN: Mutex<Vec<(String, BuilderDispatch)>> = Mutex::new(Vec::new());
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.iter().any(|(n, k)| n == what && *k == kind) {
+        // once per pipeline and kind (a tail's thread count is not a kind of its own)
+        if !seen.iter().any(|(n, k)| n == what && std::mem::discriminant(k) == std::mem::discriminant(&kind)) {
             seen.push((what.to_owned(), kind));
             tracing::info!(pipeline = %what, ?kind, frame = crate::frame::current(), "ray-tracing structure builder: first dispatch of this kind for the pipeline");
         }

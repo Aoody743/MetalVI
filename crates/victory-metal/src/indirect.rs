@@ -2,6 +2,7 @@
 
 use crate::msc::{DRAW_ARGUMENTS_BIND_POINT, DRAW_UNIFORMS_BIND_POINT};
 use crate::render::Render;
+use crate::stop::StopWord;
 use crate::{Buffer, CommandBuffer, Compute, ComputePipeline, Device, Error, Result};
 
 const SOURCE: &str = include_str!("indirect.metal");
@@ -207,21 +208,30 @@ pub struct IndirectSource<'a> {
     pub count: Option<(&'a Buffer, u64)>,
 }
 
-/// The translate kernel, and the budget it clamps to (None: [`record_budget`]).
-pub struct IndirectTranslator(ComputePipeline, Option<RecordBudget>);
+/// The translate kernel, the budget it clamps to (None: [`record_budget`]),
+/// and the stop word it reads (`crate::stop`): once raised, every record
+/// it translates is empty.
+pub struct IndirectTranslator(ComputePipeline, Option<RecordBudget>, &'static StopWord);
 
 impl IndirectTranslator {
     pub fn new(device: &Device) -> Result<Self> {
         Ok(Self(
             device.compute_pipeline_msl(SOURCE, "translate_indirect")?,
             None,
+            StopWord::global(device)?,
         ))
     }
 
     /// The same, clamping to `budget` instead of [`record_budget`] (tests, and
     /// the structure builder's own budget, `VICTORY_RT_INDIRECT_GROUPS`).
     pub fn with_budget(device: &Device, budget: RecordBudget) -> Result<Self> {
-        Ok(Self(device.compute_pipeline_msl(SOURCE, "translate_indirect")?, Some(budget)))
+        Ok(Self(device.compute_pipeline_msl(SOURCE, "translate_indirect")?, Some(budget), StopWord::global(device)?))
+    }
+
+    /// The same translator reading `stop` instead of the process's word
+    /// (tests that raise a word must not stop the others).
+    pub fn with_stop(self, stop: &'static StopWord) -> Self {
+        Self(self.0, self.1, stop)
     }
 
     /// Encodes the translation immediately before the consuming encoder.
@@ -366,6 +376,7 @@ impl IndirectTranslator {
             },
             Compute::Buffer { buffer: counter.map_or(&output, |c| &c.0), offset: 0, index: 5 },
             Compute::Buffer { buffer: trace.as_ref().map_or(&output, |t| &t.buffer), offset: 0, index: 6 },
+            Compute::Buffer { buffer: self.2.buffer(), offset: 0, index: 7 },
             Compute::Dispatch {
                 groups: [outputs.div_ceil(THREADS), 1, 1],
             },

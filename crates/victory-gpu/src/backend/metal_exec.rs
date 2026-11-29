@@ -74,9 +74,14 @@ fn timeline() -> Option<&'static Timeline> {
             let hooks = Hooks {
                 stopped: Box::new(super::metal::fuse_tripped),
                 stop: Box::new(|reason| {
-                    tracing::error!(%reason, "Metal safety stop: execution timeline");
+                    // Stop first (it raises the GPU stop word), log after:
+                    // check-intro ends the process as soon as it reads the
+                    // safety stop in the log.
                     super::metal::stop_submissions("execution timeline");
+                    tracing::error!(%reason, "Metal safety stop: execution timeline");
                 }),
+                // The fence is alive: the segment that signals it keeps a
+                // reference until after this (`signal`).
                 fence_reached: Box::new(|fence, value| crate::fence::set(fence as This, value)),
                 // What `run_batch` does before encoding: pending remaps and
                 // uploads, then residency.
@@ -97,10 +102,18 @@ fn timeline() -> Option<&'static Timeline> {
                     super::metal_split::gpu(start, end);
                     super::metal::timeline_gpu_busy(end.saturating_sub(start));
                 }),
+                // A wait held on the CPU past `VICTORY_METAL_HELD_FORCE_MS`
+                // ran unmet: what it was (the first ones, then every 64th).
+                held_forced: Box::new(|what| {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_multiple_of(64) {
+                        tracing::warn!(n, frame = crate::frame::current(), builder = crate::pipeline::builder_on(), timeline = %what,
+                            "Metal: a segment held at a wait on the CPU too long ran with the wait not met (VICTORY_METAL_HELD_FORCE_MS)");
+                    }
+                }),
             };
-            // One segment per command buffer: segments are already cut where
-            // the old path cuts command buffers.
-            cfg.max_segments_per_cb = 1;
+            cfg.max_segments_per_cb = segments_per_cb();
             match Timeline::new(m.device.clone(), cfg, hooks) {
                 Ok(t) => {
                     for q in 0..2 {
@@ -110,6 +123,8 @@ fn timeline() -> Option<&'static Timeline> {
                     let rings: Vec<_> = t.ring_buffers().iter().map(|b| b.handle()).collect();
                     m.add_resident(&rings);
                     m.commit_residency();
+                    #[cfg(feature = "diagnostics")]
+                    stall_watch();
                     Some(t)
                 }
                 Err(e) => {
@@ -119,6 +134,44 @@ fn timeline() -> Option<&'static Timeline> {
             }
         })
         .as_ref()
+}
+
+/// Diagnostics build: a thread that names what the timeline waits for once
+/// it has made no progress for 5 s while it holds work, again every 15 s
+/// while that lasts (the builder runs rtK1/rtK2 of 11-29 went silent: no
+/// fuse, no hang stop, no host phase). With it, the title fences the CPU
+/// waits for ([`crate::fence::cpu_waits`]).
+#[cfg(feature = "diagnostics")]
+fn stall_watch() {
+    let _ = std::thread::Builder::new().name("metal-timeline-stall-watch".into()).spawn(|| {
+        let mut told: Option<std::time::Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let Some(t) = TIMELINE.get().and_then(Option::as_ref) else { continue };
+            if t.stopped().is_some() {
+                return;
+            }
+            let (idle, busy) = t.stall();
+            let waits = crate::fence::cpu_waits(Duration::from_secs(5));
+            if (!busy || idle < Duration::from_secs(5)) && waits.is_empty() {
+                told = None;
+                continue;
+            }
+            if told.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+                continue;
+            }
+            told = Some(std::time::Instant::now());
+            let report = if busy { t.report(Duration::from_millis(500)) } else { "no work held".to_owned() };
+            tracing::warn!(
+                idle_ms = idle.as_millis() as u64,
+                frame = crate::frame::current(),
+                builder = crate::pipeline::builder_on(),
+                timeline = %report,
+                cpu_fence_waits = %waits.join(", "),
+                "Metal: still waiting: the execution timeline made no progress, or the title waits for a fence"
+            );
+        }
+    });
 }
 
 /// Main's rule (`metal::IN_FLIGHT`): residency-set wiring and commits never
@@ -172,28 +225,50 @@ struct Owned<T>(T);
 // SAFETY: see above; each value is touched by one thread at a time.
 unsafe impl<T> Send for Owned<T> {}
 
+/// Segments a timeline command buffer may take (`VICTORY_METAL_EXEC_SEGMENTS`,
+/// default 1: segments are cut where the old path cuts command buffers).
+/// More: compute segments in a row on one queue share a command buffer,
+/// each its own encoder ordered by the queue's fence (~25 µs on the GPU)
+/// instead of a command buffer each (~300 µs of commit, event wait and
+/// completion, LAT-1: 1,400–3,500 command buffers a 3D frame). A segment
+/// with signals or bottom-of-pipe writes still ends its command buffer
+/// (they are due at its completion), closures (`Work::Encode`, draws) and
+/// host work keep their own, a later segment joins only if its waits are
+/// met, and the GPU-time estimate and group budgets still cut.
+fn segments_per_cb() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_METAL_EXEC_SEGMENTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map_or(1, |n| n.min(256))
+    })
+}
+
 /// `ExecuteCommandLists` on the timeline (see the module comment), on
 /// title queue `queue` (its address, for the frame split's counts).
 pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
     let Some(t) = timeline() else { return };
     let q = queue_of(kind);
-    let ops = crate::queue::metal_ops(lists);
-    super::metal_split::executed(queue, kind, lists.len(), ops.commands.len());
+    // Each part carries the Metal ops recorded into it and runs them behind
+    // its own waits only (`crate::list::part_ops`).
     let parts = crate::list::detach_parts(lists);
+    super::metal_split::executed(queue, kind, lists.len(), parts.iter().map(|p| p.3.commands.len()).sum());
     let n = parts.len();
-    let mut ops = Some(Owned(ops));
+    // The one part that writes back (F44): the last with direct dispatches.
+    let writes_back = parts
+        .iter()
+        .rposition(|p| super::metal::exec_compute::has_direct(&p.3.commands, timeline_compute(), timeline_draw()));
     let mut segments = Vec::with_capacity(n);
-    for (k, (waits, taken, order)) in parts.into_iter().enumerate() {
-        // The submission's Metal ops run with its last part, after every
-        // wait (as `queue.rs` does with cuts).
-        let mine = if k + 1 == n { ops.take() } else { None };
+    for (k, (waits, taken, order, ops)) in parts.into_iter().enumerate() {
         // The part's ops cut by how each can run (`exec_compute::plan`):
         // dispatches straight into timeline command buffers, draws and the
         // like through run_batch's encoding, the rest on the old path. Its
         // texture checks run before the first. The part's waits go on its
         // first segment, its writes on its last.
-        let mut segs: Vec<Segment> = match mine {
-            Some(Owned(ops)) if !ops.commands.is_empty() && let Some(m) = super::metal::backend() => {
+        let mut segs: Vec<Segment> = match super::metal::backend() {
+            Some(m) if !ops.commands.is_empty() => {
                 let before: Option<Box<dyn FnOnce() + Send>> = (!ops.textures.is_empty()).then(|| {
                     let textures = Owned(ops.textures.clone());
                     Box::new(move || {
@@ -210,7 +285,7 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
                         crate::queue::run_metal_checked(&mine.0)
                     })))
                 };
-                super::metal::exec_compute::plan(m, &ops.commands, timeline_compute(), timeline_draw(), before, host)
+                super::metal::exec_compute::plan(m, &ops.commands, timeline_compute(), timeline_draw(), writes_back == Some(k), before, host)
             }
             // Nothing for Metal (or no backend): only its waits and writes.
             // (An empty part used to be host work: it held its queue until
@@ -222,7 +297,7 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
             let first = segs.first_mut().unwrap_or(&mut seg);
             for w in waits {
                 let (address, value, ge) = w.as_tag();
-                first.waits.push(exec::Wait::Tag { tag: address, value, ge, met: std::sync::Arc::new(move || w.met()) });
+                first.waits.push(exec::Wait::Tag { tag: address, value, ge, met: std::sync::Arc::new(move || w.timeline_met()) });
             }
         }
         for &i in &order {
@@ -245,29 +320,53 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
         segments.extend(segs);
         segments.push(seg);
     }
-    // Blocks only when the encoder is `max_pending` segments behind.
+    for segment in &mut segments {
+        segment.source_queue = Some(queue);
+    }
+    // Blocks only when this timeline queue reaches its pending budget.
     let _split = super::metal_split::scope(super::metal_split::B::Wait);
     if let Err(e) = t.submit(q, segments) {
         tracing::warn!(error = %e, "Metal: submission refused by the execution timeline");
     }
 }
 
-/// A queue's `Signal`.
+/// A queue's `Signal`. The segment keeps a reference to the fence until it
+/// retires: its completion sets the fence after the title's call returned,
+/// and no other fence may be given its address meanwhile.
 pub(crate) fn signal(kind: u32, fence: This, value: u64) {
     let Some(t) = timeline() else { return };
-    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("signal", Work::None).signal(fence as FenceId, value)]) {
+    // SAFETY: the title's fence argument, which it holds during this call.
+    let kept = unsafe { crate::fence::FenceRef::new(fence) };
+    let id = kept.address() as FenceId;
+    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("signal", Work::None).signal(id, value).keep(kept)]) {
         tracing::warn!(error = %e, "Metal: signal refused by the execution timeline");
     }
 }
 
-/// A queue's `Wait`.
+/// A queue's `Wait`. The segment keeps a reference to the fence until it
+/// retires, so its address names this fence for as long as it waits.
 pub(crate) fn wait(kind: u32, fence: This, value: u64) {
     let Some(t) = timeline() else { return };
     if crate::fence::completed(fence) >= value {
         return;
     }
-    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("wait", Work::None).wait_fence(fence as FenceId, value)]) {
+    // SAFETY: the title's fence argument, which it holds during this call.
+    let kept = unsafe { crate::fence::FenceRef::new(fence) };
+    let id = kept.address() as FenceId;
+    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("wait", Work::None).wait_fence(id, value).keep(kept)]) {
         tracing::warn!(error = %e, "Metal: wait refused by the execution timeline");
+    }
+}
+
+/// A fence's last reference went (`fence.rs`), before its memory is freed:
+/// the timeline forgets its state, so a fence made later at the same address
+/// starts fresh. No segment names it (each keeps a reference while it
+/// does). `TIMELINE.get()`, not `timeline()` or `on()`: a release never
+/// starts the timeline. May run on a completion or the encoder thread
+/// (dropping a segment's reference) with no timeline lock held.
+pub(crate) fn fence_destroyed(fence: This) {
+    if let Some(Some(t)) = TIMELINE.get() {
+        t.forget_fence(fence as FenceId);
     }
 }
 

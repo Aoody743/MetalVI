@@ -84,6 +84,7 @@ fn records_and_replays_clipped_resolve_before_copy() {
         state: Default::default(),
         earlier: Vec::new(),
         gate: Vec::new(),
+        metal_mark: 0,
     });
     let this = (&raw mut *list) as This;
     list.state

@@ -1287,8 +1287,9 @@ impl Recorder {
         if let Some(Some(b)) = m.diag.get() {
             map.own.push((b.gpu_address, b.len, Own::Special(SPECIAL_DIAG)));
         }
-        if let Some([d, f]) = super::memory::own_ranges() {
+        if let Some([d, e, f]) = super::memory::own_ranges() {
             map.own.push((d.0, d.1, Own::Special(SPECIAL_MEMORY_DIRECTORY)));
+            map.own.push((e.0, e.1, Own::Special(SPECIAL_MEMORY_DIRECTORY)));
             map.own.push((f.0, f.1, Own::Special(SPECIAL_FAULTS)));
         }
         for b in m.static_sampler_tables.lock().unwrap_or_else(|e| e.into_inner()).values() {

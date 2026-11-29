@@ -25,7 +25,12 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
                                device Record *draw_params [[buffer(4)]],
                                device atomic_uint *clamped [[buffer(5)]],
                                device uint *trace [[buffer(6)]],
+                               device atomic_uint *stop [[buffer(7)]],
                                uint id [[thread_position_in_grid]]) {
+    // The stop word (stop.rs): once a safety stop raises it, every record is
+    // empty, also in command buffers committed before. An atomic load, so a
+    // CPU store made while this command buffer runs is seen.
+    bool stopped = atomic_load_explicit(stop, memory_order_relaxed) != 0u;
     // Rectangle records (kind 11) are cut into `segments` draws of at most
     // `groups` object groups each, in vertex order; `id` is the output
     // record, `rec` the source record. Other kinds: one output per record.
@@ -40,8 +45,8 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
     // `first`: these records start at that record of the title's list (a
     // list of more than RECORD_LIMIT records encoded in parts); the count is
     // the whole list's.
-    uint raw_count = opts.has_count ? *count : opts.first + opts.max_count;
-    uint live = min(opts.max_count, raw_count > opts.first ? raw_count - opts.first : 0u);
+    uint raw_count = stopped ? 0u : (opts.has_count ? *count : opts.first + opts.max_count);
+    uint live = stopped ? 0u : min(opts.max_count, raw_count > opts.first ? raw_count - opts.first : 0u);
     if (rec < live) {
         device const uint *args = src + ulong(rec) * opts.stride;
         uint words = opts.kind == 0 || opts.kind == 11 ? 4 : (opts.kind == 1 ? 5 : 3);

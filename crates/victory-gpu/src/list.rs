@@ -127,14 +127,64 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// How many of the list's Metal ops (`State::metal`) were recorded
+    /// before `host`'s part began: the ops from here on are its part's.
+    #[cfg(windows)]
+    metal_mark: usize,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
-/// at, then the host list that runs once they are met.
+/// at, then the host list that runs once they are met, and where its Metal
+/// ops end in the list's (`State::metal`, from the end of the part before).
 #[cfg(windows)]
 struct Part {
     waits: Vec<ValueWait>,
     host: crate::host::HostList,
+    metal_end: usize,
+}
+
+/// Whether a list's Metal ops run with the part of the list they were
+/// recorded in, behind that part's waits only. `VICTORY_METAL_PART_OPS=0`:
+/// a submission's Metal ops all run with its last part, after every one of
+/// its waits, as before. That moved work recorded before a wait behind it:
+/// `dispatch A, wait for X, dispatch B` ran as `wait for X, A, B`, so a
+/// queue whose A (or what A releases) writes X waited for itself, and the
+/// bottom-of-pipe writes of the parts before ran before their ops had.
+/// (With draws recorded for Metal alone the host list of a part stays
+/// untouched, so a wait after Metal work also joined the waits before the
+/// whole list.)
+#[cfg(windows)]
+pub(crate) fn part_ops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_METAL_PART_OPS").is_none_or(|v| v != "0"))
+}
+
+/// [`cut`]'s choice: a wait joins the waits before the current part (cuts
+/// nothing) when the part has no work yet, on the host list nor for Metal
+/// (`metal_len` ops recorded, `mark` of them before the part).
+#[cfg(any(windows, test))]
+fn wait_joins_gate(host_untouched: bool, metal_len: usize, mark: usize, part_ops: bool) -> bool {
+    host_untouched && (!part_ops || metal_len == mark)
+}
+
+/// A list's ops `all` cut at its parts' `ends` (each where a part's ops
+/// end; the last part takes the rest): one piece per part, in order. Ends
+/// out of order or past the ops are clamped (pieces stay in order and
+/// together hold every op once).
+#[cfg(any(windows, test))]
+fn split_at_ends<T: Clone>(all: &[T], ends: impl IntoIterator<Item = usize>) -> Vec<Vec<T>> {
+    let mut start = 0;
+    let mut pieces: Vec<Vec<T>> = ends
+        .into_iter()
+        .map(|end| {
+            let end = end.clamp(start, all.len());
+            let piece = all[start..end].to_vec();
+            start = end;
+            piece
+        })
+        .collect();
+    pieces.push(all[start..].to_vec());
+    pieces
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -326,7 +376,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 ///
 /// A wait before any work (the first call after a reset, or a wait right
 /// after another) cuts nothing: it joins the waits before the current
-/// host list.
+/// host list. Work here is host commands or Metal ops (draws recorded for
+/// Metal alone leave the host list untouched); the part keeps where its
+/// Metal ops end, so they run behind its waits only ([`part_ops`]).
 /// shortcut: a bottom-of-pipe write is done when its part has run, not at
 /// its place in the part: a queue waiting for it starts later than on the
 /// console, never earlier, and nothing can wait for itself that way (a
@@ -342,7 +394,8 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    if current.untouched() {
+    let metal_len = list.state.lock().unwrap_or_else(|e| e.into_inner()).metal.len();
+    if wait_joins_gate(current.untouched(), metal_len, list.metal_mark, part_ops()) {
         list.gate.push(wait);
         return;
     }
@@ -361,7 +414,8 @@ fn cut(this: This, wait: ValueWait) {
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+        list.earlier.push(Part { waits, host: done, metal_end: metal_len });
+        list.metal_mark = metal_len;
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -386,10 +440,25 @@ pub(crate) fn cut_list(this: This) -> bool {
 }
 
 /// What a queue is given for submitted lists that were cut at their waits:
-/// the waits it stands at, the host lists it runs once they are met, and
-/// the order those run in.
+/// the waits it stands at, the host lists it runs once they are met, the
+/// order those run in, and the Metal ops recorded into those parts (in
+/// that order; [`part_ops`]).
 #[cfg(windows)]
-pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
+pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>, crate::queue::MetalOps)>;
+
+/// Adds a part's Metal `ops` (and, without a host GPU, the textures its
+/// host list's commands read: they are checked before the ops run) to an
+/// entry's.
+#[cfg(windows)]
+fn add_part_ops(into: &mut crate::queue::MetalOps, ops: &[std::sync::Arc<crate::backend::metal::MetalOp>], host: &crate::host::HostList) {
+    if ops.is_empty() {
+        return;
+    }
+    if crate::host::null_gpu() {
+        host.metal_texture_inputs(&mut into.textures);
+    }
+    into.commands.extend_from_slice(ops);
+}
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a new, closed host list for its next reset, as
@@ -397,23 +466,30 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
-/// last.
+/// last. Each entry carries the Metal ops of its parts ([`part_ops`];
+/// switched off, the last entry carries all of them).
 /// shortcut: a list the submission names a second time runs again only if
 /// it has one part and that part is in the entry being filled; otherwise
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // The lists taken: where its one host list is (entry, place), or none
-    // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    type Ops = Vec<std::sync::Arc<crate::backend::metal::MetalOp>>;
+    let metal = crate::backend::metal::backend().is_some();
+    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new(), Default::default())];
+    // The lists taken: where its one host list is (entry, place) and its
+    // Metal ops, or none for a list of several parts.
+    let mut seen: Vec<(This, Option<(usize, usize, Ops)>)> = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
-                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
+                Some((entry, place, ops)) if entry + 1 == parts.len() => {
+                    let (_, taken, order, mine) = &mut parts[*entry];
+                    order.push(*place);
+                    add_part_ops(mine, ops, taken[*place].host());
+                }
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -437,9 +513,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         };
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
+        list.metal_mark = 0;
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
         let single = earlier.is_empty() && gate.is_empty();
+        let all: Ops = if metal { state.metal.clone() } else { Vec::new() };
+        let ops = split_at_ends(&all, earlier.iter().map(|part| part.metal_end));
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
@@ -462,21 +541,37 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             },
         ));
         let mut last = None;
-        for (waits, detached) in pieces {
+        for ((waits, detached), ops) in pieces.into_iter().zip(ops) {
             if !waits.is_empty() {
-                parts.push((waits, Vec::new(), Vec::new()));
+                parts.push((waits, Vec::new(), Vec::new(), Default::default()));
             }
             let entry = parts.len() - 1;
-            let (_, taken, order) = &mut parts[entry];
+            let (_, taken, order, mine) = &mut parts[entry];
             let place = taken.len();
             order.push(place);
+            add_part_ops(mine, &ops, detached.host());
             taken.push(detached);
-            last = Some((entry, place));
+            last = Some((entry, place, ops));
         }
         seen.push((this, if single { last } else { None }));
     }
     // (The first entry is empty if the first list begins with a wait.)
-    parts.retain(|(_, taken, _)| !taken.is_empty());
+    parts.retain(|(_, taken, _, _)| !taken.is_empty());
+    if !part_ops() && parts.len() > 1 {
+        // As before: every op with the last part, after every wait.
+        let mut all = crate::queue::MetalOps::default();
+        for (_, _, _, ops) in &mut parts {
+            all.commands.append(&mut ops.commands);
+            for t in ops.textures.drain(..) {
+                if !all.textures.iter().any(|seen| std::sync::Arc::ptr_eq(seen, &t)) {
+                    all.textures.push(t);
+                }
+            }
+        }
+        if let Some(last) = parts.last_mut() {
+            last.3 = all;
+        }
+    }
     parts
 }
 
@@ -625,6 +720,8 @@ fn new_list(
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
+        #[cfg(windows)]
+        metal_mark: 0,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -685,6 +782,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        list.metal_mark = 0;
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -2076,6 +2174,14 @@ impl ValueWait {
         met
     }
 
+    /// A timeline poll can run during a remap. Do not interpret a transient
+    /// missing mapping as met, or block the encoder behind the remap lock.
+    #[cfg(windows)]
+    pub(crate) fn timeline_met(&self) -> bool {
+        let (at, len) = self.place();
+        crate::watch::title_memory_reading_now(at, len).is_some_and(|_reading| self.met())
+    }
+
     #[cfg(windows)]
     fn holds(&self) -> bool {
         let bytes = if self.wide { 8 } else { 4 };
@@ -2323,7 +2429,9 @@ fn value_written(this: This, address: u64, value: u64) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
             let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
+            let metal_end = list.state.lock().unwrap_or_else(|e| e.into_inner()).metal.len();
+            list.earlier.push(Part { waits, host: done, metal_end });
+            list.metal_mark = metal_end;
         }
         if let Some(host) = list.host.as_ref() {
             list.state
@@ -2558,6 +2666,51 @@ mod tests {
             assert_eq!(w.holds_for(10), eq, "code {comparison} eq");
             assert_eq!(w.holds_for(11), gt, "code {comparison} gt");
         }
+    }
+
+    #[cfg(windows)]
+    /// A list's Metal ops go with the part they were recorded in: `A; wait;
+    /// B, C; wait; D` gives [A], [B, C], [D]. Out-of-range ends keep every
+    /// op exactly once, in order.
+    #[test]
+    fn split_at_ends_keeps_ops_with_their_part() {
+        let all = ['A', 'B', 'C', 'D'];
+        assert_eq!(split_at_ends(&all, [1, 3]), vec![vec!['A'], vec!['B', 'C'], vec!['D']]);
+        assert_eq!(split_at_ends(&all, []), vec![all.to_vec()]);
+        assert_eq!(split_at_ends(&all, [0]), vec![vec![], all.to_vec()]);
+        assert_eq!(split_at_ends(&all, [4]), vec![all.to_vec(), vec![]]);
+        assert_eq!(split_at_ends(&all, [5, 2]), vec![all.to_vec(), vec![], vec![]]);
+        let pieces = split_at_ends(&all, [3, 1]);
+        assert_eq!(pieces.concat(), all.to_vec());
+    }
+
+    /// A wait after Metal work cuts the list even when its host list is
+    /// untouched (draws recorded for Metal alone); before any work it joins
+    /// the waits before the part; switched off, only the host list counts.
+    #[test]
+    fn a_wait_after_metal_work_cuts_the_list() {
+        assert!(!wait_joins_gate(true, 3, 0, true), "Metal work before the wait: cut");
+        assert!(!wait_joins_gate(true, 5, 3, true), "Metal work since the last cut: cut");
+        assert!(wait_joins_gate(true, 3, 3, true), "nothing since the last cut: joins");
+        assert!(wait_joins_gate(true, 0, 0, true), "nothing at all: joins");
+        assert!(!wait_joins_gate(false, 0, 0, true), "host work: cut");
+        assert!(wait_joins_gate(true, 3, 0, false), "VICTORY_METAL_PART_OPS=0: as before");
+    }
+
+    #[test]
+    fn timeline_value_wait_stays_held_during_remap() {
+        let value = 7u64;
+        let wait = ValueWait {
+            address: (&raw const value) as u64,
+            comparison: 3,
+            reference: 7,
+            wide: true,
+        };
+        assert!(wait.timeline_met());
+        let remap = crate::watch::title_memory_remapping();
+        assert!(!wait.timeline_met());
+        drop(remap);
+        assert!(wait.timeline_met());
     }
 
     #[test]

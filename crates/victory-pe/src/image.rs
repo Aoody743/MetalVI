@@ -215,8 +215,14 @@ impl ImageInfo {
                 0 => s.file_size,
                 vs => vs.min(s.file_size),
             };
+            // A raw-data pointer of 0 marks uninitialized data (.bss style):
+            // the section occupies no bytes in the file, so it must not map
+            // to an offset even if its header advertises a raw size.
+            if s.file_offset == 0 || delta >= backed {
+                return None;
+            }
             // Header values are untrusted: an offset near 4 GiB overflows.
-            (delta < backed).then(|| s.file_offset.checked_add(delta))?
+            s.file_offset.checked_add(delta)
         })
     }
 
@@ -503,6 +509,77 @@ mod tests {
         d.extend_from_slice(body);
         d.resize(0x400, 0);
         d
+    }
+
+    fn info_with_sections(sections: Vec<SectionInfo>) -> ImageInfo {
+        ImageInfo {
+            machine: MACHINE_AMD64,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0,
+            size_of_image: 0,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections,
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        }
+    }
+
+    #[test]
+    fn rva_to_file_offset_maps_regular_section() {
+        let info = info_with_sections(vec![SectionInfo {
+            name: ".text".into(),
+            rva: 0x1000,
+            virtual_size: 0x100,
+            file_offset: 0x200,
+            file_size: 0x200,
+            characteristics: 0,
+        }]);
+        assert_eq!(info.rva_to_file_offset(0x1040), Some(0x240));
+        // Last backed byte maps; one past the section does not.
+        assert_eq!(info.rva_to_file_offset(0x10FF), Some(0x2FF));
+        assert_eq!(info.rva_to_file_offset(0x1100), None);
+        // RVA below the section's RVA.
+        assert_eq!(info.rva_to_file_offset(0xFFF), None);
+    }
+
+    #[test]
+    fn rva_to_file_offset_rejects_uninitialized_section() {
+        // .bss-style section: raw-data pointer is 0, so it has no bytes in the
+        // file despite a nonzero virtual/raw size. The old code returned a
+        // bogus offset equal to the in-section delta.
+        let info = info_with_sections(vec![SectionInfo {
+            name: ".bss".into(),
+            rva: 0x2000,
+            virtual_size: 0x100,
+            file_offset: 0,
+            file_size: 0x100,
+            characteristics: 0,
+        }]);
+        assert_eq!(info.rva_to_file_offset(0x2040), None);
+    }
+
+    #[test]
+    fn rva_to_file_offset_rejects_zero_raw_size() {
+        let info = info_with_sections(vec![SectionInfo {
+            name: ".bss2".into(),
+            rva: 0x2000,
+            virtual_size: 0x100,
+            file_offset: 0x300,
+            file_size: 0,
+            characteristics: 0,
+        }]);
+        assert_eq!(info.rva_to_file_offset(0x2040), None);
     }
 
     #[test]

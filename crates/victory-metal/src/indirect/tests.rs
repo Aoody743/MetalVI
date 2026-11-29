@@ -1197,3 +1197,81 @@ fn multi_row_dispatches_keep_the_old_clamp_when_segmented() {
     assert!(w[5..].iter().all(|&x| x == 0));
     assert_eq!(unsafe { counter.completed_count() }, 1);
 }
+
+// G0 (DEV-PLAN-20261129): raising the stop word while a command buffer of
+// indirect dispatches runs drains it. Self-limited: one dispatch is
+// calibrated to about 4 ms and the buffer holds about 0.8 s of them, so even
+// if the word did nothing the GPU is free again within about a second.
+#[test]
+fn stop_word_drains_committed_indirect_work() {
+    use crate::stop::StopWord;
+    crate::require_metal!();
+    let _pool = Pool::new();
+    let device = Device::first().unwrap();
+    let queue = device.new_queue(1).unwrap();
+    let stop: &'static StopWord = Box::leak(Box::new(StopWord::new(&device).unwrap()));
+    let translator = IndirectTranslator::new(&device).unwrap().with_stop(stop);
+    let table = Shared::new(&device, &std::array::from_fn::<_, 16, _>(|i| (i as u32 + 3) & 15));
+    let records = Shared::new(&device, &[GROUPS_PER_RECORD, 1, 1]);
+    let src = "#include <metal_stdlib>\nusing namespace metal;\n\
+        kernel void spin(device const volatile uint *t [[buffer(0)]], device atomic_uint *hits [[buffer(1)]], \
+        constant uint &n [[buffer(2)]], uint g [[thread_position_in_grid]]) { uint v = g & 15; \
+        for (uint i = 0; i < n; ++i) v = t[v & 15]; \
+        if (g == 0) atomic_fetch_add_explicit(hits, 1u, memory_order_relaxed); \
+        if (v == 99u) atomic_fetch_add_explicit(hits + 1, 1u, memory_order_relaxed); }";
+    let lib = device.library_msl(src).unwrap();
+    let spin = device.compute_pipeline_from_library(&lib, "spin").unwrap();
+    let source = IndirectSource { dispatch_segments: None, kind: IndirectKind::Dispatch, records: (&records.0, 0), stride: 12, max_count: 1, count: None };
+    // One command buffer of `k` (translate, dispatch) pairs; `during` runs
+    // right after the commit. Returns (GPU ns, wall ns from commit, dispatches run).
+    let run = |n: u32, k: u32, during: &dyn Fn()| -> (u64, u128, u32) {
+        let hits = Shared::new(&device, &[0u32; 2]);
+        let counter = ClampCounter::new(&device).unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let mut batches = Vec::new();
+        for _ in 0..k {
+            let batch = translator.encode_bounded(&device, &cb, &source, &counter).unwrap().unwrap();
+            let rec = batch.record(0).unwrap();
+            cb.compute(&[
+                Compute::Pipeline { pipeline: &spin, threads_per_group: [64, 1, 1] },
+                Compute::Buffer { buffer: &table.0, offset: 0, index: 0 },
+                Compute::Buffer { buffer: &hits.0, offset: 0, index: 1 },
+                Compute::Bytes { bytes: &n.to_le_bytes(), index: 2 },
+                Compute::DispatchIndirect { arguments: rec.buffer, offset: rec.offset },
+            ]).unwrap();
+            batches.push(batch);
+        }
+        let start = std::time::Instant::now();
+        cb.commit();
+        during();
+        cb.wait().unwrap();
+        (cb.gpu_time_ns(), start.elapsed().as_nanos(), hits.words()[0])
+    };
+    // Calibrate one dispatch to at least 4 ms (each step at most about twice the last).
+    let mut n = 1u32 << 12;
+    let mut one = run(n, 1, &|| {}).0;
+    while one < 4_000_000 && n < 1 << 26 {
+        n *= 2;
+        one = run(n, 1, &|| {}).0;
+    }
+    assert!(one > 0 && one < 200_000_000, "one dispatch took {one} ns");
+    let k = u32::try_from(800_000_000 / one).unwrap().clamp(8, 400);
+    // Raised before the commit: nothing runs.
+    stop.raise();
+    let (_, _, before) = run(n, k, &|| {});
+    assert_eq!(before, 0, "a raised word must empty every record");
+    stop.lower();
+    // Raised 40 ms into a buffer of about 0.8 s.
+    let (gpu, wall, ran) = run(n, k, &|| {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        stop.raise();
+    });
+    stop.lower();
+    let full = u128::from(one) * u128::from(k);
+    println!("stop word: device={} n={n} one_ns={one} k={k} full_ns~{full} ran={ran} gpu_ns={gpu} wall_ns={wall}", device.name());
+    assert!(ran < k, "every dispatch ran ({ran} of {k}): the GPU did not see the word");
+    assert!(wall < full / 2, "draining took {wall} ns of about {full}");
+    // Lowered again: work runs.
+    let (_, _, after) = run(n, 2, &|| {});
+    assert_eq!(after, 2);
+}

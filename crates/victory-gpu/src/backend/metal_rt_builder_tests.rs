@@ -247,6 +247,7 @@ fn counted_native() -> victory_shader::native::NativeProgram {
 /// builder off (Box32Rehydration, run3-rtB-1129-1020).
 #[test]
 fn a_partial_last_group_on_metal_counts_only_its_lanes() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
     victory_shader::emit::set_metal_host();
