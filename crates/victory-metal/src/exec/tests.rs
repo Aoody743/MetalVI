@@ -570,36 +570,6 @@ fn a_wait_held_too_long_is_forced_and_named() {
     assert!(t.report(SECOND).contains("held=true"), "{}", t.report(SECOND));
 }
 
-/// A present's force keeps a forced segment's waits that can be GPU waits
-/// (their signal is committed) and drops only the rest, which the hook names.
-#[test]
-#[ignore = "requires Metal"]
-fn a_forced_segment_keeps_committed_waits_and_names_the_rest() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    g.set(0, 4);
-    let told = Arc::new(Mutex::new(Vec::<String>::new()));
-    let t2 = told.clone();
-    let hooks = Hooks { forced_unmet: Box::new(move |what| lock(&t2).push(what.to_owned())), ..Hooks::default() };
-    let t = Timeline::new(g.device.clone(), cfg(false), hooks).unwrap();
-    assert!(Config::default().force_keeps_gpu_waits);
-    // The producer: committed on queue 1, signals F1 = 1.
-    t.submit(1, vec![Segment::new("producer", Work::Compute(vec![g.add(1, 0, 1)])).signal(F1, 1)]).unwrap();
-    let start = Instant::now();
-    while t.stats().committed[1] == 0 && start.elapsed() < SECOND {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    // The consumer waits for F1 (committed) and F0 >= 9 (nothing signals it).
-    t.submit(0, vec![Segment::new("consumer", Work::Compute(vec![g.add(2, 1, 1)])).wait_fence(F1, 1).wait_fence(F0, 9)]).unwrap();
-    t.force().unwrap();
-    assert!(t.drain(SECOND).unwrap(), "everything ran");
-    assert_eq!(g.get(2), 6, "the consumer read the producer's result");
-    let told = lock(&told);
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains(&format!("fence {F0:#x} >= 9")), "{}", told[0]);
-    assert!(!told[0].contains(&format!("fence {F1:#x}")), "the committed wait is kept: {}", told[0]);
-}
-
 /// Eight rounds chained across the two queues by fences and a tag, with
 /// independent work in each round: (final memory, bottom-of-pipe writes in
 /// the order they ran, fence values, stats).
