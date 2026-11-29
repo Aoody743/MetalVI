@@ -40,6 +40,9 @@ pub(crate) enum Set {
     Constant(f32),
 }
 
+/// The stand-in when `VICTORY_AMBIENT` is unset.
+const DEFAULT: Set = Set::Constant(0.3);
+
 pub(crate) fn parse(set: &str) -> Set {
     let level = set.trim().strip_prefix("constant:").and_then(|t| t.trim().parse::<f32>().ok());
     match level {
@@ -52,6 +55,13 @@ fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
     *SET.get_or_init(|| {
         let raw = std::env::var("VICTORY_AMBIENT").unwrap_or_default();
+        // Unset: constant:0.3 since 2026-11-29 (runs amb1/amb2: black
+        // pixels 68-77% -> 32-35%, lower-half mean 0.03-0.05 -> 0.18, no
+        // blow-out, same frame time). `0` / `off` turn it off; unit tests
+        // keep it off. It still steps aside while the builder runs.
+        if raw.trim().is_empty() && !cfg!(test) {
+            return DEFAULT;
+        }
         let s = parse(&raw);
         if s == Set::Off && !raw.trim().is_empty() && !matches!(raw.trim(), "0" | "off") {
             tracing::warn!(value = %raw, "VICTORY_AMBIENT: only constant:<level> is on the Metal path; left off");
