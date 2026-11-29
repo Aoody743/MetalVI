@@ -896,11 +896,37 @@ fn target_frame(s: &Settings, frame: u64) -> Option<u64> {
         return Some(s.frame);
     }
     let seconds = s.seconds?;
-    if TARGET.load(Relaxed) == 0 && START.get().is_some_and(|t| t.elapsed().as_secs() >= seconds) {
+    let base = if from_3d() { base_3d(frame) } else { START.get().copied() };
+    if TARGET.load(Relaxed) == 0 && base.is_some_and(|t| t.elapsed().as_secs() >= seconds) {
         TARGET.store(frame + 2, Relaxed);
         tracing::warn!(frame = frame + 2, seconds, "frame package: frame chosen by time");
     }
     Some(TARGET.load(Relaxed)).filter(|&n| n != 0)
+}
+
+/// `VICTORY_METAL_PACKAGE_SECONDS_FROM=3d`: `VICTORY_METAL_PACKAGE_SECONDS`
+/// count from the first slow frame (a present 500 ms or more after the one
+/// before, past frame 300: the world's first 3D frames) instead of the
+/// backend's first submission. The intro's dialogue follows its audio, so
+/// a shot comes at the same time after 3D begins while the loading before
+/// it varies (runs amb1, char2A, char2B: "Do you know this guy?" 67, 62
+/// and 68 s after 3D began, 165, 122 and 121 s after the window opened).
+fn from_3d() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_PACKAGE_SECONDS_FROM").is_ok_and(|v| v == "3d"))
+}
+
+/// The first slow frame's present ([`from_3d`]), seen at the present of `frame`.
+fn base_3d(frame: u64) -> Option<std::time::Instant> {
+    static STATE: Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)> = Mutex::new((None, None));
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if st.1.is_none() && frame > 300 && st.0.is_some_and(|last| now.duration_since(last).as_millis() >= 500) {
+        st.1 = Some(now);
+        tracing::warn!(frame, "frame package: the first slow frame; seconds count from here");
+    }
+    st.0 = Some(now);
+    st.1
 }
 
 /// Runs since the last present (counted only while a package is set up).
