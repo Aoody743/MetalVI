@@ -1252,6 +1252,21 @@ fn read_entry(gpu: &MetalHeap, index: u32) -> Option<(DescriptorEntry, Option<[u
     Some((entry, strides))
 }
 
+/// For the count watch: the entry at `index` of our view heap whose buffer
+/// starts at GPU address `gpu` (what a dispatch bound as its heap), with
+/// the title heap it stands for. Never waits: `None` when the lock is busy.
+pub(crate) fn entry_by_buffer(gpu: u64, index: u32) -> Option<(usize, DescriptorEntry)> {
+    let guard = match PREP.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    guard.as_ref()?.heaps.iter().find_map(|(&key, h)| {
+        let heap = h.gpu.as_ref().filter(|g| g.buffer.gpu_address == gpu)?;
+        Some((key, read_entry(heap, index)?.0))
+    })
+}
+
 /// The old path's heap slot (its entry and stride words).
 fn old_slot(m: &MetalBackend, key: Key) -> Option<(DescriptorEntry, Option<[u32; 3]>)> {
     read_entry(lock(&m.heaps).get(&key.0)?, key.1)

@@ -1,32 +1,59 @@
 //! `VICTORY_METAL_COUNT_WATCH=<console hash prefix>[:<user word>:<descriptor offset>:<record stride>:<field offset>]`
 //! (diagnostic, off by default): for each direct dispatch of the compute
 //! pipelines whose name (`[compute <hash>]`) starts with the prefix, the
-//! loop bound the program reads from title memory is read at encode time and
-//! again when the command buffer completes, and logged.
+//! loop bound the program reads is read where the GPU reads it, when the
+//! command buffer is planned and again when it completes, and logged.
 //!
 //! The default recipe is `CS_CollectTriangles_Meshlets` (6b82bc7d22016cb5),
 //! whose outer loop runs `v2 += 1024` until `v2 >= s56` (0x0238..0x2d8c), with
-//! `s56` the first dword of the 52-byte record `t72[gid.z]`: user data word 5
-//! (s5) is the address of the program's second descriptor table (title
-//! memory, high dword 0), the buffer descriptor (V#) of t72 is at byte 0x20
-//! of it, and the record of group z is at `base + z * 52`. Three runs that
+//! `s56` the first dword of the 52-byte record `t72[gid.z]`
+//! (`s_buffer_load_dwordx2 s[56:57], s[36:39], gid.z * 52`). Three runs that
 //! reached the arrest scene stopped with this dispatch running away
 //! (CHAR3-HANDOFF section G): a count that is garbage, or that changes
 //! between our encoding and the GPU's read, would do that.
 //!
-//! One line per watched dispatch: the program, its groups, the table and
-//! records addresses, the descriptor's stride and record count, and per
-//! group z (at most 64) the value at encode and at completion; flagged when
-//! they differ or exceed `1 << 20`. Lines are rate-limited (the first 64,
-//! then powers of two); flagged ones have their own count. Off: one
-//! `OnceLock` read per command buffer, nothing else. Hooked into
-//! `work::reservation` (encoding) and `work::observe` (completion), so both
-//! the execution timeline and the synchronous path are covered without
-//! touching the execution layer.
+//! How t72 reaches the translated program: `s[36:39]` is loaded with
+//! `s_load_dwordx4 s[36:39], s[52:53], 0x20`, `s[52:53]` being user data
+//! word 5, the program's second descriptor table (root slot 1, a table:
+//! t71 at dword 0, t72 at dword 8, t73 at 16, ...). For a table the host
+//! passes the table's byte offset in the title's view heap (`draw.rs`
+//! `user_value`, `metal_prep::bind`), not a title address, and the
+//! translation turns the load into a view heap index
+//! (`emit/lower.rs` `heap_index`: `(word + 0x20) >> 5`). The GPU reads
+//! slot `index` of the Metal view heap the dispatch bound (`MetalCmd::heap`:
+//! the binding layer's own heap when `VICTORY_METAL_PREP=on`, else the
+//! record step's), an `IRDescriptorTableEntry` whose `gpu_va` is a no-copy
+//! wrapper of title memory ([`victory_metal::chunks`]: a chunk, a page, a
+//! span over title addresses or over a section's persistent view, or a
+//! span over a mirror of our own) and whose size bounds the read (past it
+//! the GPU reads zeros). The record of group z is at `gpu_va + z * 52`.
+//! (The console reading `word + 0x20` as a title address, as this watch
+//! once did, reads unrelated low memory.)
+//!
+//! So for each watched dispatch: the slot's entry, the wrapper behind its
+//! GPU address and the host address that wrapper shows ([`Chunks::backing_of`]),
+//! the title view the slot's descriptor names now, and per group z (at
+//! most 64) the dword the GPU reads (through the wrapper's host address)
+//! and the dword at the title address. Flagged: a count past `1 << 20`, a
+//! count that changed between planning and completion, a slot whose entry
+//! changed in between, a record the wrapper shows at another host address
+//! than the title's (an alias or a mirror) or from a span a remap made
+//! stale, and a wrapper that shows another value than title memory does.
+//! Lines are rate-limited (the first 64, then powers of two); flagged ones
+//! have their own count. Off: one `OnceLock` read per command buffer,
+//! nothing else. Hooked into `work::reservation` (planning) and
+//! `work::observe` (completion), so both the execution timeline and the
+//! synchronous path are covered without touching the execution layer.
+//! Nothing here waits for a lock: a busy one leaves the reading out (`?`).
+//!
+//! [`Chunks::backing_of`]: victory_metal::chunks::Chunks::backing_of
 
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use victory_metal::chunks::{Backing, Wrap};
+use victory_metal::ir::DescriptorEntry;
 
 use super::{MetalCmd, MetalOp};
 
@@ -34,7 +61,9 @@ use super::{MetalCmd, MetalOp};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Recipe {
     pub(crate) prefix: String,
+    /// The user data word holding the table (its byte offset in the view heap).
     pub(crate) user_word: u32,
+    /// The descriptor's byte offset in the table (the console load's offset).
     pub(crate) descriptor_offset: u64,
     pub(crate) stride: u64,
     pub(crate) field: u64,
@@ -44,6 +73,8 @@ pub(crate) struct Recipe {
 pub(crate) const SANE: u32 = 1 << 20;
 /// Groups in z read per dispatch, at most.
 const MOST_Z: u64 = 64;
+/// The console's view heap slot size, which the translation divides by.
+const SLOT_BYTES: u64 = 32;
 
 fn number(s: &str) -> Option<u64> {
     let s = s.trim();
@@ -82,38 +113,107 @@ fn recipe() -> Option<&'static Recipe> {
     .as_ref()
 }
 
-/// A dword of title memory, if committed.
-fn read_u32(va: u64) -> Option<u32> {
-    if va == 0 || !va.is_multiple_of(4) {
-        return None;
-    }
-    let _reading = crate::watch::title_memory_reading_range(va as usize, 4);
-    if victory_metal::chunks::committed_extent(va, 4) < 4 {
-        return None;
-    }
-    // SAFETY: committed, guarded against remapping while read; a racing
-    // write gives a torn value, which is what this watch is for.
-    Some(unsafe { std::ptr::read_volatile(va as *const u32) })
+/// The view heap slot the program reads the descriptor from: the table's
+/// byte offset in the heap (the user word) plus the load's offset, in
+/// 32-byte slots (`emit/lower.rs` `heap_index`).
+pub(crate) fn slot_index(word: u32, descriptor_offset: u64) -> u32 {
+    ((u64::from(word) + descriptor_offset) / SLOT_BYTES) as u32
 }
 
-/// The buffer descriptor (V#) words at `va`, decoded: base address, stride,
-/// record count.
-pub(crate) fn v_sharp(words: [u32; 4]) -> (u64, u32, u32) {
-    let base = u64::from(words[0]) | u64::from(words[1] & 0xffff) << 32;
-    let stride = (words[1] >> 16) & 0x3fff;
-    (base, stride, words[2])
+/// The bytes an entry lets the GPU read (`DescriptorEntry::buffer`'s size).
+fn entry_bytes(e: &DescriptorEntry) -> u64 {
+    if e.gpu_va == 0 { 0 } else { e.metadata & 0xffff_ffff }
+}
+
+/// One group's record, read once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Count {
+    pub(crate) z: u64,
+    /// What the GPU reads: through the wrapper's host address; `Some(0)`
+    /// past the entry's size (bounds-checked reads give zeros).
+    pub(crate) gpu: Option<u32>,
+    /// The dword at the title address of the record (the descriptor's view now).
+    pub(crate) title: Option<u32>,
+    /// Past the bytes the entry allows.
+    pub(crate) outside: bool,
+    /// The host address the GPU's read lands on, and the title address.
+    pub(crate) host: Option<u64>,
+    pub(crate) title_va: Option<u64>,
+}
+
+/// The t72 records of one dispatch as the GPU will read them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Records {
+    pub(crate) word: u32,
+    pub(crate) index: u32,
+    /// The slot's entry in the heap the dispatch bound (`None`: not found or busy).
+    pub(crate) entry: Option<DescriptorEntry>,
+    /// The title range the slot's descriptor names now.
+    pub(crate) title: Option<(u64, u64)>,
+    /// The wrapper behind the entry's first byte.
+    pub(crate) backing: Option<Backing>,
+    pub(crate) counts: Vec<Count>,
+}
+
+impl Records {
+    /// Some record the GPU reads from another host address than the title's.
+    fn elsewhere(&self) -> bool {
+        self.counts.iter().any(|c| matches!((c.host, c.title_va), (Some(h), Some(t)) if h != t))
+    }
+
+    /// Some record where the wrapper and title memory show different values.
+    fn mismatch(&self) -> bool {
+        self.counts.iter().any(|c| !c.outside && matches!((c.gpu, c.title), (Some(g), Some(t)) if g != t))
+    }
+
+    fn stale(&self) -> bool {
+        self.backing.is_some_and(|b| b.stale)
+    }
+}
+
+/// The records of groups z = 0..`z_count` (at most [`MOST_Z`]) for user
+/// word `word`, with the lookups given: `slot(index)` the entry in the
+/// bound heap and the title range its descriptor names; `backing(gpu)` the
+/// wrapper a GPU address lies in; `read_host` and `read_title` a dword of
+/// memory (`None`: not readable now).
+pub(crate) fn resolve(
+    r: &Recipe,
+    word: u32,
+    z_count: u64,
+    slot: impl FnOnce(u32) -> Option<(DescriptorEntry, Option<(u64, u64)>)>,
+    backing: impl Fn(u64) -> Option<Backing>,
+    read_host: impl Fn(u64) -> Option<u32>,
+    read_title: impl Fn(u64) -> Option<u32>,
+) -> Records {
+    let index = slot_index(word, r.descriptor_offset);
+    let (entry, title) = match slot(index) {
+        Some((e, t)) => (Some(e), t),
+        None => (None, None),
+    };
+    let first = entry.filter(|e| e.gpu_va != 0).and_then(|e| backing(e.gpu_va));
+    let counts = (0..z_count.min(MOST_Z))
+        .map(|z| {
+            let off = z * r.stride + r.field;
+            let title_va = title.and_then(|(start, end)| (start + off + 4 <= end).then_some(start + off));
+            let title_value = title_va.and_then(&read_title);
+            let Some(e) = entry else {
+                return Count { z, gpu: None, title: title_value, outside: false, host: None, title_va };
+            };
+            if off + 4 > entry_bytes(&e) {
+                return Count { z, gpu: Some(0), title: title_value, outside: true, host: None, title_va };
+            }
+            let host = backing(e.gpu_va + off).map(|b| b.host);
+            Count { z, gpu: host.and_then(&read_host), title: title_value, outside: false, host, title_va }
+        })
+        .collect();
+    Records { word, index, entry, title, backing: first, counts }
 }
 
 /// One watched dispatch.
 pub(crate) struct Watched {
     name: String,
     groups: [u64; 3],
-    table: u64,
-    base: u64,
-    v_stride: u32,
-    v_records: u32,
-    /// (z, address, value at encode).
-    at_encode: Vec<(u64, u64, Option<u32>)>,
+    at_encode: Records,
 }
 
 /// The program's user-data word `index` in `c`'s top level.
@@ -122,41 +222,87 @@ fn user_word(c: &MetalCmd, index: u32) -> Option<u32> {
     c.top.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
+/// A dword at `va` if committed now, never waiting for the mapping gate
+/// (the chunks lock may be held).
+fn read_now(va: u64) -> Option<u32> {
+    if va == 0 || !va.is_multiple_of(4) {
+        return None;
+    }
+    let _reading = crate::watch::title_memory_reading_now(va as usize, 4)?;
+    if victory_metal::chunks::committed_extent(va, 4) < 4 {
+        return None;
+    }
+    // SAFETY: committed, guarded against remapping while read (a mirror
+    // is only released under the chunks lock the caller holds); a racing
+    // write gives a torn value, which is what this watch is for.
+    Some(unsafe { std::ptr::read_volatile(va as *const u32) })
+}
+
+fn try_lock<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Slot `index` of the Metal view heap starting at GPU address `heap_gpu`
+/// (the binding layer's, else the record step's) and the title range the
+/// title heap's descriptor there names now.
+fn slot_of(m: &super::MetalBackend, heap_gpu: u64, index: u32) -> Option<(DescriptorEntry, Option<(u64, u64)>)> {
+    let (key, entry) = super::prep::entry_by_buffer(heap_gpu, index).or_else(|| {
+        let heaps = try_lock(&m.heaps)?;
+        heaps.iter().find_map(|(&key, h)| {
+            if h.buffer.gpu_address != heap_gpu || index >= h.count {
+                return None;
+            }
+            // SAFETY: index < count; a racing write replaces the entry,
+            // which a torn read shows as a changed one.
+            Some((key, unsafe { h.entries.add(index as usize).read_volatile() }))
+        })
+    })?;
+    let title = crate::descriptor::heap(key as crate::object::This)
+        .handle(index)
+        .and_then(crate::descriptor::view)
+        .and_then(|v| crate::descriptor::host::buffer_range(&v));
+    Some((entry, title))
+}
+
+/// The records of dispatch `c` as the GPU reads them now.
+fn records(r: &Recipe, c: &MetalCmd) -> Option<Records> {
+    let m = super::backend()?;
+    let word = user_word(c, r.user_word)?;
+    let heap_gpu = c.heap.as_ref().map_or(0, |b| b.gpu_address);
+    let chunks = try_lock(&m.chunks);
+    Some(resolve(
+        r,
+        word,
+        c.groups[2],
+        |index| slot_of(m, heap_gpu, index),
+        |gpu| chunks.as_ref()?.backing_of(gpu),
+        read_now,
+        read_now,
+    ))
+}
+
 fn watch(r: &Recipe, c: &MetalCmd) -> Option<Watched> {
     let name = c.pso.name.as_str();
     let hash = name.strip_prefix("[compute ")?;
     if !hash.to_ascii_lowercase().starts_with(&r.prefix) {
         return None;
     }
-    let table = u64::from(user_word(c, r.user_word)?);
-    let (base, v_stride, v_records, at_encode) = counts_at(r, table, c.groups[2]);
-    Some(Watched { name: name.to_string(), groups: c.groups, table, base, v_stride, v_records, at_encode })
-}
-
-/// The descriptor at `table + descriptor_offset` decoded, and the counts of
-/// groups z = 0..`z_count` (at most [`MOST_Z`]): (z, address, value).
-#[allow(clippy::type_complexity)]
-pub(crate) fn counts_at(r: &Recipe, table: u64, z_count: u64) -> (u64, u32, u32, Vec<(u64, u64, Option<u32>)>) {
-    let d = table + r.descriptor_offset;
-    let words = [read_u32(d), read_u32(d + 4), read_u32(d + 8), read_u32(d + 12)];
-    let (base, v_stride, v_records) = match words {
-        [Some(a), Some(b), Some(c), Some(e)] => v_sharp([a, b, c, e]),
-        _ => (0, 0, 0),
-    };
-    let counts = (0..z_count.min(MOST_Z))
-        .map(|z| {
-            let va = base + z * r.stride + r.field;
-            (z, va, if base == 0 { None } else { read_u32(va) })
-        })
-        .collect();
-    (base, v_stride, v_records, counts)
+    let at_encode = records(r, c)?;
+    Some(Watched { name: name.to_string(), groups: c.groups, at_encode })
 }
 
 /// Watched dispatches between their encoding and their completion, by
-/// operation (`Arc` address): the hooks sit in `work::reservation` (when a
-/// command buffer is planned) and `work::observe` (when it completed, or
-/// failed with no time), so the execution layer is not touched.
-static PENDING: std::sync::Mutex<Option<std::collections::HashMap<usize, Watched>>> = std::sync::Mutex::new(None);
+/// operation (`Arc` address), with the operation kept so that its
+/// bindings can be read again at completion: the hooks sit in
+/// `work::reservation` (when a command buffer is planned) and
+/// `work::observe` (when it completed, or failed with no time), so the
+/// execution layer is not touched.
+type Pending = std::collections::HashMap<usize, (Arc<MetalOp>, Watched)>;
+static PENDING: std::sync::Mutex<Option<Pending>> = std::sync::Mutex::new(None);
 /// Pending entries kept at most (dispatches that never complete are dropped
 /// past this).
 const MOST_PENDING: usize = 4096;
@@ -172,11 +318,10 @@ pub(crate) fn note_encode(ops: &[Arc<MetalOp>]) {
         }
         let Some(w) = watch(r, c) else { continue };
         // A count already past the bound: said now (the command buffer may never complete).
-        if w.at_encode.iter().any(|(_, _, v)| v.is_some_and(|v| v > SANE)) {
+        if w.at_encode.counts.iter().any(|c| c.gpu.is_some_and(|v| v > SANE)) {
             let n = FLAGGED.fetch_add(1, Relaxed);
             if due(n) {
-                tracing::warn!(n, name = %w.name, groups = ?w.groups, table = format_args!("{:#x}", w.table), records = format_args!("{:#x}", w.base),
-                    counts = ?w.at_encode.iter().map(|c| c.2).collect::<Vec<_>>(), "Metal count watch: a loop bound past 1<<20 at encode");
+                tracing::warn!(n, "Metal count watch: a loop bound past 1<<20 at encode: {}", line(&w, &w.at_encode, None, 0));
             }
         }
         let mut g = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,23 +329,23 @@ pub(crate) fn note_encode(ops: &[Arc<MetalOp>]) {
         if p.len() >= MOST_PENDING {
             p.clear();
         }
-        p.insert(key, w);
+        p.insert(key, (op.clone(), w));
     }
 }
 
 /// Hook (`work::observe`): the command buffer holding `ops` completed
 /// (`gpu_ns` 0: it failed or measured nothing).
 pub(crate) fn note_complete(ops: &[Arc<MetalOp>], gpu_ns: u64) {
-    if recipe().is_none() {
-        return;
-    }
-    let done: Vec<Watched> = {
+    let Some(r) = recipe() else { return };
+    let done: Vec<(Arc<MetalOp>, Watched)> = {
         let mut g = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = g.as_mut() else { return };
         ops.iter().filter_map(|op| p.remove(&(Arc::as_ptr(op) as usize))).collect()
     };
-    if !done.is_empty() {
-        complete(done, gpu_ns);
+    for (op, w) in done {
+        let MetalOp::Dispatch(c) = &*op else { continue };
+        let now = records(r, c);
+        complete(&w, now.as_ref(), gpu_ns);
     }
 }
 
@@ -211,112 +356,121 @@ fn due(n: u64) -> bool {
     n < 64 || n.is_power_of_two()
 }
 
-/// One dispatch's values: (z, at encode, at completion), and whether any
-/// differs or is past [`SANE`].
-pub(crate) fn judge(values: &[(u64, Option<u32>, Option<u32>)]) -> (bool, bool) {
-    let differs = values.iter().any(|(_, a, b)| a != b);
-    let insane = values.iter().any(|(_, a, b)| a.is_some_and(|v| v > SANE) || b.is_some_and(|v| v > SANE));
-    (differs, insane)
+/// What is wrong with a dispatch's records, at planning and at completion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Flags {
+    /// A count the GPU reads past [`SANE`].
+    pub(crate) insane: bool,
+    /// A count the GPU reads changed in between.
+    pub(crate) changed: bool,
+    /// The slot's entry changed in between (the heap slot was written again
+    /// while the dispatch was in flight).
+    pub(crate) rewritten: bool,
+    /// The GPU reads a record from another host address than the title's
+    /// (an alias or a mirror).
+    pub(crate) elsewhere: bool,
+    /// The wrapper is a span a remap made stale.
+    pub(crate) stale: bool,
+    /// The wrapper and title memory show different values.
+    pub(crate) mismatch: bool,
 }
 
-/// When the command buffer completed (`gpu_ns` its GPU time): the same
-/// addresses read again, and the lines logged.
-pub(crate) fn complete(watched: Vec<Watched>, gpu_ns: u64) {
-    for w in watched {
-        let values: Vec<(u64, Option<u32>, Option<u32>)> =
-            w.at_encode.iter().map(|&(z, va, at)| (z, at, if w.base == 0 { None } else { read_u32(va) })).collect();
-        let (differs, insane) = judge(&values);
-        let flagged = differs || insane;
-        let n = if flagged { FLAGGED.fetch_add(1, Relaxed) } else { LINES.fetch_add(1, Relaxed) };
-        if !due(n) {
-            continue;
-        }
-        let shown: Vec<String> = values
-            .iter()
-            .map(|(z, a, b)| {
-                let f = |v: &Option<u32>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
-                if a == b { format!("z{z}={}", f(a)) } else { format!("z{z}={}->{}", f(a), f(b)) }
-            })
-            .collect();
-        let line = format!(
-            "{} groups {:?} table {:#x} records {:#x} (V# stride {} records {}) gpu {:.3} ms: {}",
-            w.name,
-            w.groups,
-            w.table,
-            w.base,
-            w.v_stride,
-            w.v_records,
-            gpu_ns as f64 / 1e6,
-            shown.join(" ")
-        );
-        if flagged {
-            tracing::warn!(n, differs, insane, "Metal count watch: {line}");
-        } else {
-            tracing::info!(n, "Metal count watch: {line}");
-        }
+impl Flags {
+    pub(crate) fn any(&self) -> bool {
+        self.insane || self.changed || self.rewritten || self.elsewhere || self.stale || self.mismatch
+    }
+}
+
+/// Judges one dispatch's records at planning (`a`) and completion (`b`).
+pub(crate) fn judge(a: &Records, b: Option<&Records>) -> Flags {
+    let all = || std::iter::once(a).chain(b);
+    Flags {
+        insane: all().any(|r| r.counts.iter().any(|c| c.gpu.is_some_and(|v| v > SANE))),
+        changed: b.is_some_and(|b| a.counts.iter().zip(&b.counts).any(|(x, y)| x.gpu != y.gpu)),
+        rewritten: b.is_some_and(|b| a.entry != b.entry),
+        elsewhere: all().any(Records::elsewhere),
+        stale: all().any(Records::stale),
+        mismatch: all().any(Records::mismatch),
+    }
+}
+
+fn wrap_name(w: Wrap) -> &'static str {
+    match w {
+        Wrap::Chunk => "chunk",
+        Wrap::Page => "page",
+        Wrap::Span => "span",
+        Wrap::MirrorSpan => "mirror span",
+    }
+}
+
+/// The log line of a dispatch (`b`: its records at completion).
+fn line(w: &Watched, a: &Records, b: Option<&Records>, gpu_ns: u64) -> String {
+    let opt = |v: Option<u32>| v.map_or_else(|| "?".to_string(), |v| v.to_string());
+    let shown: Vec<String> = a
+        .counts
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let y = b.and_then(|b| b.counts.get(i));
+            let mut s = if x.outside { format!("z{}=oob", x.z) } else { format!("z{}={}", x.z, opt(x.gpu)) };
+            if let Some(y) = y.filter(|y| y.gpu != x.gpu) {
+                s.push_str(&format!("->{}", opt(y.gpu)));
+            }
+            let last = y.unwrap_or(x);
+            if !last.outside && last.title != last.gpu {
+                s.push_str(&format!("(title {})", opt(last.title)));
+            }
+            s
+        })
+        .collect();
+    let entry = |r: &Records| match r.entry {
+        Some(e) => format!("entry {:#x}+{:#x}", e.gpu_va, entry_bytes(&e)),
+        None => "entry ?".to_string(),
+    };
+    let backing = match a.backing {
+        Some(k) => format!(
+            "{} host {:#x} (wrapper {:#x}+{:#x}){}",
+            wrap_name(k.wrap),
+            k.host,
+            k.start,
+            k.len,
+            if k.stale { " STALE" } else { "" }
+        ),
+        None => "backing ?".to_string(),
+    };
+    let title = a.title.map_or_else(|| "title ?".to_string(), |(s, e)| format!("title {s:#x}+{:#x}", e - s));
+    let then = match b {
+        Some(b) if b.entry != a.entry => format!(" -> {}", entry(b)),
+        _ => String::new(),
+    };
+    format!(
+        "{} groups {:?} word {:#x} slot {:#x} {}{then} {backing} {title} gpu {:.3} ms: {}",
+        w.name,
+        w.groups,
+        a.word,
+        a.index,
+        entry(a),
+        gpu_ns as f64 / 1e6,
+        shown.join(" ")
+    )
+}
+
+/// When the command buffer completed (`gpu_ns` its GPU time): the line,
+/// with the records read again (`now`).
+fn complete(w: &Watched, now: Option<&Records>, gpu_ns: u64) {
+    let flags = judge(&w.at_encode, now);
+    let n = if flags.any() { FLAGGED.fetch_add(1, Relaxed) } else { LINES.fetch_add(1, Relaxed) };
+    if !due(n) {
+        return;
+    }
+    let text = line(w, &w.at_encode, now, gpu_ns);
+    if flags.any() {
+        tracing::warn!(n, ?flags, "Metal count watch: {text}");
+    } else {
+        tracing::info!(n, "Metal count watch: {text}");
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_switch_parses_with_and_without_a_recipe() {
-        assert_eq!(parse(None), None);
-        assert_eq!(parse(Some("")), None);
-        assert_eq!(parse(Some("not-hex")), None);
-        let r = parse(Some("6B82BC7D")).unwrap();
-        assert_eq!((r.prefix.as_str(), r.user_word, r.descriptor_offset, r.stride, r.field), ("6b82bc7d", 5, 0x20, 52, 0));
-        let r = parse(Some("abcd:4:0x10:12:8")).unwrap();
-        assert_eq!((r.user_word, r.descriptor_offset, r.stride, r.field), (4, 0x10, 12, 8));
-        assert_eq!(parse(Some("abcd:4:0x10")), None, "a recipe has all four numbers");
-    }
-
-    #[test]
-    fn a_buffer_descriptor_decodes() {
-        // base 0x1_2345_6780, stride 52, 1000 records
-        let (base, stride, records) = v_sharp([0x2345_6780, 0x0001 | 52 << 16, 1000, 0]);
-        assert_eq!((base, stride, records), (0x1_2345_6780, 52, 1000));
-    }
-
-    #[test]
-    fn changed_and_insane_counts_are_flagged() {
-        assert_eq!(judge(&[(0, Some(5), Some(5)), (1, Some(7), Some(7))]), (false, false));
-        assert_eq!(judge(&[(0, Some(5), Some(6))]), (true, false));
-        assert_eq!(judge(&[(0, Some(SANE + 1), Some(SANE + 1))]), (false, true));
-        assert_eq!(judge(&[(0, None, Some(3))]), (true, false));
-    }
-
-    /// A descriptor table and its record list in memory of our own standing
-    /// in for title memory: the counts read where the V# points; a table in
-    /// memory that is not committed reads nothing (and does not fault).
-    #[test]
-    fn the_counts_are_read_where_the_descriptor_points() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        // SAFETY: a fresh reservation of our own (test): the first 64 KiB committed.
-        let mem = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE, PAGE_READWRITE) } as u64;
-        assert_ne!(mem, 0);
-        // SAFETY: inside the reservation.
-        assert_eq!(unsafe { VirtualAlloc(mem as *const core::ffi::c_void, 1 << 16, MEM_COMMIT, PAGE_READWRITE) } as u64, mem);
-        let (table, records) = (mem, mem + 0x1000);
-        let r = parse(Some("6b82")).unwrap();
-        // SAFETY: inside the committed part.
-        unsafe {
-            let d = (table + r.descriptor_offset) as *mut u32;
-            d.write(records as u32);
-            d.add(1).write((records >> 32) as u32 | 52 << 16);
-            d.add(2).write(3);
-            for z in 0..3u64 {
-                ((records + z * 52) as *mut u32).write(100 + z as u32);
-            }
-        }
-        let (base, stride, n, counts) = counts_at(&r, table, 3);
-        assert_eq!((base, stride, n), (records, 52, 3));
-        assert_eq!(counts.iter().map(|c| c.2).collect::<Vec<_>>(), vec![Some(100), Some(101), Some(102)]);
-        // A table past the committed part: nothing read.
-        let (base, _, _, counts) = counts_at(&r, mem + (1 << 17), 2);
-        assert_eq!(base, 0);
-        assert!(counts.iter().all(|c| c.2.is_none()));
-    }
-}
+#[path = "metal_count_watch_tests.rs"]
+mod tests;

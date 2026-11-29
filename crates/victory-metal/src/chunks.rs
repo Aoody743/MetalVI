@@ -193,6 +193,33 @@ pub type Alias = fn(u64, u64) -> Option<u64>;
 /// their neighbours: 4.4 GB of spans in 240 s, v0b-x1).
 pub type Mirror = fn(u64, u64) -> Option<(u64, u64, u64)>;
 
+/// The kind of wrapper a GPU address of title memory is in ([`Chunks::backing_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrap {
+    /// A whole 2 MiB chunk of title addresses.
+    Chunk,
+    /// One 64 KiB page of title addresses.
+    Page,
+    /// A span: over title addresses, or over an [`Alias`] (a section's
+    /// persistent view).
+    Span,
+    /// A span over a [`Mirror`] (a mapping of our own of the pages).
+    MirrorSpan,
+}
+
+/// Where the bytes behind a GPU address are ([`Chunks::backing_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Backing {
+    /// The host address of the byte the GPU address shows.
+    pub host: u64,
+    pub wrap: Wrap,
+    /// A span whose pages a remap changed (it still shows the old ones).
+    pub stale: bool,
+    /// The wrapper's first host address and length.
+    pub start: u64,
+    pub len: u64,
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Stats {
     pub whole: u64,
@@ -621,6 +648,36 @@ impl Chunks {
             .map(|(g, _, host)| host + (gpu_va - g))
     }
 
+    /// What the GPU address `gpu_va` shows, if it lies in a wrapper of title
+    /// memory: the host address and the kind of wrapper, and for a span
+    /// whether a remap made it stale. A linear walk with no allocation,
+    /// for diagnostics (the count watch).
+    pub fn backing_of(&self, gpu_va: u64) -> Option<Backing> {
+        let inside = |b: &Buffer| gpu_va >= b.gpu_address && gpu_va - b.gpu_address < b.len;
+        for (&chunk, w) in &self.chunks {
+            let va = self.base + chunk * CHUNK;
+            match w {
+                Wrapped::Whole(b) if inside(b) => {
+                    return Some(Backing { host: va + (gpu_va - b.gpu_address), wrap: Wrap::Chunk, stale: false, start: va, len: b.len });
+                }
+                Wrapped::Pages(pages) => {
+                    if let Some((&p, b)) = pages.iter().find(|(_, b)| inside(b)) {
+                        let start = va + p * PAGE;
+                        return Some(Backing { host: start + (gpu_va - b.gpu_address), wrap: Wrap::Page, stale: false, start, len: b.len });
+                    }
+                }
+                Wrapped::Whole(_) => {}
+            }
+        }
+        self.spans.iter().find(|(_, b)| inside(b)).map(|(&(s, e), b)| Backing {
+            host: s + (gpu_va - b.gpu_address),
+            wrap: if self.mirrors.is_mirror_span(&(s, e)) { Wrap::MirrorSpan } else { Wrap::Span },
+            stale: self.stale.contains(&(s, e)),
+            start: s,
+            len: b.len,
+        })
+    }
+
     /// Whether `[start, start+len)` is a live span exactly (a prewired view).
     pub fn is_span(&self, start: u64, len: u64) -> bool {
         start.checked_add(len).is_some_and(|end| self.spans.contains_key(&(start, end)))
@@ -893,6 +950,28 @@ mod span_tests {
         let (g, len, _) = wrapped[0];
         assert_eq!(chunks.title_va_of(g + len), None);
         assert_eq!(chunks.title_va_of(0x10), None);
+    }
+
+    /// `backing_of` names the span a view's GPU address lies in and the
+    /// host address it shows; a remap under the span marks it stale.
+    #[test]
+    fn backing_of_names_the_wrapper_and_its_host_address() {
+        crate::require_metal!();
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Ok(device) = Device::first() else { return };
+        let mut chunks = Chunks::sparse(&device).unwrap();
+        let bytes = 4usize << 20;
+        // SAFETY: a fresh allocation of our own, never freed (test).
+        let base = unsafe { VirtualAlloc(core::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        let gpu = chunks.window(base + 0x1234 * 4, 52);
+        assert_ne!(gpu, 0);
+        let b = chunks.backing_of(gpu).expect("in a span");
+        assert_eq!((b.host, b.wrap, b.stale), (base + 0x1234 * 4, Wrap::Span, false));
+        assert!(b.start <= b.host && b.host < b.start + b.len);
+        chunks.note_remap(base, PAGE);
+        assert!(chunks.backing_of(gpu).unwrap().stale);
+        assert_eq!(chunks.backing_of(0x10), None);
     }
 
     static TITLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
