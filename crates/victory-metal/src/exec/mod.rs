@@ -185,6 +185,18 @@ pub struct Config {
     /// CS_CollectTriangles_Meshlets runaways read a count the forced path
     /// may read early). `VICTORY_METAL_FORCE_WAITS=0`: the old way.
     pub force_keeps_gpu_waits: bool,
+    /// A command buffer the GPU has finished gives its in-flight budget
+    /// back at once, before its bookkeeping (measured-time learning,
+    /// bottom-of-pipe writes, fence signals into the title), so the encoder
+    /// can commit the next one meanwhile. What needs that bookkeeping done
+    /// (drains, idle, host work) still waits for it. `VICTORY_METAL_EARLY_SLOT=1`.
+    pub early_slot: bool,
+    /// A force (a present's drain) runs only segments already seen held at
+    /// the force before; the rest are marked and wait one more frame for
+    /// their values. Track B: the CS_CollectTriangles_Meshlets runaways
+    /// read counts in game memory, and a forced segment runs before the
+    /// title has written what it waits for. `VICTORY_METAL_FORCE_DEFER=1`.
+    pub force_defer: bool,
 }
 
 /// `VICTORY_METAL_FENCE_CHAIN`: `all` (or `1`) turns
@@ -217,6 +229,8 @@ impl Default for Config {
             faults: Faults::default(),
             held_force_ms: 0,
             force_keeps_gpu_waits: true,
+            early_slot: false,
+            force_defer: false,
         }
     }
 }
@@ -244,6 +258,8 @@ impl Config {
             encoder_stall_ms: env_u64("VICTORY_METAL_ENCODER_STALL_MS", 60_000).max(1),
             held_force_ms: env_u64("VICTORY_METAL_HELD_FORCE_MS", d.held_force_ms),
             force_keeps_gpu_waits: std::env::var("VICTORY_METAL_FORCE_WAITS").as_deref() != Ok("0"),
+            early_slot: std::env::var("VICTORY_METAL_EARLY_SLOT").as_deref() == Ok("1"),
+            force_defer: std::env::var("VICTORY_METAL_FORCE_DEFER").as_deref() == Ok("1"),
             max_segments_per_cb: if per_cb == 0 { usize::MAX } else { per_cb as usize },
             ..d
         }
@@ -391,6 +407,8 @@ pub struct Segment {
     /// outlives every use of its id here.
     keep: Vec<Kept>,
     forced: bool,
+    /// Seen held at one force already ([`Config::force_defer`]).
+    force_seen: bool,
     held_counted: bool,
 }
 
@@ -409,6 +427,7 @@ impl Segment {
             before: None,
             keep: Vec::new(),
             forced: false,
+            force_seen: false,
             held_counted: false,
         }
     }
@@ -616,6 +635,9 @@ struct QueueShared {
     chain: SharedEvent,
     fence: Fence,
     in_flight: Mutex<(u32, u64)>,
+    /// Of `in_flight`: command buffers the GPU has finished whose budget was
+    /// given back early ([`Config::early_slot`]), bookkeeping not done yet.
+    early: Mutex<(u32, u64)>,
     /// When each command buffer in flight was committed (oldest first; the
     /// completion thread finishes them in order), and when the last one
     /// completed: a drain's measure of GPU progress.
@@ -941,6 +963,18 @@ impl Inner {
             Ok(())
         })();
         let failed = ok.is_err();
+        // The GPU is done with it: its budget can go to the next one now.
+        let early = self.cfg.early_slot && !failed && !self.cfg.sync;
+        if early {
+            {
+                let mut e = lock(&qs.early);
+                e.0 += 1;
+                e.1 += flight.estimate_ns;
+            }
+            if let Some(w) = lock(&self.wake).as_ref() {
+                let _ = w.send(Msg::Progress);
+            }
+        }
         if let Err(reason) = ok {
             self.fault(reason);
         }
@@ -988,6 +1022,13 @@ impl Inner {
         *lock(&qs.done_at) = Instant::now();
         self.progressed();
         lock(&qs.ring).fifo.give_back(flight.ring);
+        // `early` first: in between, the budget counts this one again (a
+        // stall at worst), never one too few.
+        if early {
+            let mut e = lock(&qs.early);
+            e.0 = e.0.saturating_sub(1);
+            e.1 = e.1.saturating_sub(flight.estimate_ns);
+        }
         {
             let mut f = lock(&qs.in_flight);
             f.0 -= 1;
@@ -1017,6 +1058,7 @@ impl Timeline {
                 chain: SharedEvent::new(&device)?,
                 fence: Fence::new(&device)?,
                 in_flight: Mutex::new((0, 0)),
+                early: Mutex::new((0, 0)),
                 committed_at: Mutex::new(VecDeque::new()),
                 done_at: Mutex::new(Instant::now()),
                 writes_out: std::sync::atomic::AtomicU64::new(0),
@@ -1444,9 +1486,14 @@ impl Encoder {
                     Msg::Submit(q, segs) => self.pending[q].extend(segs),
                     Msg::Progress => {}
                     Msg::Force => {
+                        let defer = self.inner.cfg.force_defer;
                         for q in &mut self.pending {
                             for s in q.iter_mut() {
-                                s.forced = true;
+                                if !defer || s.force_seen {
+                                    s.forced = true;
+                                } else {
+                                    s.force_seen = true;
+                                }
                             }
                         }
                     }
@@ -1724,12 +1771,17 @@ impl Encoder {
         };
         let (front_estimate, front_host) = (front.estimate_ns, matches!(front.work, Work::Host(_)));
         let (in_flight, in_flight_ns) = *lock(&qs.in_flight);
+        // The budget counts what the GPU has not finished ([`Config::early_slot`]).
+        let (gpu_flight, gpu_ns) = {
+            let e = *lock(&qs.early);
+            (in_flight.saturating_sub(e.0), in_flight_ns.saturating_sub(e.1))
+        };
         if !cfg.sync
-            && (in_flight >= cfg.max_in_flight
-                || (in_flight > 0 && in_flight_ns + front_estimate.min(cfg.in_flight_ns) > cfg.in_flight_ns))
+            && (gpu_flight >= cfg.max_in_flight
+                || (gpu_flight > 0 && gpu_ns + front_estimate.min(cfg.in_flight_ns) > cfg.in_flight_ns))
         {
             lock(&inner.stats).budget_stalls += 1;
-            self.block(q, if in_flight >= cfg.max_in_flight { Blocked::InFlightBuffers } else { Blocked::InFlightTime });
+            self.block(q, if gpu_flight >= cfg.max_in_flight { Blocked::InFlightBuffers } else { Blocked::InFlightTime });
             return false;
         }
         let ready = match self.ready(front) {

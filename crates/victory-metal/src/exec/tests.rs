@@ -600,6 +600,67 @@ fn a_forced_segment_keeps_committed_waits_and_names_the_rest() {
     assert!(!told[0].contains(&format!("fence {F1:#x}")), "the committed wait is kept: {}", told[0]);
 }
 
+/// `early_slot`: a finished command buffer whose bookkeeping (here a slow
+/// bottom-of-pipe write) is still running gives its in-flight budget back,
+/// so the next one is committed meanwhile; without it the next one waits.
+/// Drains still wait for the bookkeeping.
+#[test]
+#[ignore = "requires Metal"]
+fn an_early_slot_lets_the_next_command_buffer_commit_during_bookkeeping() {
+    for early in [true, false] {
+        let _pool = Pool::new();
+        let g = Gpu::new();
+        g.set(0, 4);
+        let t = Timeline::new(g.device.clone(), Config { max_in_flight: 1, early_slot: early, ..cfg(false) }, Hooks::default()).unwrap();
+        let writing = Arc::new(AtomicU64::new(0));
+        let (w1, w2) = (writing.clone(), writing.clone());
+        t.submit(0, vec![Segment::new("first", Work::Compute(vec![g.add(1, 0, 1)])).write(None, move || {
+            w1.store(1, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(300));
+            w1.store(2, Ordering::Release);
+        })]).unwrap();
+        t.submit(0, vec![Segment::new("second", Work::Compute(vec![g.add(2, 0, 2)])).write(None, move || {
+            w2.store(3, Ordering::Release);
+        })]).unwrap();
+        // Until the slow write has begun.
+        let start = Instant::now();
+        while writing.load(Ordering::Acquire) == 0 && start.elapsed() < SECOND {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let committed_during = t.stats().committed[0];
+        assert!(t.drain(SECOND).unwrap(), "everything ran");
+        assert_eq!(writing.load(Ordering::Acquire), 3, "the drain waited for every write, in order");
+        assert_eq!((g.get(1), g.get(2)), (5, 6));
+        if early {
+            assert_eq!(committed_during, 2, "the second was committed during the first's bookkeeping");
+        } else {
+            assert_eq!(committed_during, 1, "without early_slot the second waits for the first's bookkeeping");
+        }
+    }
+    assert!(!Config::default().early_slot, "off by default");
+}
+
+/// `force_defer`: the first force only marks a held segment (the drain
+/// says held), the second runs it.
+#[test]
+#[ignore = "requires Metal"]
+fn a_deferred_force_runs_a_held_segment_at_the_second_force() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    g.set(0, 4);
+    let t = Timeline::new(g.device.clone(), Config { force_defer: true, ..cfg(false) }, Hooks::default()).unwrap();
+    t.submit(0, vec![Segment::new("waits", Work::Compute(vec![g.add(1, 0, 1)])).wait_fence(F0, 9)]).unwrap();
+    t.force().unwrap();
+    assert!(!t.drain(SECOND).unwrap(), "held after the first force");
+    assert_eq!(g.get(1), 0, "not run yet");
+    t.force().unwrap();
+    assert!(t.drain(SECOND).unwrap(), "run at the second force");
+    assert_eq!(g.get(1), 5);
+    assert_eq!(t.stats().forced, 1);
+    assert!(!Config::default().force_defer, "off by default");
+}
+
 /// Eight rounds chained across the two queues by fences and a tag, with
 /// independent work in each round: (final memory, bottom-of-pipe writes in
 /// the order they ran, fence values, stats).
