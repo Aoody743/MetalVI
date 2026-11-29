@@ -1041,8 +1041,12 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
 /// Hook (`queue::present`): frame `frame` was presented; starts the
 /// recording after frame n-1 and writes it out at frame n.
 pub(crate) fn frame_presented(frame: u64) {
-    #[cfg(feature = "diagnostics")]
+    // Not the package's own work, but its once-a-present hook
+    // (`queue.rs`): stale texture copies (`metal_texture::recheck`, and
+    // in diagnostics builds `stale`).
     if let Some(m) = super::BACKEND.get().and_then(Option::as_ref) {
+        crate::backend::metal_texture::recheck::tick(m, frame);
+        #[cfg(feature = "diagnostics")]
         crate::backend::metal_texture::stale::tick(m, frame);
     }
     let Some(s) = settings() else { return };
