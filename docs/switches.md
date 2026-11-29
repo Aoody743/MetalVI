@@ -194,6 +194,7 @@
 | `VICTORY_METAL_EVENT_CHAIN` | 未设置：None / 空（可选） [bare read] | `VICTORY_METAL_SYNC`, `VICTORY_METAL_SERIAL`, `VICTORY_METAL_FUSE_MS` (default 250), `VICTORY_METAL_INFLIGHT` (2), `VICTORY_METAL_INFLIGHT_MS` (200), `VICTORY_METAL_HANG_MS` (2000), `VICTORY_METAL_ENCODER_STALL_MS` (60000), `VICTORY_META… | crates/victory-metal/src/exec/mod.rs:200 | direct |
 | `VICTORY_METAL_INFLIGHT` | 未设置：2（1..=16） | 执行时间线每个队列在途的命令缓冲数。（手工核对） | crates/victory-metal/src/exec/mod.rs:202 | helper |
 | `VICTORY_METAL_INFLIGHT_MS` | 未设置：200（2026-11-29 前为 50） | 时间线每个队列在途的估计 GPU 时间上限（ms）；`VICTORY_METAL_INFLIGHT`（默认 2）是在途命令缓冲数。熔断仍按实测时间限制每个命令缓冲。（手工补录） | crates/victory-metal/src/exec/mod.rs:203 | helper |
+| `VICTORY_METAL_FENCE_CHAIN` | 未设置：关（只有全是直接分发的命令缓冲用队列 fence 排序）；`all`（或 `1`）：开 | LAT-1：时间线每个有编码器的命令缓冲（render、blit、闭包编码的也算）都用队列的 `MTLFence` 串起来（`serialize_encoders`），下一个命令缓冲等这个 fence，不再等 chain 事件；没有编码器的（只有 signal/wait）仍等 chain 事件，放在它的 signal 之前。游戏里 chain 事件让同队列两个已提交的命令缓冲之间 GPU 空闲 p50 200–300 µs，fence 约 25 µs。`VICTORY_METAL_EVENT_CHAIN=1` 优先（全部用事件）。建议配 `VICTORY_METAL_INFLIGHT=4` 做 A/B。（手工补录） | crates/victory-metal/src/exec/mod.rs | direct |
 | `VICTORY_METAL_CB_MAX_MS` | 未设置：50 | 执行时间线收集一个命令缓冲时的估计时间上限（毫秒）。（手工核对） | crates/victory-metal/src/exec/mod.rs:204 | helper |
 | `VICTORY_METAL_HANG_MS` | 未设置：2000 | 执行时间线判定挂起的时间（毫秒）。（手工核对） | crates/victory-metal/src/exec/mod.rs:205 | helper |
 | `VICTORY_METAL_ENCODER_STALL_MS` | 未设置：60000 | 编码器停滞判定时间（毫秒）。（手工核对） | crates/victory-metal/src/exec/mod.rs:206 | helper |

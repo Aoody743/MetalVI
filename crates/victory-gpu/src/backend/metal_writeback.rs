@@ -402,10 +402,11 @@ impl MetalBackend {
     /// can write (UNORDERED) written back into title memory, all their
     /// subresources (F44). Textures the CPU fills are never written back:
     /// that would put a stale copy over the title's data.
-    pub(crate) fn writeback_all(&self, cb: &CommandBuffer) -> Result<()> {
+    /// How many textures it encoded.
+    pub(crate) fn writeback_all(&self, cb: &CommandBuffer) -> Result<usize> {
         const UNORDERED: u32 = 4;
         if !writeback_enabled() {
-            return Ok(());
+            return Ok(0);
         }
         let started = std::time::Instant::now();
         let candidates: Vec<(usize, std::sync::Arc<MetalTexture>)> = self
@@ -448,7 +449,7 @@ impl MetalBackend {
                 "Metal: writeback encoded"
             );
         }
-        Ok(())
+        Ok(n)
     }
 
     /// [`Self::writeback_all`]'s fast form: every texture's checks first,

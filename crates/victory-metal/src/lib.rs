@@ -472,7 +472,15 @@ pub enum Compute<'a> {
 /// fence that orders its encoders when [`CommandBuffer::serialize_encoders`]
 /// set one.
 #[derive(Clone)]
-pub struct CommandBuffer(Object, std::sync::Arc<std::sync::Mutex<EncodedWork>>, std::sync::Arc<std::sync::Mutex<Option<events::Fence>>>);
+pub struct CommandBuffer(Object, std::sync::Arc<std::sync::Mutex<EncodedWork>>, std::sync::Arc<std::sync::Mutex<Serial>>);
+
+/// [`CommandBuffer::serialize_encoders`]'s fence, and how many times an
+/// encoder took it (wait or update).
+#[derive(Default)]
+struct Serial {
+    fence: Option<events::Fence>,
+    uses: u64,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncodedWork {
@@ -506,13 +514,34 @@ impl CommandBuffer {
     /// `exec::tests::render_then_compute_in_one_command_buffer` and
     /// `compute_then_render_and_render_then_render` (compute then compute
     /// ran in order).
+    ///
+    /// A command buffer already serialized keeps its fence: one fence per
+    /// command buffer is all the ordering needs, and the execution timeline
+    /// sets its queue's fence first (`VICTORY_METAL_FENCE_CHAIN=all`), whose
+    /// last update in the command buffer before orders this one's first
+    /// encoder after it.
     pub fn serialize_encoders(&self, fence: events::Fence) {
-        *self.2.lock().unwrap_or_else(|e| e.into_inner()) = Some(fence);
+        let mut s = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        if s.fence.is_none() {
+            s.fence = Some(fence);
+        }
     }
 
-    /// The fence [`CommandBuffer::serialize_encoders`] set.
+    /// The fence [`CommandBuffer::serialize_encoders`] set (counted as used
+    /// by an encoder).
     pub(crate) fn serial_fence(&self) -> Option<events::Fence> {
-        self.2.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut s = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        if s.fence.is_some() {
+            s.uses += 1;
+        }
+        s.fence.clone()
+    }
+
+    /// How many times an encoder of this command buffer waited for or
+    /// updated the serial fence: 0 when no encoder was made through this
+    /// crate after [`CommandBuffer::serialize_encoders`].
+    pub fn serialized_encoders(&self) -> u64 {
+        self.2.lock().unwrap_or_else(|e| e.into_inner()).uses
     }
 
     /// Encodes a compute pass: the steps become winemetal's command chain

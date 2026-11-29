@@ -454,7 +454,9 @@ pub(crate) fn plan(
 /// read as a GPU fault (no GPU time).
 fn writeback(m: &'static super::MetalBackend) -> Segment {
     let encode = Box::new(move |e: &mut Encoding<'_>| -> victory_metal::Result<()> {
-        m.writeback_all(e.cb).map_err(|err| Error(format!("writeback: {err}")))?;
+        let t = std::time::Instant::now();
+        let textures = m.writeback_all(e.cb).map_err(|err| Error(format!("writeback: {err}")))?;
+        note_writeback(textures, t.elapsed());
         let (_, offset) = e.ring.reserve(4).ok_or_else(|| Error("ring slice too small for the writeback marker".into()))?;
         let mut blit = e.cb.blit_encoder()?;
         blit.fill_buffer(&e.ring.buffer, offset, 4, 0);
@@ -464,6 +466,27 @@ fn writeback(m: &'static super::MetalBackend) -> Segment {
     let mut seg = Segment::new("title writeback", Work::Encode { ring_bytes: victory_metal::exec::ring::ALIGN, groups: 0, encode });
     seg.describe = Some(Arc::new(|| "F44 writeback of the whitelisted UAV textures".into()));
     seg
+}
+
+/// Timeline writebacks (F44): how many, the encoder thread's time in
+/// `writeback_all` (ns), textures encoded. LAT-1: in the CB traces each
+/// took the encoder ~8 ms, with neither queue committing meanwhile.
+pub(crate) static WRITEBACKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn note_writeback(textures: usize, took: std::time::Duration) {
+    let ns = took.as_nanos() as u64;
+    let n = WRITEBACKS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let total = WRITEBACKS[1].fetch_add(ns, Ordering::Relaxed) + ns;
+    WRITEBACKS[2].fetch_add(textures as u64, Ordering::Relaxed);
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            n,
+            textures,
+            encode_us = ns / 1000,
+            mean_us = total / n / 1000,
+            "Metal: timeline writeback encoded on the encoder thread (F44; no commits meanwhile)"
+        );
+    }
 }
 
 /// Ops per command buffer through [`general_segments`]
