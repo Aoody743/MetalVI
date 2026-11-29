@@ -26,6 +26,56 @@ pub(crate) static GPU_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GPU_BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// Render passes `run_batch` encoded (draw runs, clears, rectangle clears).
 pub(crate) static RENDER_PASSES: AtomicU64 = AtomicU64::new(0);
+/// Depth companion copies (colour <-> depth) and stencil twin copies
+/// (depth-stencil <-> twins) encoded, and the bytes each moved through its
+/// staging buffer (the replay's `timing:` line).
+pub(crate) static COMPANION_COPIES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static COMPANION_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TWIN_COPIES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TWIN_BYTES: AtomicU64 = AtomicU64::new(0);
+/// `VICTORY_FRAMEPKG_TIMING=cb`: every completed command buffer, recorded
+/// while `Some` (frame-package replays only; off it costs one relaxed load
+/// per command buffer).
+static CB_RECORD: std::sync::Mutex<Option<Vec<CbRecord>>> = std::sync::Mutex::new(None);
+static CB_RECORD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CB_RECORD_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// One completed command buffer: label, GPU time, render passes encoded
+/// since the previous record (exact with `VICTORY_METAL_SYNC=1`), and its
+/// ops (the `Arc` addresses, matched by the replay to package ops).
+#[derive(Clone, Debug)]
+pub(crate) struct CbRecord {
+    pub(crate) label: &'static str,
+    pub(crate) gpu_ns: u64,
+    /// GPU start and end timestamps (ns on the GPU clock).
+    pub(crate) interval: (u64, u64),
+    pub(crate) passes: u64,
+    pub(crate) ops: Vec<usize>,
+}
+
+/// Whether [`cb_record`] keeps anything.
+pub(crate) fn cb_recording() -> bool {
+    CB_RECORD_ON.load(Ordering::Relaxed)
+}
+
+/// Records a completed command buffer when [`CB_RECORD`] is on.
+pub(crate) fn cb_record(label: &'static str, ops: &[std::sync::Arc<super::MetalOp>], gpu_ns: u64, interval: (u64, u64)) {
+    let mut g = CB_RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = g.as_mut() {
+        let now = RENDER_PASSES.load(Ordering::Relaxed);
+        let passes = now - CB_RECORD_PASSES.swap(now, Ordering::Relaxed).min(now);
+        v.push(CbRecord { label, gpu_ns, interval, passes, ops: ops.iter().map(|o| std::sync::Arc::as_ptr(o) as usize).collect() });
+    }
+}
+
+/// Turns [`CB_RECORD`] on (empty) or off, returning what was recorded.
+pub(crate) fn cb_record_switch(on: bool) -> Vec<CbRecord> {
+    CB_RECORD_PASSES.store(RENDER_PASSES.load(Ordering::Relaxed), Ordering::Relaxed);
+    CB_RECORD_ON.store(on, Ordering::Relaxed);
+    let mut g = CB_RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *g, on.then(Vec::new)).unwrap_or_default()
+}
+
 /// The last non-empty counts reported (for tests).
 #[cfg(test)]
 pub(crate) static LAST: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());

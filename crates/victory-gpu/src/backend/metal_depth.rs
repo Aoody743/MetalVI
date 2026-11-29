@@ -99,6 +99,8 @@ impl DepthCompanion {
         }
         let staging = scratch.as_ref().unwrap();
         let size = [width, height, 1];
+        super::metal::diag::COMPANION_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        super::metal::diag::COMPANION_BYTES.fetch_add(u64::from(pitch), std::sync::atomic::Ordering::Relaxed);
         let mut blit = cb.blit_encoder()?;
         // A DSV reinterprets the storage bits. Do not numerically convert
         // R16Float to D16_UNORM or R32Uint to D32_FLOAT.
@@ -473,9 +475,11 @@ impl StencilTwin {
             *scratch = Some(device.private_buffer(u64::from(most))?);
         }
         let staging = scratch.as_ref().unwrap();
+        super::metal::diag::TWIN_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for (twin, bytes, option) in planes {
             let row = (width as u32 * bytes).next_multiple_of(256);
             let pitch = row * height as u32;
+            super::metal::diag::TWIN_BYTES.fetch_add(u64::from(pitch), std::sync::atomic::Ordering::Relaxed);
             let mut blit = cb.blit_encoder()?;
             if to_depth {
                 blit.copy_from_texture_to_buffer(twin, slice.into(), level.into(), [0; 3], size, staging, 0, row, pitch);

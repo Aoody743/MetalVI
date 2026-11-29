@@ -531,6 +531,8 @@ fn replay_package() {
                         draw::PDrawKind::Indirect { max, stride, .. } => format!("indirect max {max} stride {stride}"),
                         draw::PDrawKind::Mesh { groups } => format!("mesh {groups:?}"),
                         draw::PDrawKind::Vertices { count, instances, .. } => format!("vertices {count}x{instances}"),
+                        draw::PDrawKind::Geometry { args, groups, object_threads, mesh_threads, .. } => format!(
+                            "geometry args {args:02x?} groups {groups:?} object threads {object_threads:?} mesh threads {mesh_threads:?}"),
                         draw::PDrawKind::Indexed { count, instances, .. } => format!("indexed {count}x{instances}"),
                         k => format!("{:?}", std::mem::discriminant(k)),
                     };
@@ -568,6 +570,15 @@ fn replay_package() {
         let t = &report.gpu_times;
         println!("timing: total {:.3} ms GPU over {} ops, {} command buffers, {} render passes (pass merge {})",
             t.total_ns as f64 / 1e6, report.ops_run, t.buffers, t.passes, if crate::backend::metal::pass_merge::on() { "on" } else { "off" });
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            use crate::backend::metal::diag::{COMPANION_BYTES, COMPANION_COPIES, TWIN_BYTES, TWIN_COPIES};
+            println!("timing: depth companion copies {} ({:.1} MB), stencil twin copies {} ({:.1} MB) over the replay",
+                COMPANION_COPIES.load(Relaxed), COMPANION_BYTES.load(Relaxed) as f64 / 1e6, TWIN_COPIES.load(Relaxed), TWIN_BYTES.load(Relaxed) as f64 / 1e6);
+        }
+        if timing == super::inspect::Timing::Buffers {
+            println!("timing: GPU idle between command buffers of a step {:.3} ms", report.gpu_gap_ns as f64 / 1e6);
+        }
         for (key, ns, ops, buffers, passes) in t.table() {
             println!("timing: {:10.3} ms {:5.1}% ops {ops:5} buffers {buffers:5} passes {passes:5} {key}", ns as f64 / 1e6, 100.0 * ns as f64 / t.total_ns.max(1) as f64);
         }

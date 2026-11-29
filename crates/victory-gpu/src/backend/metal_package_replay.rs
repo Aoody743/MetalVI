@@ -397,6 +397,9 @@ pub(crate) struct Report {
     pub(crate) unplaced_title: u64,
     /// `VICTORY_FRAMEPKG_TIMING`: GPU time by pipeline (or run).
     pub(crate) gpu_times: super::inspect::GpuTimes,
+    /// `VICTORY_FRAMEPKG_TIMING=cb`: GPU idle between consecutive command
+    /// buffers of a step, summed.
+    pub(crate) gpu_gap_ns: u64,
 }
 
 /// Fake title-heap keys for the replayed heaps in `MetalBackend::heaps`.
@@ -1029,7 +1032,19 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
     let mut file = std::fs::File::open(pkg.dir.join("memory.bin")).map_err(|e| format!("memory.bin: {e}"))?;
     let inspect = &opts.inspect;
     let mut watcher = Watcher::new(pkg, inspect);
+    // `VICTORY_FRAMEPKG_WARM=1`: the whole package twice. Every run writes
+    // its recorded pages, textures and heap entries again, so the second
+    // pass starts from the same state with pipelines, memory and textures
+    // already touched once; only its GPU times are kept.
+    let passes = if inspect.warm { 2 } else { 1 };
+    for pass in 0..passes {
+    if pass > 0 {
+        println!("warm: second pass (the first pass's GPU times are dropped)");
+        r.report.gpu_times = Default::default();
+        r.report.gpu_gap_ns = 0;
+    }
     let mut number = 0u64;
+    let mut last_end = 0u64;
     'runs: for (run, ops) in &pkg.runs {
         let first = number;
         number += ops.len() as u64;
@@ -1039,6 +1054,10 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
         r.report.pages_written += write_epoch(pkg, &mut file, *run)? as u64;
         for v in pkg.texture_versions.iter().filter(|v| v.epoch == *run && !opts.inspect.alias.iter().any(|a| a.0 == v.id)) {
             let (Some(f), Some(def), Some(t)) = (texture_file.as_mut(), pkg.texture_defs.get(v.id as usize), r.textures.get(&v.id)) else { continue };
+            // (the second pass: a texture the GPU cannot write still holds it)
+            if pass > 0 && !def.writable() {
+                continue;
+            }
             let bytes = read_blob(f, v.offset, v.len)?;
             if draw::write_metal_texture(m, t, def, &bytes) {
                 r.report.texture_uploads += 1;
@@ -1063,14 +1082,58 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
                     println!("fill: texture {id} with {texel:02x?} before op #{n}: {}", fill_texture(m, &r, *id, texel));
                 }
             }
-            let ops: Vec<Arc<MetalOp>> = step.iter().filter_map(|(_, op)| r.op(op, &pipelines, &graphics)).map(Arc::new).collect();
+            let named: Vec<(u64, &POp, Arc<MetalOp>)> =
+                step.iter().filter_map(|(n, op)| r.op(op, &pipelines, &graphics).map(|o| (*n, *op, Arc::new(o)))).collect();
+            let ops: Vec<Arc<MetalOp>> = named.iter().map(|(_, _, o)| o.clone()).collect();
             r.report.ops_run += ops.len() as u64;
             let before = gpu_clock();
+            let buffers_mode = inspect.timing == super::inspect::Timing::Buffers;
+            let mut step_first = true;
+            if let Some(&(_, ms)) = step.first().and_then(|(n, _)| inspect.sleep.iter().find(|s| s.0 == *n)) {
+                println!("sleep: {ms} ms before op #{}", step[0].0);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            if buffers_mode {
+                metal::diag::cb_record_switch(true);
+            }
             if !ops.is_empty() && !m.run(&ops) {
                 r.report.failed_run = Some(*run);
                 break 'runs;
             }
-            if inspect.timing != super::inspect::Timing::Off && !ops.is_empty() {
+            if let [(n, _)] = step.as_slice() && inspect.repeat.contains(n) && !ops.is_empty() {
+                let first_ns = gpu_clock().0 - before.0;
+                let again = gpu_clock();
+                if !m.run(&ops) {
+                    r.report.failed_run = Some(*run);
+                    break 'runs;
+                }
+                println!("repeat: op #{n} first {:.3} ms again {:.3} ms", first_ns as f64 / 1e6, (gpu_clock().0 - again.0) as f64 / 1e6);
+            }
+            if buffers_mode {
+                let by_ptr: HashMap<usize, (u64, &POp)> = named.iter().map(|(n, op, o)| (Arc::as_ptr(o) as usize, (*n, *op))).collect();
+                for cb in metal::diag::cb_record_switch(false) {
+                    // GPU idle since the previous recorded command buffer
+                    // (encode, commit and the synchronous wait between them;
+                    // for a step's first, the uploads and pages before it too).
+                    let gap = if last_end > 0 && cb.interval.0 > last_end { cb.interval.0 - last_end } else { 0 };
+                    let first_of_step = std::mem::replace(&mut step_first, false);
+                    last_end = cb.interval.1;
+                    if !first_of_step {
+                        r.report.gpu_gap_ns += gap;
+                    }
+                    let mine: Vec<(u64, &POp)> = cb.ops.iter().filter_map(|p| by_ptr.get(p).copied()).collect();
+                    let list = mine.iter().map(|(n, op)| format!("#{n} {}", op_pipeline(op, pkg))).collect::<Vec<_>>().join("; ");
+                    println!("cb: run {run} {:.3} ms gap {:.3} passes {} ops {} [{}] {list}", cb.gpu_ns as f64 / 1e6, gap as f64 / 1e6, cb.passes, cb.ops.len(), cb.label);
+                    if mine.is_empty() {
+                        r.report.gpu_times.add(&format!("(no op) {}", cb.label), cb.gpu_ns, 0, 1, cb.passes);
+                    }
+                    let share = cb.gpu_ns / mine.len().max(1) as u64;
+                    for (i, (_, op)) in mine.iter().enumerate() {
+                        let (b, p) = if i == 0 { (1, cb.passes) } else { (0, 0) };
+                        r.report.gpu_times.add(&op_pipeline(op, pkg), share, 1, b, p);
+                    }
+                }
+            } else if inspect.timing != super::inspect::Timing::Off && !ops.is_empty() {
                 let (ns, buffers, passes) = gpu_clock();
                 let (ns, buffers, passes) = (ns - before.0, buffers - before.1, passes - before.2);
                 let key = match (inspect.timing, step.as_slice()) {
@@ -1087,6 +1150,10 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
             r.report.stopped_after = inspect.stop_after;
             break;
         }
+    }
+    if r.report.failed_run.is_some() {
+        break;
+    }
     }
     Ok(r.report)
 }

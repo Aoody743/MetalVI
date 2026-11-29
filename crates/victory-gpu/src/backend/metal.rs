@@ -512,6 +512,9 @@ fn complete_checked(
     diag::LAST_GPU_NS.store(gpu_ns, std::sync::atomic::Ordering::Relaxed);
     diag::GPU_NS_TOTAL.fetch_add(gpu_ns, std::sync::atomic::Ordering::Relaxed);
     diag::GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if diag::cb_recording() {
+        diag::cb_record(label, ops, gpu_ns, cb.gpu_interval_ns());
+    }
     work::observe(ops, gpu_ns);
     work::gpu_busy(gpu_ns, ops);
     if super::metal_split::on() {

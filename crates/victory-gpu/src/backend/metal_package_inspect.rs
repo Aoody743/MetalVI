@@ -22,6 +22,24 @@
 //!   (`GPUEndTime - GPUStartTime`) is summed by pipeline; the table is
 //!   printed at the end (`timing:` lines). `=run`: by run, ops batched as
 //!   without it (the frame's own batching, less per-op overhead).
+//!   `=cb`: batched as `=run`, and every command buffer the backend
+//!   completes is printed (`cb:` lines: GPU time, render passes, its ops by
+//!   package number and pipeline), with its time split evenly over its ops
+//!   into the by-pipeline table (where the time goes with the frame's own
+//!   batching and `VICTORY_METAL_PASS_MERGE`).
+//! - `VICTORY_FRAMEPKG_WARM=1`: the whole package is replayed twice (each
+//!   run puts its recorded pages, heap entries and the textures the GPU
+//!   may write back, so the second pass starts from the same state; a
+//!   read-only texture still holds what it was given) and only the second pass's GPU
+//!   times are kept: a frame's cost without the first touch of pipelines,
+//!   memory and textures, as in a game that draws the frame again and again.
+//! - `VICTORY_FRAMEPKG_SLEEP=<op>:<ms>,..`: the CPU sleeps that long right
+//!   before op `<op>` (run alone): how a GPU left idle (its clocks and
+//!   power state) shows in the next command buffer's GPU time.
+//! - `VICTORY_FRAMEPKG_REPEAT=<op>,..`: those ops run alone and then once
+//!   more right after (`repeat:` lines with both GPU times): whether an
+//!   op's time is its own or a first touch of what it reads. The second run
+//!   changes what the op leaves (a diagnostic, not for pixel comparisons).
 //! - `VICTORY_FRAMEPKG_FILL=<op>:<texture>:<hex texel>,..`: an experiment:
 //!   right before op `<op>` (run alone, as with `_STEP`) every texel of
 //!   the texture (all levels and slices) is set to the given bytes
@@ -48,6 +66,12 @@ pub(crate) struct Inspect {
     pub(crate) fill: Vec<(u64, u32, Vec<u8>)>,
     /// `VICTORY_FRAMEPKG_ALIAS`: (view texture, source texture).
     pub(crate) alias: Vec<(u32, u32)>,
+    /// `VICTORY_FRAMEPKG_REPEAT`: ops run twice.
+    pub(crate) repeat: Vec<u64>,
+    /// `VICTORY_FRAMEPKG_WARM`: the package twice, the second pass timed.
+    pub(crate) warm: bool,
+    /// `VICTORY_FRAMEPKG_SLEEP`: (before op, milliseconds).
+    pub(crate) sleep: Vec<(u64, u64)>,
 }
 
 /// `VICTORY_FRAMEPKG_TIMING`.
@@ -59,6 +83,8 @@ pub(crate) enum Timing {
     Ops,
     /// GPU time by run.
     Runs,
+    /// Batched as `Runs`; every command buffer recorded with its ops.
+    Buffers,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -106,6 +132,7 @@ impl Inspect {
             timing: match get("VICTORY_FRAMEPKG_TIMING").as_deref().map(str::trim) {
                 Some("1" | "ops") => Timing::Ops,
                 Some("run" | "runs") => Timing::Runs,
+                Some("cb" | "buffers") => Timing::Buffers,
                 _ => Timing::Off,
             },
             fill: get("VICTORY_FRAMEPKG_FILL").map_or_else(Vec::new, |v| {
@@ -119,6 +146,14 @@ impl Inspect {
                     Some((op, u32::try_from(tex).ok()?, texel))
                 }).collect()
             }),
+            sleep: get("VICTORY_FRAMEPKG_SLEEP").map_or_else(Vec::new, |v| {
+                v.split(',').filter_map(|e| {
+                    let (a, b) = e.split_once(':')?;
+                    Some((number(a)?, number(b)?.min(10_000)))
+                }).collect()
+            }),
+            warm: get("VICTORY_FRAMEPKG_WARM").as_deref().map(str::trim) == Some("1"),
+            repeat: get("VICTORY_FRAMEPKG_REPEAT").map_or_else(Vec::new, |v| v.split(',').filter_map(number).collect()),
             alias: get("VICTORY_FRAMEPKG_ALIAS").map_or_else(Vec::new, |v| {
                 v.split(',').filter_map(|e| {
                     let (a, b) = e.split_once(':')?;
@@ -138,7 +173,11 @@ impl Inspect {
 
     /// Whether op `n` runs on its own.
     pub(crate) fn alone(&self, n: u64) -> bool {
-        self.timing == Timing::Ops || self.step.is_some_and(|(a, b)| (a..b).contains(&n)) || self.fill.iter().any(|f| f.0 == n)
+        self.timing == Timing::Ops
+            || self.step.is_some_and(|(a, b)| (a..b).contains(&n))
+            || self.fill.iter().any(|f| f.0 == n)
+            || self.repeat.contains(&n)
+            || self.sleep.iter().any(|s| s.0 == n)
     }
 }
 
@@ -477,6 +516,12 @@ mod tests {
         let t = Inspect::parse(env(&[("VICTORY_FRAMEPKG_TIMING", "run")]));
         assert!(t.timing == Timing::Runs && !t.alone(0));
         assert_eq!(Inspect::parse(env(&[("VICTORY_FRAMEPKG_TIMING", "0")])).timing, Timing::Off);
+        let t = Inspect::parse(env(&[("VICTORY_FRAMEPKG_TIMING", "cb")]));
+        assert!(t.timing == Timing::Buffers && !t.alone(0) && !t.warm);
+        let t = Inspect::parse(env(&[("VICTORY_FRAMEPKG_WARM", "1"), ("VICTORY_FRAMEPKG_REPEAT", "3,0x10")]));
+        assert!(t.warm && t.repeat == [3, 16] && t.alone(3) && t.alone(16) && !t.alone(4));
+        let t = Inspect::parse(env(&[("VICTORY_FRAMEPKG_SLEEP", "7:200,x,9:99999")]));
+        assert!(t.sleep == [(7, 200), (9, 10_000)] && t.alone(7) && t.alone(9) && !t.alone(8));
         let f = Inspect::parse(env(&[("VICTORY_FRAMEPKG_FILL", "365:424:ffffffff, 0x10:7:00ff,bad,1:2:abc,1:2")]));
         assert_eq!(f.fill, vec![(365, 424, vec![0xff; 4]), (16, 7, vec![0, 0xff])]);
         assert!(f.alone(365) && f.alone(16) && !f.alone(366));
