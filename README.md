@@ -223,7 +223,7 @@ exceeds its cap is refused, which can cause missing resources or dropped draws.
 ## FAQ
 
 **Can I play GTA VI on my Mac with this today?**
-No. It loads the world and starts the story, but the picture is not correct yet and 3D runs at about one frame every 3–4 seconds.
+No. It loads the world and starts the story, but the picture is not correct yet and 3D runs at about one frame every ~1.2 seconds (~0.8 fps, stalls included).
 
 **Which Macs will it target?**
 Any Apple Silicon Mac on macOS 15 or later in principle; realistically an M1 Pro or better with 24 GB or more. Development and measurements are done on an M1 Max. See the [performance outlook](docs/performance-outlook.md) (predictions).

@@ -197,7 +197,7 @@ VICTORY_NO_HANG_WATCHDOG=1 \
 ## 常见问题
 
 **现在能在 Mac 上玩 GTA VI 吗？**
-不能。它能加载世界、开始剧情，但画面还不正确，3D 大约 3–4 秒才一帧。
+不能。它能加载世界、开始剧情，但画面还不正确，3D 大约 1.2 秒一帧（约 0.8 fps，含停顿）。
 
 **面向哪些 Mac？**
 原则上是 macOS 15 及以上的所有 Apple Silicon Mac；现实一点说，要 M1 Pro 或更好、24 GB 以上内存。开发和测量都在 M1 Max 上进行。见[性能展望](docs/performance-outlook.zh-CN.md)（预测）。
