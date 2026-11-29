@@ -1279,8 +1279,8 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        if !host.depth_bounds() || host.software() {
-            eprintln!("no host depth bounds support (or a software adapter, which claims it); skipped");
+        if !host.depth_bounds() {
+            eprintln!("no host depth bounds support; skipped");
             return;
         }
         // The CI runner's software adapter reports depth bounds support but
