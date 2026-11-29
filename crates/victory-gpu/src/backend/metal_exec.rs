@@ -19,16 +19,21 @@
 //!   nothing in flight may read memory being remapped, and the present reads
 //!   what the frame drew (the present itself is not on the timeline yet).
 //!
-//! * Stage 4 start: a part whose Metal ops are all compute dispatches (and
-//!   need no texture checks) is encoded straight into timeline command
-//!   buffers (`metal::exec_compute`): no `MetalBackend::run`, no submission
+//! * Stage 4: each part's ops are cut by how they can run
+//!   (`metal::exec_compute::plan`): runs of dispatches are encoded straight
+//!   into timeline command buffers (no `MetalBackend::run`, no submission
 //!   lock, no wait per command buffer, concurrent dispatch between title
-//!   barriers, overlap between the queues. `VICTORY_METAL_EXEC_COMPUTE=0`
-//!   sends those parts through `MetalBackend::run` too.
+//!   barriers, overlap between the queues); draws, clears, copies and
+//!   resolves go through `run_batch`'s encoding into timeline command
+//!   buffers, at most `VICTORY_METAL_EXEC_CHUNK_OPS` (256) ops each; only
+//!   buffer copies, read-backs, the ambient stand-in and traced dispatches
+//!   run through `MetalBackend::run` on the encoder thread.
+//!   `VICTORY_METAL_EXEC_COMPUTE=0` sends dispatches through `run_batch`'s
+//!   encoding too, `VICTORY_METAL_EXEC_DRAW=0` sends what would go there
+//!   through `MetalBackend::run`.
 //!
-//! Other parts (draws, clears, copies, texture checks) still run through
-//! `MetalBackend::run` on the encoder thread, one synchronous command buffer
-//! at a time. This module has not been run in the game.
+//! Real title submissions have run on this module in the V0 runs only,
+//! when every dispatch still went through `run_batch` (fixed since).
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -41,12 +46,18 @@ use crate::object::This;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_METAL_EXEC").as_deref() == Ok("1")
-            && crate::host::null_gpu()
-            && super::metal::backend().is_some()
-            && timeline().is_some();
+        // Unset: on since 2026-11-29 (validated in game with the
+        // independent preparation: no fuse or hang over 240 s runs, ~18%
+        // faster 3D frames), except while a frame package is recorded (the
+        // timeline's encoding bypasses the recorder) and in unit tests.
+        let wanted = match std::env::var("VICTORY_METAL_EXEC").as_deref() {
+            Ok("1") => true,
+            Ok(v) if !v.is_empty() => false,
+            _ => !cfg!(test) && !super::metal::package::recording_requested(),
+        };
+        let on = wanted && crate::host::null_gpu() && super::metal::backend().is_some() && timeline().is_some();
         if on {
-            tracing::warn!("VICTORY_METAL_EXEC=1: queues run on the stage 3 execution timeline (not validated in the game)");
+            tracing::warn!("Metal: queues run on the execution timeline (VICTORY_METAL_EXEC=0 for the synchronous path)");
         }
         on
     })
@@ -71,12 +82,20 @@ fn timeline() -> Option<&'static Timeline> {
                 // uploads, then residency.
                 prepare: Box::new(|| {
                     let Some(m) = super::metal::backend() else { return false };
+                    m.prewire_pending();
+                    m.retire_mirrors();
                     super::metal_texture::drain_remap_partial();
                     if !m.flush_uploads() {
                         return false;
                     }
                     m.commit_residency();
                     true
+                }),
+                // GPU busy: the frame split, and the periodic busy-share line
+                // (which showed 0% under EXEC=1 before: V0b, run 2).
+                completed: Box::new(|_q, start, end| {
+                    super::metal_split::gpu(start, end);
+                    super::metal::timeline_gpu_busy(end.saturating_sub(start));
                 }),
             };
             // One segment per command buffer: segments are already cut where
@@ -153,11 +172,13 @@ struct Owned<T>(T);
 // SAFETY: see above; each value is touched by one thread at a time.
 unsafe impl<T> Send for Owned<T> {}
 
-/// `ExecuteCommandLists` on the timeline (see the module comment).
-pub(crate) fn execute(kind: u32, lists: &[This]) {
+/// `ExecuteCommandLists` on the timeline (see the module comment), on
+/// title queue `queue` (its address, for the frame split's counts).
+pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
     let Some(t) = timeline() else { return };
     let q = queue_of(kind);
     let ops = crate::queue::metal_ops(lists);
+    super::metal_split::executed(queue, kind, lists.len(), ops.commands.len());
     let parts = crate::list::detach_parts(lists);
     let n = parts.len();
     let mut ops = Some(Owned(ops));
@@ -166,31 +187,35 @@ pub(crate) fn execute(kind: u32, lists: &[This]) {
         // The submission's Metal ops run with its last part, after every
         // wait (as `queue.rs` does with cuts).
         let mine = if k + 1 == n { ops.take() } else { None };
-        // Compute only: straight into timeline command buffers. The part's
-        // waits go on its first segment, its writes on its last.
+        // The part's ops cut by how each can run (`exec_compute::plan`):
+        // dispatches straight into timeline command buffers, draws and the
+        // like through run_batch's encoding, the rest on the old path. Its
+        // texture checks run before the first. The part's waits go on its
+        // first segment, its writes on its last.
         let mut segs: Vec<Segment> = match mine {
-            Some(Owned(ops)) if timeline_compute() && ops.textures.is_empty() && super::metal::exec_compute::compute_only(&ops.commands) => {
-                super::metal::exec_compute::segments(&ops.commands)
-            }
-            // Draws, clears, copies, resolves (and compute with texture
-            // checks): run_batch's encoding into timeline command buffers.
-            Some(Owned(ops)) if timeline_draw() && super::metal::exec_compute::encodable(&ops.commands)
-                && let Some(m) = super::metal::backend() =>
-            {
-                let textures = Owned(ops.textures.clone());
-                let before: Box<dyn FnOnce() + Send> = Box::new(move || {
-                    let textures = textures;
-                    for t in &textures.0 {
-                        t.refresh();
-                    }
+            Some(Owned(ops)) if !ops.commands.is_empty() && let Some(m) = super::metal::backend() => {
+                let before: Option<Box<dyn FnOnce() + Send>> = (!ops.textures.is_empty()).then(|| {
+                    let textures = Owned(ops.textures.clone());
+                    Box::new(move || {
+                        let textures = textures;
+                        for t in &textures.0 {
+                            t.refresh();
+                        }
+                    }) as Box<dyn FnOnce() + Send>
                 });
-                super::metal::exec_compute::general_segments(m, &ops.commands, Some(before))
+                let host = |commands: Vec<std::sync::Arc<super::metal::MetalOp>>| {
+                    let mine = Owned(crate::queue::MetalOps { commands, textures: Vec::new() });
+                    Segment::new("title part", Work::Host(Box::new(move || {
+                        let mine = mine;
+                        crate::queue::run_metal_checked(&mine.0)
+                    })))
+                };
+                super::metal::exec_compute::plan(m, &ops.commands, timeline_compute(), timeline_draw(), before, host)
             }
-            Some(mine) => vec![Segment::new("title part", Work::Host(Box::new(move || {
-                let mine = mine;
-                crate::queue::run_metal_checked(&mine.0)
-            })))],
-            None => vec![Segment::new("title part", Work::None)],
+            // Nothing for Metal (or no backend): only its waits and writes.
+            // (An empty part used to be host work: it held its queue until
+            // everything before it had completed, for nothing.)
+            _ => vec![Segment::new("title part", Work::None)],
         };
         let mut seg = segs.pop().expect("at least one segment");
         {
@@ -220,6 +245,8 @@ pub(crate) fn execute(kind: u32, lists: &[This]) {
         segments.extend(segs);
         segments.push(seg);
     }
+    // Blocks only when the encoder is `max_pending` segments behind.
+    let _split = super::metal_split::scope(super::metal_split::B::Wait);
     if let Err(e) = t.submit(q, segments) {
         tracing::warn!(error = %e, "Metal: submission refused by the execution timeline");
     }
@@ -262,6 +289,7 @@ pub(crate) fn drain(force: bool, why: &'static str) {
         return;
     }
     let Some(t) = timeline() else { return };
+    let _split = super::metal_split::scope(super::metal_split::B::Wait);
     if force {
         let _ = t.force();
     }
@@ -274,10 +302,12 @@ pub(crate) fn drain(force: bool, why: &'static str) {
                 tracing::info!(why, "Metal: execution timeline holds work at waits (none in flight)");
             }
         }
-        // Stopped, or work still on the GPU after 5 s: hung. What comes next
-        // (a page remap, a present) must not run beside it, so everything
-        // stops; the timeline releases its events so nothing it committed
-        // waits forever.
+        // Stopped, or committed work made no GPU progress for 5 s (hung), or
+        // the timeline made no progress at all for `VICTORY_METAL_ENCODER_
+        // STALL_MS` (default 60 s). Encoder time alone (a big batch, host
+        // work) is not a hang (V0 R3). What comes next (a page remap, a
+        // present) must not run beside a hang, so everything stops; the
+        // timeline releases its events so nothing it committed waits forever.
         Err(e) => {
             tracing::error!(why, error = %e, in_flight = ?t.in_flight(), "Metal safety stop: execution timeline did not drain");
             super::metal::stop_submissions("execution timeline did not drain");
@@ -295,20 +325,47 @@ pub(crate) fn drain(force: bool, why: &'static str) {
             gpu_tag_waits = s.gpu_tag_waits,
             gpu_fence_waits = s.gpu_fence_waits,
             budget_stalls = s.budget_stalls,
+            blocked_ms = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.ns[c as usize] / 1_000_000)).collect::<Vec<_>>().join(","),
+            blocked_n = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.stretches[c as usize])).collect::<Vec<_>>().join(","),
             barriers = s.barriers,
             barriers_elided = s.barriers_elided,
             timeline_dispatches = super::metal::exec_compute::ENCODED[0].load(std::sync::atomic::Ordering::Relaxed),
             timeline_indirect = super::metal::exec_compute::ENCODED[1].load(std::sync::atomic::Ordering::Relaxed),
             timeline_other_ops = super::metal::exec_compute::GENERAL[0].load(std::sync::atomic::Ordering::Relaxed),
+            routed = ?super::metal::exec_compute::ROUTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)),
             d3d12_prep = ?crate::draw::metal_prep(),
             "Metal: execution timeline"
         );
     }
 }
 
+/// The timeline's counters for the frame split (`None` when it is off).
+pub(crate) fn split_counters() -> Option<super::metal_split::Timeline> {
+    if !on() {
+        return None;
+    }
+    let s = timeline()?.counters();
+    let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+    Some(super::metal_split::Timeline {
+        encode_ns: s.encode_ns,
+        callback_ns: s.callback_ns,
+        commit_gate_ns: s.commit_gate_ns,
+        host_ns: s.host_ns,
+        blocked_ns: s.blocked.ns,
+        blocked_n: s.blocked.stretches,
+        budget_stalls: s.budget_stalls,
+        committed: [at(&s.committed, 0), at(&s.committed, 1)],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_causes_match_the_timeline() {
+        assert_eq!(exec::Blocked::ALL.map(exec::Blocked::name), crate::backend::metal_split::CAUSES);
+    }
 
     #[test]
     fn queue_kinds_map_to_timelines() {

@@ -35,6 +35,7 @@ impl Shared {
                 object,
                 gpu_address: info.gpu_address,
                 len: len as u64,
+                clones: None,
             },
             ptr,
         )
@@ -725,6 +726,7 @@ fn wine_gpu_readback() {
 
 #[test]
 fn clamps_oversized_dispatch_groups() {
+    crate::require_metal!();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
     let translator = IndirectTranslator::new(&device).unwrap();
@@ -772,6 +774,10 @@ fn clamps_oversized_dispatch_groups() {
 // Only translate two constant records and blit 40 bytes. Never execute the
 // translated draws/dispatches, even if the translator itself regresses.
 fn check_work_clamp<const N: usize>(kind: IndirectKind, input: [u32; N], expected: [u32; 10]) {
+    check_work_clamp_counted(kind, input, expected, 1);
+}
+
+fn check_work_clamp_counted<const N: usize>(kind: IndirectKind, input: [u32; N], expected: [u32; 10], clamped: u32) {
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
@@ -789,16 +795,18 @@ fn check_work_clamp<const N: usize>(kind: IndirectKind, input: [u32; N], expecte
     cb.wait().unwrap();
     assert_eq!(dst.words(), expected);
     assert_eq!(src.words(), input);
-    assert_eq!(unsafe { counter.completed_count() }, 1);
+    assert_eq!(unsafe { counter.completed_count() }, clamped);
 }
 
 #[test]
 fn counted_dispatch_clamp() {
+    crate::require_metal!();
     check_work_clamp(IndirectKind::Dispatch, [9, 8, 2, 0, 2, 2, 1, 0], [9, 3, 1, 0, 0, 2, 2, 1, 0, 0]);
 }
 
 #[test]
 fn trace_counted_dispatch_before_and_after_clamp() {
+    crate::require_metal!();
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
@@ -829,26 +837,92 @@ fn trace_counted_dispatch_before_and_after_clamp() {
     assert_eq!(unsafe { counter.completed_count() }, 1);
 }
 
+/// A draw record over the input budget keeps its whole vertex count and
+/// drops instances (light volumes: 168 indices x 10 lights came out as 51
+/// indices of each under the old 512 budget, framepkg-f000941-32).
 #[test]
 fn counted_draw_clamp() {
-    check_work_clamp(IndirectKind::Draw, [300, 4, 7, 9, 3, 1, 0, 2], [128, 4, 7, 9, 0, 3, 1, 0, 2, 0]);
+    crate::require_metal!();
+    let n = DRAW_INPUTS_PER_RECORD;
+    check_work_clamp(IndirectKind::Draw, [300, 4000, 7, 9, 3, 1, 0, 2], [300, n / 300, 7, 9, 0, 3, 1, 0, 2, 0]);
+    // Under the budget: as asked (168 x 10, the light volumes), not counted.
+    check_work_clamp_counted(IndirectKind::DrawIndexed { index_capacity: 1 << 20, index_type: 1 },
+        [168, 10, 0, 0, 0, 3, 1, 0, 0, 0], [168, 10, 0, 0, 0, 3, 1, 0, 0, 0], 0);
+    // A count over the budget by itself: cut to the budget, one instance.
+    check_work_clamp(IndirectKind::Draw, [n + 5, 3, 0, 0, 3, 1, 0, 2], [n, 1, 0, 0, 0, 3, 1, 0, 2, 0]);
+}
+
+#[test]
+fn record_budget_defaults_and_bounds() {
+    let none = RecordBudget::parse(|_| None);
+    assert_eq!(none, RecordBudget::DEFAULT);
+    assert_eq!((none.groups, none.mesh_groups, none.inputs), (32, 4096, 1 << 20));
+    let get = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned());
+    // Lower and higher values are taken, within 1 and the ABI bounds.
+    let b = RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_GROUPS", "64"), ("VICTORY_METAL_INDIRECT_MESH_GROUPS", "999999"), ("VICTORY_METAL_INDIRECT_INPUTS", "512")]));
+    assert_eq!((b.groups, b.mesh_groups, b.inputs), (64, 65_535, 512));
+    let b = RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_INPUTS", "0"), ("VICTORY_METAL_INDIRECT_GROUPS", "x")]));
+    assert_eq!((b.groups, b.inputs), (32, 1));
 }
 
 #[test]
 fn counted_index_clamp() {
+    crate::require_metal!();
     check_work_clamp(IndirectKind::DrawIndexed { index_capacity: 10, index_type: 1 },
         [18, 2, 3, u32::MAX, 4, 3, 1, 0, 0, 0], [7, 2, 3, u32::MAX, 4, 3, 1, 0, 0, 0]);
 }
 
+/// Mesh draws have their own group budget (`MESH_GROUPS_PER_RECORD`): the
+/// title's 34-81 meshlet groups are drawn whole, more are cut.
 #[test]
 fn counted_mesh_clamp() {
-    check_work_clamp(IndirectKind::TitleMesh1D, [48, 1, 1, 4, 1, 1], [32, 1, 1, 0, 0, 4, 1, 1, 0, 0]);
+    crate::require_metal!();
+    let m = MESH_GROUPS_PER_RECORD;
+    check_work_clamp_counted(IndirectKind::TitleMesh1D, [81, 1, 1, 4, 1, 1], [81, 1, 1, 0, 0, 4, 1, 1, 0, 0], 0);
+    check_work_clamp(IndirectKind::TitleMesh1D, [m + 16, 1, 1, 4, 1, 1], [m, 1, 1, 0, 0, 4, 1, 1, 0, 0]);
+    // Dispatches keep the group budget.
+    check_work_clamp(IndirectKind::Dispatch, [48, 1, 1, 4, 1, 1], [GROUPS_PER_RECORD, 1, 1, 0, 0, 4, 1, 1, 0, 0]);
+}
+
+/// Instanced rectangles (the title's 80x45 tiles: 3 vertices x 3,600
+/// instances) are drawn whole while the instances fit the mesh budget.
+#[test]
+fn instanced_rectangles_fit_the_mesh_budget() {
+    crate::require_metal!();
+    let _pool = Pool::new();
+    let device = Device::first().unwrap();
+    let queue = device.new_queue(1).unwrap();
+    let translator = IndirectTranslator::new(&device).unwrap();
+    let cfg = crate::msc::GeometryConfig { vertex_output_size: 32, max_input_primitives: 32, max_payload_size: 16256 };
+    for (input, out0, clamped) in [
+        ([3u32, 3600, 0, 0], [1u32, 3600, 1, 0, 0], 0u32),
+        ([3, MESH_GROUPS_PER_RECORD + 4, 0, 0], [1, MESH_GROUPS_PER_RECORD, 1, 0, 0], 1),
+    ] {
+        let counter = ClampCounter::new(&device).unwrap();
+        let src = Shared::new(&device, &input);
+        let segs = RECT_SEGMENTS as usize;
+        let out = Shared::new(&device, &vec![u32::MAX; segs * 5]);
+        let cb = queue.command_buffer().unwrap();
+        let source = IndirectSource { dispatch_segments: None, kind: IndirectKind::Rectangles(cfg), records: (&src.0, 0), stride: 16, max_count: 1, count: None };
+        let batch = translator.encode_bounded(&device, &cb, &source, &counter).unwrap().unwrap();
+        let mut blit = cb.blit_encoder().unwrap();
+        blit.copy_buffer(&batch.output, 0, &out.0, 0, segs as u64 * RECORD_BYTES);
+        blit.finish();
+        cb.commit();
+        cb.wait().unwrap();
+        let w = out.words();
+        assert_eq!(&w[0..5], &out0, "{input:?}");
+        assert!(w[5..].iter().all(|&x| x == 0), "{input:?}: one segment");
+        assert_eq!(unsafe { counter.completed_count() }, clamped, "{input:?}");
+    }
 }
 
 /// A bounded rectangle record is cut into `RECT_SEGMENTS` draws of at most
-/// 32 object groups, in vertex order; only what no segment covers is clamped.
+/// `MESH_GROUPS_PER_RECORD` object groups, in vertex order; only what no
+/// segment covers is clamped.
 #[test]
 fn bounded_rectangles_are_segmented_in_vertex_order() {
+    crate::require_metal!();
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
@@ -857,8 +931,8 @@ fn bounded_rectangles_are_segmented_in_vertex_order() {
     let stride = cfg.object_vertex_stride().unwrap();
     assert_eq!(stride, 255);
     let segs = RECT_SEGMENTS as usize;
-    // Per segment with 4 instances: (32 / 4) groups * 255 vertices = 2040.
-    let chunk = 2040u32;
+    // Per segment with 4 instances: (budget / 4) groups * 255 vertices.
+    let chunk = (MESH_GROUPS_PER_RECORD / 4) * 255;
     let cases: [([u32; 4], u32); 3] = [
         // Fits one segment: drawn whole, not clamped.
         ([300, 4, 7, 9], 0),
@@ -896,7 +970,7 @@ fn bounded_rectangles_are_segmented_in_vertex_order() {
                 assert_eq!(&p[..2], [0, 0], "segment {seg} of {input:?}");
                 continue;
             }
-            assert!(groups * input[1] <= 32, "segment {seg}: {groups} groups x {} instances", input[1]);
+            assert!(groups * input[1] <= MESH_GROUPS_PER_RECORD, "segment {seg}: {groups} groups x {} instances", input[1]);
             assert_eq!(o, [groups, input[1], 1, 0, 0], "segment {seg} of {input:?}");
             // Vertex count, instances, first vertex, first instance.
             assert_eq!(p, [n, input[1], input[2] + first, input[3]], "segment {seg} of {input:?}");
@@ -909,6 +983,7 @@ fn bounded_rectangles_are_segmented_in_vertex_order() {
 
 #[test]
 fn translates_and_clamps_indirect_rectangles() {
+    crate::require_metal!();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();
     let translator = IndirectTranslator::new(&device).unwrap();
@@ -983,6 +1058,7 @@ fn translates_and_clamps_indirect_rectangles() {
 /// every group writes `group * 7 + thread + 1` at its own place.
 #[test]
 fn segmented_dispatch_writes_what_the_whole_dispatch_writes() {
+    crate::require_metal!();
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(4).unwrap();
@@ -1045,6 +1121,7 @@ fn segmented_dispatch_writes_what_the_whole_dispatch_writes() {
 /// segment gets the old clamp, the others nothing.
 #[test]
 fn multi_row_dispatches_keep_the_old_clamp_when_segmented() {
+    crate::require_metal!();
     let _pool = Pool::new();
     let device = Device::first().unwrap();
     let queue = device.new_queue(1).unwrap();

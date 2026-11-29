@@ -118,6 +118,7 @@ fn uav_words(mip: u32, slice: u32) -> [u32; 6] {
 /// into every texel of the view's level and slice, and nothing else.
 #[test]
 fn writes_rgb9e5_into_its_view_only() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let b = MetalBackend::new().unwrap();
     for (mip, slice, level) in [(0u32, 1u32, 0.3f32), (1, 0, 1.0), (0, 0, 0.002), (1, 1, 70000.0)] {
@@ -143,6 +144,7 @@ fn writes_rgb9e5_into_its_view_only() {
 /// Views the stand-in does not take.
 #[test]
 fn refuses_other_views() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let b = MetalBackend::new().unwrap();
     let t = light_texture(&b, W, H, 2, 2);
@@ -194,6 +196,7 @@ fn top(light: u64, out: u64, size: [u32; 2], tag: u32) -> Vec<u8> {
 /// stand-in's words, never `before`'s garbage nor an older round's level.
 #[test]
 fn runs_between_the_dispatches_around_it() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let b = MetalBackend::new().unwrap();
     let (w, h) = (256u32, 128u32);

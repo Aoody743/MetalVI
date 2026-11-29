@@ -1,7 +1,7 @@
 //! A stand-in for the indirect light the title traces rays for, on the
 //! Metal path (Lead B of `depth-probe-scan-20261128`).
 //!
-//! With the ray-tracing structure builder off (`crate::pipeline::builder_runs`)
+//! With the ray-tracing structure builder off (`crate::pipeline::builder_on`)
 //! the title's rays find nothing, and its program that resolves the diffuse
 //! light of its screen probes (`CS_ScreenProbes_TemporalResolve_*`) leaves
 //! nothing indoors and, in blocks of tiles, what the probes' memory held.
@@ -64,7 +64,7 @@ fn set() -> Set {
 /// rays find nothing (the builder does not run).
 pub(crate) fn level() -> Option<f32> {
     match set() {
-        Set::Constant(level) if !crate::pipeline::builder_runs() => Some(level),
+        Set::Constant(level) if !crate::pipeline::builder_on() => Some(level),
         _ => None,
     }
 }
@@ -76,6 +76,7 @@ pub(crate) fn is_probe_resolve(container: &[u8]) -> bool {
 
 /// R9G9B9E5 as the upstream HLSL `pack` makes it (the reference for the
 /// kernel's).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pack_rgb9e5(c: [f32; 3]) -> u32 {
     let c = c.map(|v| v.clamp(0.0, 65408.0));
     let top = c[0].max(c[1]).max(c[2]);
@@ -90,6 +91,7 @@ pub(crate) fn pack_rgb9e5(c: [f32; 3]) -> u32 {
     m[0] | m[1] << 9 | m[2] << 18 | (e as u32) << 27
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn unpack_rgb9e5(v: u32) -> [f32; 3] {
     let scale = ((v >> 27) as f32 - 24.0).exp2();
     [(v & 511) as f32 * scale, ((v >> 9) & 511) as f32 * scale, ((v >> 18) & 511) as f32 * scale]
@@ -153,6 +155,9 @@ pub(crate) struct MetalAmbient {
     pub(crate) size: [u32; 2],
     /// The linear colour written.
     pub(crate) colour: [f32; 3],
+    /// The texture `view` is of, and the view's level and slice (for the
+    /// frame package, which rebuilds the view).
+    pub(crate) parent: (Texture, u32, u32),
 }
 
 impl MetalAmbient {
@@ -196,7 +201,7 @@ impl MetalAmbient {
         };
         let view = Texture::from_object(victory_metal::Object::adopt(view)?);
         let size = [view.width() as u32, view.height() as u32];
-        Some(MetalAmbient { view, size, colour: TINT.map(|c| c * level) })
+        Some(MetalAmbient { view, size, colour: TINT.map(|c| c * level), parent: (t.texture.clone(), mip, slice) })
     }
 
     /// Records the kernel into `cb`, in a compute pass of its own.

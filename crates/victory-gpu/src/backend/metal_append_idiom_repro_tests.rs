@@ -251,6 +251,7 @@ const MASKS: &[u64] = &[
 
 #[test]
 fn a_wave_aggregated_append_gives_every_lane_its_own_slot() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
     let backend = MetalBackend::new().unwrap();
@@ -279,6 +280,7 @@ fn a_wave_aggregated_append_gives_every_lane_its_own_slot() {
 /// gets one slot of its own list.
 #[test]
 fn the_water_tiles_two_appends_give_every_lane_its_own_slot() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
     let backend = MetalBackend::new().unwrap();
@@ -323,6 +325,7 @@ fn the_water_tiles_two_appends_give_every_lane_its_own_slot() {
 /// threadgroup memory held (the test then only prints what it got).
 #[test]
 fn a_groups_lds_starts_as_its_own_set_up_leaves_it_on_metal() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
     let shader = victory_shader::emit::translate_native(&program_of(NEAREST_LIVE_THREAD, 512)).expect("translate");

@@ -53,6 +53,10 @@
 //!   waited for on the encoder thread before the next is encoded, waits are
 //!   never put on the GPU, and `submit` returns only when the timelines can
 //!   go no further: the old lockstep behaviour, kept as the reference.
+//! * [`Timeline::drain`] times out on the GPU only: committed command
+//!   buffers that stop completing. Time the encoder thread spends encoding
+//!   (or running host work) is not a hang; only a much longer stretch with
+//!   no progress at all ([`Config::encoder_stall_ms`]) ends a drain.
 
 pub mod barrier;
 pub mod ring;
@@ -130,6 +134,11 @@ pub struct Config {
     /// How long a command buffer may take to complete (wall clock, from
     /// commit) before it counts as hung.
     pub hang_ms: u64,
+    /// [`Timeline::drain`]'s backstop: how long the timeline may make no
+    /// progress at all (no work started or committed, no completion, no host
+    /// work finished) while a drain waits: one piece of work running this
+    /// long counts as stuck. Far longer than any batch takes to encode.
+    pub encoder_stall_ms: u64,
     /// Ring bytes per queue.
     pub ring_bytes: usize,
     /// Segments game threads may queue ahead of the encoder.
@@ -138,6 +147,11 @@ pub struct Config {
     pub max_segments_per_cb: usize,
     /// Thread groups per command buffer (a segment over it runs alone).
     pub max_groups_per_cb: u64,
+    /// Estimated GPU time one command buffer may gather (segments join
+    /// while their estimates fit). Separate from [`Config::in_flight_ns`]
+    /// since that went to 200 ms (11-29): it must not make one command
+    /// buffer gather 200 ms of work (`VICTORY_METAL_CB_MAX_MS`, 50).
+    pub max_cb_ns: u64,
     pub barriers: BarrierPolicy,
     /// Order consecutive all-compute command buffers of a queue by the
     /// queue's `MTLFence` (GPU-only) instead of a wait on the chain event
@@ -152,13 +166,18 @@ impl Default for Config {
             queues: 2,
             sync: false,
             max_in_flight: 2,
-            in_flight_ns: 50_000_000,
+            // 50 ms held the 3D frames at ~2.9 s (the queue blocked on it
+            // 53% of the wall clock, GPU 37% busy); 200 ms: ~2.4 s (11-29
+            // runs E1, G2). The fuse still bounds each command buffer.
+            in_flight_ns: 200_000_000,
             fuse_ns: 250_000_000,
             hang_ms: 2000,
+            encoder_stall_ms: 60_000,
             ring_bytes: 4 << 20,
             max_pending: 4096,
             max_segments_per_cb: 64,
             max_groups_per_cb: 1 << 16,
+            max_cb_ns: 50_000_000,
             barriers: BarrierPolicy::Title,
             fence_chain: true,
             faults: Faults::default(),
@@ -169,8 +188,9 @@ impl Default for Config {
 impl Config {
     /// `VICTORY_METAL_SYNC`, `VICTORY_METAL_SERIAL`, `VICTORY_METAL_FUSE_MS`
     /// (default 250), `VICTORY_METAL_INFLIGHT` (2), `VICTORY_METAL_INFLIGHT_MS`
-    /// (50), `VICTORY_METAL_HANG_MS` (2000), `VICTORY_METAL_PASS_DISPATCHES`
-    /// (segments per command buffer; 0 = no count limit).
+    /// (200), `VICTORY_METAL_HANG_MS` (2000), `VICTORY_METAL_ENCODER_STALL_MS`
+    /// (60000), `VICTORY_METAL_PASS_DISPATCHES` (segments per command buffer;
+    /// 0 = no count limit).
     pub fn from_env() -> Self {
         let d = Self::default();
         let per_cb = env_u64("VICTORY_METAL_PASS_DISPATCHES", d.max_segments_per_cb as u64);
@@ -180,8 +200,10 @@ impl Config {
             fence_chain: std::env::var("VICTORY_METAL_EVENT_CHAIN").as_deref() != Ok("1"),
             fuse_ns: env_u64("VICTORY_METAL_FUSE_MS", 250).max(1) * 1_000_000,
             max_in_flight: env_u64("VICTORY_METAL_INFLIGHT", 2).clamp(1, 16) as u32,
-            in_flight_ns: env_u64("VICTORY_METAL_INFLIGHT_MS", 50).max(1) * 1_000_000,
+            in_flight_ns: env_u64("VICTORY_METAL_INFLIGHT_MS", 200).max(1) * 1_000_000,
+            max_cb_ns: env_u64("VICTORY_METAL_CB_MAX_MS", 50).max(1) * 1_000_000,
             hang_ms: env_u64("VICTORY_METAL_HANG_MS", 2000).max(1),
+            encoder_stall_ms: env_u64("VICTORY_METAL_ENCODER_STALL_MS", 60_000).max(1),
             max_segments_per_cb: if per_cb == 0 { usize::MAX } else { per_cb as usize },
             ..d
         }
@@ -200,11 +222,21 @@ pub struct Hooks {
     /// Run on the encoder thread before each command buffer is encoded
     /// (pending uploads, residency commits). False stops submission.
     pub prepare: Box<dyn Fn() -> bool + Send + Sync>,
+    /// A command buffer completed on its queue: its GPU start and end
+    /// timestamps (ns, GPU clock; 0 if unknown). On the completion thread;
+    /// must be cheap (the frame split's GPU-busy accounting).
+    pub completed: Box<dyn Fn(QueueId, u64, u64) + Send + Sync>,
 }
 
 impl Default for Hooks {
     fn default() -> Self {
-        Self { stopped: Box::new(|| false), stop: Box::new(|_| {}), fence_reached: Box::new(|_, _| {}), prepare: Box::new(|| true) }
+        Self {
+            stopped: Box::new(|| false),
+            stop: Box::new(|_| {}),
+            fence_reached: Box::new(|_, _| {}),
+            prepare: Box::new(|| true),
+            completed: Box::new(|_, _, _| {}),
+        }
     }
 }
 
@@ -233,6 +265,7 @@ pub struct Encoding<'a> {
     pub ring: &'a mut RingSlice,
 }
 
+#[allow(clippy::type_complexity)]
 pub enum Work {
     /// Only waits, signals or writes.
     None,
@@ -263,15 +296,21 @@ pub struct Segment {
     /// Estimated GPU time (budgeting only; never a reason to refuse).
     pub estimate_ns: u64,
     /// Told the measured GPU time of the segment's command buffer once it
-    /// completed (the whole buffer's: exact when it holds one segment).
+    /// completed (the whole buffer's: exact when it holds one segment);
+    /// also after a stop when the time was measured (a fused buffer).
     pub observe: Option<Box<dyn FnOnce(u64) + Send>>,
+    /// Run on the encoder thread once the segment's waits are met (or on the
+    /// GPU), before its command buffer's `prepare` hook (host work: before
+    /// it runs): the title's deferred texture checks, whose uploads the
+    /// hook then flushes.
+    pub before: Option<Box<dyn FnOnce() + Send>>,
     forced: bool,
     held_counted: bool,
 }
 
 impl Segment {
     pub fn new(label: &'static str, work: Work) -> Self {
-        Self { label, waits: Vec::new(), work, signals: Vec::new(), writes: Vec::new(), estimate_ns: 0, observe: None, forced: false, held_counted: false }
+        Self { label, waits: Vec::new(), work, signals: Vec::new(), writes: Vec::new(), estimate_ns: 0, observe: None, before: None, forced: false, held_counted: false }
     }
     pub fn wait_fence(mut self, fence: FenceId, value: u64) -> Self {
         self.waits.push(Wait::Fence { fence, value });
@@ -315,6 +354,73 @@ impl Segment {
     }
 }
 
+/// Why a queue's next command buffer could not be committed (the frame
+/// split's budget-stall causes; [`Stats::blocked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// [`Config::max_in_flight`] command buffers in flight.
+    InFlightBuffers = 0,
+    /// The estimated GPU time in flight ([`Config::in_flight_ns`]).
+    InFlightTime = 1,
+    /// No ring space.
+    Ring = 2,
+    /// Host work waiting for its queue to have nothing in flight.
+    HostIdle = 3,
+    /// Held at a wait on the CPU (a fence or memory value not reached).
+    Held = 4,
+    /// Encoded, waiting for a [`Timeline::gpu_idle`] guard (residency
+    /// wiring) to let commits go on.
+    CommitGate = 5,
+}
+
+impl Blocked {
+    pub const ALL: [Blocked; 6] =
+        [Blocked::InFlightBuffers, Blocked::InFlightTime, Blocked::Ring, Blocked::HostIdle, Blocked::Held, Blocked::CommitGate];
+    pub fn name(self) -> &'static str {
+        ["inflight_cbs", "inflight_ns", "ring", "host_idle", "held", "commit_gate"][self as usize]
+    }
+}
+
+/// Per [`Blocked`] cause: stretches (a queue's front blocked from the first
+/// time it is found blocked for this cause until it moves or the cause
+/// changes), their summed wall time, and raw checks that found it blocked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockedCounts {
+    pub stretches: [u64; 6],
+    pub ns: [u64; 6],
+    pub checks: [u64; 6],
+}
+
+/// A queue's open blocked stretch (the encoder thread's bookkeeping).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BlockedClock {
+    open: Option<(Blocked, Instant)>,
+}
+
+impl BlockedClock {
+    /// The queue's front is blocked for `cause` now.
+    pub(crate) fn block(&mut self, cause: Blocked, now: Instant, c: &mut BlockedCounts) {
+        c.checks[cause as usize] += 1;
+        match self.open {
+            Some((open, _)) if open == cause => {}
+            _ => {
+                self.end(now, c);
+                c.stretches[cause as usize] += 1;
+                self.open = Some((cause, now));
+            }
+        }
+    }
+    /// The queue moved (or emptied): the open stretch, if any, ends.
+    pub(crate) fn end(&mut self, now: Instant, c: &mut BlockedCounts) {
+        if let Some((cause, since)) = self.open.take() {
+            c.ns[cause as usize] += now.saturating_duration_since(since).as_nanos() as u64;
+        }
+    }
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+}
+
 /// One completed command buffer's GPU interval.
 #[derive(Clone, Debug)]
 pub struct Interval {
@@ -353,6 +459,16 @@ pub struct Stats {
     pub chain_waits_skipped: u64,
     /// Times a queue's in-flight budget held its next command buffer back.
     pub budget_stalls: u64,
+    /// Blocked stretches by cause (budget, ring, host idle, held, commit
+    /// gate), over all queues: how long, not only how often.
+    pub blocked: BlockedCounts,
+    /// Of `encode_ns`: time in the owner's code (the `prepare` hook,
+    /// segments' `before` and `Work::Encode` closures) and waiting at the
+    /// commit gate. The rest is this module's own encoding and commit.
+    pub callback_ns: u64,
+    pub commit_gate_ns: u64,
+    /// Encoder thread time running host work.
+    pub host_ns: u64,
     /// Times ring space held a command buffer back.
     pub ring_stalls: u64,
     pub ring_high_water: Vec<usize>,
@@ -389,6 +505,11 @@ struct QueueShared {
     chain: SharedEvent,
     fence: Fence,
     in_flight: Mutex<(u32, u64)>,
+    /// When each command buffer in flight was committed (oldest first; the
+    /// completion thread finishes them in order), and when the last one
+    /// completed: a drain's measure of GPU progress.
+    committed_at: Mutex<VecDeque<Instant>>,
+    done_at: Mutex<Instant>,
     /// Committed command buffers whose bottom-of-pipe writes have not run
     /// yet. While any are, the queue's fence signals are given by the
     /// completion thread after the writes, not encoded on the GPU: a GPU
@@ -417,6 +538,9 @@ struct Inner {
     /// queue. Held by the encoder thread across each commit.
     commits: Mutex<(u32, Vec<u64>)>,
     commits_changed: Condvar,
+    /// The last time anything moved: work started or committed, a
+    /// completion, host work finished ([`Config::encoder_stall_ms`]).
+    progress_at: Mutex<Instant>,
 }
 
 enum Msg {
@@ -443,6 +567,7 @@ type Encoded = (
 );
 
 /// What the completion thread finishes for one command buffer.
+#[allow(clippy::type_complexity)]
 struct Flight {
     seq: u64,
     cb: CommandBuffer,
@@ -455,6 +580,21 @@ struct Flight {
     observers: Vec<Box<dyn FnOnce(u64) + Send>>,
     has_writes: bool,
     ring: ring::Token,
+    /// When it was committed (`VICTORY_METAL_CB_TRACE`).
+    committed: Instant,
+}
+
+/// `VICTORY_METAL_CB_TRACE=1`: one stderr line per completed command
+/// buffer (queue, sequence, label, GPU start/end, host commit and
+/// completion times), to see where the GPU sits idle between them.
+fn cb_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_CB_TRACE").as_deref() == Ok("1"))
+}
+
+fn trace_epoch() -> Instant {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *T0.get_or_init(Instant::now)
 }
 
 impl Inner {
@@ -488,6 +628,23 @@ impl Inner {
 
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    fn progressed(&self) {
+        *lock(&self.progress_at) = Instant::now();
+    }
+
+    /// A queue whose committed work has made no progress for longer than
+    /// `limit`: the oldest command buffer in flight neither completed nor
+    /// was preceded by a completion within it. With how long.
+    fn gpu_stalled(&self, limit: Duration) -> Option<(QueueId, Duration)> {
+        let now = Instant::now();
+        self.queues.iter().enumerate().find_map(|(q, qs)| {
+            let oldest = *lock(&qs.committed_at).front()?;
+            let since = oldest.max(*lock(&qs.done_at));
+            let stalled = now.saturating_duration_since(since);
+            (stalled > limit).then_some((q, stalled))
+        })
     }
 
     fn new_event(&self) -> Result<SharedEvent> {
@@ -549,6 +706,17 @@ impl Inner {
             let gpu = flight.cb.gpu_time_ns();
             measured = gpu;
             let (start, end) = flight.cb.gpu_interval_ns();
+            (self.hooks.completed)(q, start, end);
+            if cb_trace() {
+                let t0 = trace_epoch();
+                eprintln!(
+                    "CBTRACE q={q} seq={} label={} gpu_start_us={} gpu_end_us={} commit_ms={:.3} done_ms={:.3} est_us={} writes={} segs={}",
+                    flight.seq, flight.label, start / 1000, end / 1000,
+                    flight.committed.saturating_duration_since(t0).as_secs_f64() * 1e3,
+                    Instant::now().saturating_duration_since(t0).as_secs_f64() * 1e3,
+                    flight.estimate_ns / 1000, flight.has_writes, flight.done.len()
+                );
+            }
             {
                 let mut st = lock(&self.stats);
                 st.gpu_ns[q] += gpu;
@@ -568,10 +736,14 @@ impl Inner {
         if let Err(reason) = ok {
             self.fault(reason);
         }
-        if !self.is_stopped() {
+        // Observers learn from (and log) measured times: also after a stop,
+        // so a fused command buffer and those beside it are named.
+        if measured != 0 || !self.is_stopped() {
             for observe in flight.observers {
                 observe(measured);
             }
+        }
+        if !self.is_stopped() {
             for (signals, cpu, writes) in flight.done {
                 for w in writes {
                     (w.action)();
@@ -596,6 +768,9 @@ impl Inner {
         if flight.has_writes {
             qs.writes_out.fetch_sub(1, Ordering::AcqRel);
         }
+        lock(&qs.committed_at).pop_front();
+        *lock(&qs.done_at) = Instant::now();
+        self.progressed();
         lock(&qs.ring).fifo.give_back(flight.ring);
         {
             let mut f = lock(&qs.in_flight);
@@ -626,6 +801,8 @@ impl Timeline {
                 chain: SharedEvent::new(&device)?,
                 fence: Fence::new(&device)?,
                 in_flight: Mutex::new((0, 0)),
+                committed_at: Mutex::new(VecDeque::new()),
+                done_at: Mutex::new(Instant::now()),
                 writes_out: std::sync::atomic::AtomicU64::new(0),
                 ring: Mutex::new(ring::Ring::new(&device, cfg.ring_bytes)?),
             });
@@ -653,6 +830,7 @@ impl Timeline {
             wake: Mutex::new(None),
             commits: Mutex::new((0, vec![0; n])),
             commits_changed: Condvar::new(),
+            progress_at: Mutex::new(Instant::now()),
         });
         let (tx, rx) = mpsc::channel();
         *lock(&inner.wake) = Some(tx.clone());
@@ -678,13 +856,11 @@ impl Timeline {
                             }
                         }
                         let _exit = Exit(inner.clone(), q);
-                        let mut done = 0u64;
-                        for flight in crx {
+                        for (done, flight) in (0u64..).zip(crx) {
                             if exits_after == Some(done) {
                                 return;
                             }
                             inner.complete(q, flight);
-                            done += 1;
                             let _ = progress.send(Msg::Progress);
                         }
                     })
@@ -698,7 +874,16 @@ impl Timeline {
             std::thread::Builder::new()
                 .name("metal-encoder".into())
                 .spawn(move || {
-                    let mut e = Encoder { inner, pending: (0..n).map(|_| VecDeque::new()).collect(), seq: vec![0; n], fenced: vec![false; n], completion, quiesce: Vec::new(), drains: Vec::new() };
+                    let mut e = Encoder {
+                        inner,
+                        pending: (0..n).map(|_| VecDeque::new()).collect(),
+                        seq: vec![0; n],
+                        fenced: vec![false; n],
+                        completion,
+                        quiesce: Vec::new(),
+                        drains: Vec::new(),
+                        blocked: vec![BlockedClock::default(); n],
+                    };
                     e.run(rx);
                     drop(e);
                     for j in joins {
@@ -763,14 +948,40 @@ impl Timeline {
         self.send(Msg::Force)
     }
 
-    /// Waits, up to `timeout`, until nothing submitted so far is in flight:
-    /// `Ok(true)` all of it ran; `Ok(false)` what is left is held at waits on
-    /// the CPU (nothing of it is on the GPU). An error: stopped, or timed out
-    /// with work still on the GPU.
-    pub fn drain(&self, timeout: Duration) -> Result<bool> {
+    /// Waits until nothing submitted so far is in flight: `Ok(true)` all of
+    /// it ran; `Ok(false)` what is left is held at waits on the CPU (nothing
+    /// of it is on the GPU). An error: stopped; or a committed command buffer
+    /// made no progress on the GPU for `gpu_timeout` (it neither completed
+    /// nor followed a completion within it: hung); or the timeline made no
+    /// progress at all for [`Config::encoder_stall_ms`]. Time the encoder
+    /// thread spends encoding a large batch or running host work, with
+    /// nothing in flight, is not a hang (run V0 R3 was stopped for a 2.8 s
+    /// batch with `in_flight=[0, 0]`).
+    pub fn drain(&self, gpu_timeout: Duration) -> Result<bool> {
         let (tx, rx) = mpsc::channel();
         self.send(Msg::Drain(tx))?;
-        rx.recv_timeout(timeout).map_err(|_| Error("drain timed out".into()))?
+        let poll = (gpu_timeout / 4).clamp(Duration::from_millis(1), Duration::from_millis(50));
+        let backstop = Duration::from_millis(self.inner.cfg.encoder_stall_ms);
+        loop {
+            match rx.recv_timeout(poll) {
+                Ok(answer) => return answer,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error("encoder thread gone".into())),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(r) = self.stopped() {
+                return Err(Error(format!("submission stopped: {r}")));
+            }
+            if let Some((q, stalled)) = self.inner.gpu_stalled(gpu_timeout) {
+                return Err(Error(format!(
+                    "drain timed out: queue {q} has committed work that made no GPU progress for {} ms",
+                    stalled.as_millis()
+                )));
+            }
+            let idle = lock(&self.inner.progress_at).elapsed();
+            if idle > backstop {
+                return Err(Error(format!("drain timed out: the timeline made no progress for {} ms", idle.as_millis())));
+            }
+        }
     }
 
     /// Stops all submission now (an outer safety stop) and releases every
@@ -811,6 +1022,15 @@ impl Timeline {
 
     pub fn stopped(&self) -> Option<String> {
         if self.inner.is_stopped() { Some(lock(&self.inner.reason).clone().unwrap_or_default()) } else { None }
+    }
+
+    /// [`Timeline::stats`] without the GPU intervals (cheap: per frame).
+    pub fn counters(&self) -> Stats {
+        let mut st = lock(&self.inner.stats);
+        let intervals = std::mem::take(&mut st.intervals);
+        let s = st.clone();
+        st.intervals = intervals;
+        s
     }
 
     pub fn stats(&self) -> Stats {
@@ -857,6 +1077,8 @@ struct Encoder {
     completion: Vec<Option<mpsc::Sender<Flight>>>,
     quiesce: Vec<mpsc::Sender<Result<()>>>,
     drains: Vec<mpsc::Sender<Result<bool>>>,
+    /// Per queue: the open blocked stretch ([`Stats::blocked`]).
+    blocked: Vec<BlockedClock>,
 }
 
 /// How a segment's waits stand.
@@ -897,6 +1119,7 @@ impl Encoder {
     }
 
     fn discard(&mut self) {
+        self.unblock_all();
         let n: usize = self.pending.iter().map(VecDeque::len).sum();
         if n > 0 {
             for q in &mut self.pending {
@@ -904,6 +1127,26 @@ impl Encoder {
             }
             lock(&self.inner.stats).discarded += n as u64;
             self.inner.pending_done(n);
+        }
+    }
+
+    /// The queue's front is blocked for `cause`.
+    fn block(&mut self, q: QueueId, cause: Blocked) {
+        let mut st = lock(&self.inner.stats);
+        self.blocked[q].block(cause, Instant::now(), &mut st.blocked);
+    }
+
+    /// The queue moved or emptied: its blocked stretch ends.
+    fn unblock(&mut self, q: QueueId) {
+        if self.blocked[q].is_open() {
+            let mut st = lock(&self.inner.stats);
+            self.blocked[q].end(Instant::now(), &mut st.blocked);
+        }
+    }
+
+    fn unblock_all(&mut self) {
+        for q in 0..self.blocked.len() {
+            self.unblock(q);
         }
     }
 
@@ -1006,7 +1249,10 @@ impl Encoder {
         let inner = self.inner.clone();
         let cfg = &inner.cfg;
         let qs = &inner.queues[q];
-        let Some(front) = self.pending[q].front() else { return false };
+        let Some(front) = self.pending[q].front() else {
+            self.unblock(q);
+            return false;
+        };
         let (front_estimate, front_host) = (front.estimate_ns, matches!(front.work, Work::Host(_)));
         let (in_flight, in_flight_ns) = *lock(&qs.in_flight);
         if !cfg.sync
@@ -1014,6 +1260,7 @@ impl Encoder {
                 || (in_flight > 0 && in_flight_ns + front_estimate.min(cfg.in_flight_ns) > cfg.in_flight_ns))
         {
             lock(&inner.stats).budget_stalls += 1;
+            self.block(q, if in_flight >= cfg.max_in_flight { Blocked::InFlightBuffers } else { Blocked::InFlightTime });
             return false;
         }
         let ready = match self.ready(front) {
@@ -1030,14 +1277,20 @@ impl Encoder {
                     front.held_counted = true;
                     lock(&inner.stats).cpu_held += 1;
                 }
+                self.block(q, Blocked::Held);
                 return false;
             }
         };
         let started = Instant::now();
+        // Starting work counts as progress (the backstop measures how long
+        // one piece of work takes, not how long the timeline sat idle).
+        inner.progressed();
         if front_host {
             if in_flight > 0 {
+                self.block(q, Blocked::HostIdle);
                 return false;
             }
+            self.unblock(q);
             return self.host(q);
         }
         // Gather segments for one command buffer.
@@ -1055,7 +1308,7 @@ impl Encoder {
                 break;
             }
             let g = next.groups();
-            if groups.saturating_add(g) > cfg.max_groups_per_cb || estimate + next.estimate_ns > cfg.in_flight_ns {
+            if groups.saturating_add(g) > cfg.max_groups_per_cb || estimate + next.estimate_ns > cfg.in_flight_ns.min(cfg.max_cb_ns) {
                 break;
             }
             groups += g;
@@ -1085,11 +1338,21 @@ impl Encoder {
                     drop(ring);
                     lock(&inner.stats).ring_stalls += 1;
                     put_back(self, segs);
+                    self.block(q, Blocked::Ring);
                     return false;
                 }
             }
         };
-        if !(inner.hooks.prepare)() {
+        self.unblock(q);
+        let callbacks = Instant::now();
+        for s in &mut segs {
+            if let Some(f) = s.before.take() {
+                f();
+            }
+        }
+        let prepared = (inner.hooks.prepare)();
+        let mut callback_ns = callbacks.elapsed().as_nanos() as u64;
+        if !prepared {
             lock(&qs.ring).fifo.give_back(token);
             inner.fault(format!("queue {q}: preparing a command buffer failed"));
             inner.pending_done(n);
@@ -1143,7 +1406,10 @@ impl Encoder {
                     }
                     Work::Encode { encode, .. } => {
                         has_work = true;
-                        encode(&mut Encoding { device: &inner.device, cb: &cb, ring: &mut slice })?;
+                        let t = Instant::now();
+                        let r = encode(&mut Encoding { device: &inner.device, cb: &cb, ring: &mut slice });
+                        callback_ns += t.elapsed().as_nanos() as u64;
+                        r?;
                         encoders += 1;
                     }
                 }
@@ -1183,13 +1449,24 @@ impl Encoder {
         // the wait, and the command buffer is committed to be completed as
         // a stopped one).
         let mut commits = lock(&inner.commits);
+        let gate = (commits.0 > 0).then(Instant::now);
         while commits.0 > 0 && !inner.is_stopped() {
             commits = inner.commits_changed.wait_timeout(commits, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if let Some(t) = gate {
+            let gate_ns = t.elapsed().as_nanos() as u64;
+            let mut st = lock(&inner.stats);
+            let c = Blocked::CommitGate as usize;
+            st.blocked.stretches[c] += 1;
+            st.blocked.checks[c] += 1;
+            st.blocked.ns[c] += gate_ns;
+            st.commit_gate_ns += gate_ns;
         }
         self.seq[q] += 1;
         self.fenced[q] = this_fenced;
         let seq = self.seq[q];
         commits.1[q] = seq;
+        lock(&qs.committed_at).push_back(Instant::now());
         {
             let mut f = lock(&qs.in_flight);
             f.0 += 1;
@@ -1202,7 +1479,7 @@ impl Encoder {
         if has_writes {
             qs.writes_out.fetch_add(1, Ordering::AcqRel);
         }
-        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token };
+        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() } };
         if cfg.sync {
             cb.commit();
             drop(commits);
@@ -1216,6 +1493,7 @@ impl Encoder {
                 commits.1[q] = seq - 1;
                 drop(commits);
                 lock(&qs.in_flight).0 -= 1;
+                lock(&qs.committed_at).pop_back();
                 inner.fault(format!("completion thread of queue {q} is gone"));
                 inner.pending_done(n);
                 return false;
@@ -1224,7 +1502,12 @@ impl Encoder {
             drop(commits);
             self.enqueued(&signalled, &tagged);
         }
-        lock(&inner.stats).encode_ns += started.elapsed().as_nanos() as u64;
+        {
+            let mut st = lock(&inner.stats);
+            st.encode_ns += started.elapsed().as_nanos() as u64;
+            st.callback_ns += callback_ns;
+        }
+        inner.progressed();
         inner.pending_done(n);
         true
     }
@@ -1261,8 +1544,17 @@ impl Encoder {
         if s.forced && !s.waits.is_empty() {
             lock(&inner.stats).forced += 1;
         }
+        let t = Instant::now();
+        if let Some(f) = s.before {
+            f();
+        }
         let ok = run();
-        lock(&inner.stats).host_runs += 1;
+        {
+            let mut st = lock(&inner.stats);
+            st.host_runs += 1;
+            st.host_ns += t.elapsed().as_nanos() as u64;
+        }
+        inner.progressed();
         if !ok {
             inner.fault(format!("queue {q}: host work ({}) failed", s.label));
             inner.pending_done(1);

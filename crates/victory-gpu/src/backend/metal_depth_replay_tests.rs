@@ -9,6 +9,7 @@ use victory_metal::texture::TextureDescriptor;
 
 #[test]
 fn companion_draw_clear_and_copy_replay() {
+    victory_metal::require_metal!();
     let _pool = victory_metal::Pool::new();
     let backend = MetalBackend::new().unwrap();
     let make_texture = |key, format| {
@@ -103,6 +104,7 @@ vertex float4 vs(uint id [[vertex_id]]) {
         pso,
         dss,
         depth_write: true,
+        stencil_write: false,
         raster: [0; 4],
         bias: [0.0; 3],
         stages: Vec::new(),
@@ -149,6 +151,7 @@ vertex float4 vs(uint id [[vertex_id]]) {
             first: 0,
             first_instance: 0,
         },
+        after_barrier: false,
     };
     let copy = |src: &Arc<MetalTexture>, dst: &Arc<MetalTexture>| {
         Arc::new(MetalOp::Copy(MetalTexCopy {

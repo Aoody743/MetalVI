@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 416" width="960" height="416" role="img" aria-labelledby="title">
+  <title id="title">MetalVI</title>
+  <defs>
+    <linearGradient id="metal" gradientUnits="userSpaceOnUse" x1="120" y1="28" x2="360" y2="400">
+      <stop offset="0" stop-color="#BFC4CC"/>
+      <stop offset=".30" stop-color="#F4F6F9"/>
+      <stop offset=".60" stop-color="#D6DAE1"/>
+      <stop offset="1" stop-color="#9BA3AF"/>
+    </linearGradient>
+    <linearGradient id="fold" gradientUnits="userSpaceOnUse" x1="460" y1="144" x2="584" y2="384">
+      <stop offset="0" stop-color="#89919F"/>
+      <stop offset=".58" stop-color="#B8BFC9"/>
+      <stop offset="1" stop-color="#F1F3F7"/>
+    </linearGradient>
+    <linearGradient id="sunset" gradientUnits="userSpaceOnUse" x1="750" y1="28" x2="700" y2="388">
+      <stop offset="0" stop-color="#FF757C"/>
+      <stop offset=".43" stop-color="#F044A0"/>
+      <stop offset="1" stop-color="#823CE8"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#metal)" d="M26 386 136 70C150 27 190 20 218 45L340 158 447 35Q451 30 454 37L609 381Q611 386 605 386H503Q499 386 497 381L431 218 344 311Q340 315 336 311L215 195Q212 192 211 197L151 382Q150 386 146 386Z"/>
+  <path fill="url(#fold)" d="M431 218 499 143 609 381Q611 386 605 386H503Q499 386 497 381Z"/>
+  <path fill="url(#sunset)" d="M469 30H558Q566 30 570 39L648 211 726 39Q730 30 739 30H821Q825 30 823 35L690 381Q688 386 683 386H630Q625 386 623 381L465 36Q462 30 469 30Z"/>
+  <path fill="url(#sunset)" d="M846 30H932Q936 30 934 35L826 381Q824 386 819 386H731Q726 386 728 381L840 35Q842 30 846 30Z"/>
+</svg>

@@ -46,11 +46,30 @@ fn wanted_path(device: &Device) -> Option<std::path::PathBuf> {
     Some(dir.join(format!("pipelines-{name}.metalar")))
 }
 
-/// Opens and installs the archive `VICTORY_METAL_ARCHIVE` asks for.
+/// Opens and installs the archive `VICTORY_METAL_ARCHIVE` asks for. With
+/// `VICTORY_METAL_ARCHIVE_READONLY=1` it may name several files separated
+/// by `;`, all looked in (filled offline from frame-package replays).
 pub(crate) fn open(device: &Device) {
     let Some(path) = wanted_path(device) else { return };
+    let text = path.to_string_lossy().into_owned();
+    let mut paths: Vec<std::path::PathBuf> = if archive::read_only() {
+        text.split(';').map(str::trim).filter(|p| !p.is_empty()).map(std::path::PathBuf::from).collect()
+    } else {
+        vec![path.clone()]
+    };
+    if paths.is_empty() {
+        return;
+    }
+    let path = paths.remove(0);
     match PipelineArchive::open(device, &path) {
-        Ok((a, why)) => {
+        Ok((mut a, why)) => {
+            for more in &paths {
+                match a.also_look_in(device, more) {
+                    Ok(true) => tracing::info!(path = %more.display(), "Metal pipeline archive: also looked in"),
+                    Ok(false) => tracing::warn!(path = %more.display(), "Metal pipeline archive: no such file"),
+                    Err(e) => tracing::warn!(path = %more.display(), error = %e, "Metal pipeline archive did not load"),
+                }
+            }
             if let Some(why) = why {
                 tracing::warn!(path = %path.display(), error = %why, "Metal pipeline archive did not load (moved aside); starting empty");
             }

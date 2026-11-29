@@ -37,6 +37,9 @@ pub(crate) struct Pending {
     left_out: Option<&'static str>,
     /// When a worker began it ([`slow`]).
     begun: OnceLock<Instant>,
+    /// The title pipeline it belongs to (its address; 0 before it is handed
+    /// out and once it is released): the Metal backend's caches name it so.
+    title: std::sync::atomic::AtomicUsize,
 }
 
 /// Why a pipeline with these shaders is not made, if it is not.
@@ -80,12 +83,26 @@ fn too_dear(shaders: &[Arc<Shader>]) -> bool {
 /// at the world's first frame, each 5 to 9 s of AMD's compiler. They stood in
 /// the queue before the passes that make the picture, and with the structure
 /// builder off there is no hit to shade.
-/// `VICTORY_RT_RESOLVE=1` makes them, as does the builder being on.
+/// `VICTORY_RT_RESOLVE=1` makes them, as does the builder being asked for
+/// (`VICTORY_RT_BUILDER=on`; `warm --metal` then warms them too);
+/// `VICTORY_RT_RESOLVE=0` leaves them out even then (a first run of the
+/// builder alone: a cold cache has 1,000 of them to compile).
 fn without_structures(shaders: &[Arc<Shader>]) -> bool {
     static MADE: OnceLock<bool> = OnceLock::new();
-    let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
-    let made = *MADE.get_or_init(|| on("VICTORY_RT_RESOLVE") || on("VICTORY_BVH_BUILDER"));
+    let made = *MADE.get_or_init(|| {
+        resolve_made(std::env::var("VICTORY_RT_RESOLVE").ok().as_deref(), super::builder_asked())
+    });
     !made && named(shaders, b"CS_RaytracingResolve")
+}
+
+/// Whether the hit-shading programs are made: `VICTORY_RT_RESOLVE` (`1`
+/// yes, `0` no), else whether the builder is asked for.
+pub(crate) fn resolve_made(switch: Option<&str>, builder: bool) -> bool {
+    match switch.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => builder,
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -117,16 +134,56 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            title: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    fn make(&self) {
+    fn make(self: &Arc<Self>) {
         let _ = self.begun.set(Instant::now());
         self.made
             .get_or_init(|| HostPipeline::new(&self.shaders, self.graphics.as_deref()));
+        // Against `set_title`: one of the two sees the other's write.
+        std::sync::atomic::fence(Ordering::SeqCst);
         let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        self.prebuild();
+    }
+
+    /// The host pipeline, if it is made.
+    pub(crate) fn host(&self) -> Option<&HostPipeline> {
+        self.made.get()?.as_ref()
+    }
+
+    /// The title pipeline it belongs to (0: none, or released).
+    pub(crate) fn title(&self) -> usize {
+        self.title.load(Ordering::SeqCst)
+    }
+
+    /// Names the title pipeline it belongs to (handed out), or none
+    /// (released: the Metal pipelines kept under its address go).
+    pub(crate) fn set_title(self: &Arc<Self>, title: usize) {
+        let old = self.title.swap(title, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        #[cfg(windows)]
+        if title == 0 {
+            crate::backend::metal::prebuild_forget(old);
+        } else {
+            // Made before it was handed out (an early start).
+            self.prebuild();
+        }
+        let _ = old;
+    }
+
+    /// Queues its Metal pipeline ahead of its first use, once it has a host
+    /// pipeline and a title pipeline (`metal::prebuild`).
+    fn prebuild(self: &Arc<Self>) {
+        #[cfg(windows)]
+        if self.host().is_some() {
+            crate::backend::metal::prebuild(self.title(), self);
+        }
     }
 }
 
@@ -250,6 +307,22 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// Whether `p` (made: [`now`]) has its Metal pipeline, made now if not yet
+/// (for the structure builder's all-or-none rule on Metal). One the title
+/// has released (no address to name it by) cannot be dispatched any more
+/// and counts as having one.
+#[cfg(windows)]
+pub(crate) fn metal_now(p: &Arc<Pending>) -> bool {
+    let title = p.title();
+    if title == 0 {
+        return true;
+    }
+    let (Some(host), Some(m)) = (p.host(), crate::backend::metal::backend()) else {
+        return false;
+    };
+    m.compute_pipeline(title, host).is_some()
 }
 
 /// Translates the containers of compute programs and makes their host

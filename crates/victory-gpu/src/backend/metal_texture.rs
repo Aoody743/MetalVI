@@ -309,6 +309,7 @@ impl MetalBackend {
         if self.uploads_pending.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return true;
         }
+        let _split = super::metal_split::scope(super::metal_split::B::Texture);
         let mut uploads = self.pending_uploads.lock().unwrap_or_else(|e| e.into_inner());
         if !uploads.flush(&self.queue) {
             super::metal::stop_submissions("texture upload could not complete");
@@ -385,6 +386,9 @@ impl MetalBackend {
             fail("not a texture", None, None);
             return None;
         };
+        if let Some(t) = self.alias_texture(r, &d) {
+            return Some(t);
+        }
         let fmt = if d.flags & (RENDER_TARGET | UNORDERED) != 0 {
             crate::resource::target_format(crate::resource::pc_format(d.format))
         } else {
@@ -487,6 +491,54 @@ impl MetalBackend {
             }
         }
         Some(t)
+    }
+
+    /// A texture the title placed, in another format, in the memory of a
+    /// texture shaders write ([`crate::resource::alias_of`]): a view of
+    /// that texture's Metal texture in this one's format, so it shows what
+    /// the shaders wrote. Without it the two are two Metal textures, and
+    /// this one is filled from title memory, which nothing writes: the
+    /// title packs its bounced light as R9G9B9E5 into R32_UINT textures
+    /// with compute shaders and the lighting pass samples it through
+    /// R9G9B9E5 textures placed at their addresses; read as zeros, all
+    /// light on geometry near the camera at night was exactly 0 (frame
+    /// 1115, `NEARLIGHT-C`). The D3D12 path copies on the host instead
+    /// (`crate::texture::alias`). `VICTORY_METAL_ALIAS_VIEW=0`: none, as
+    /// before.
+    fn alias_texture(&self, r: This, d: &ResourceDesc) -> Option<MetalTexture> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_METAL_ALIAS_VIEW").is_none_or(|v| v != "0")) {
+            return None;
+        }
+        let source = crate::resource::alias_of(r)?;
+        let pixel = pixel_format(d.format)?;
+        // The writer's own Metal texture (it is no alias itself: it is not
+        // filled by the title).
+        let s = self.texture_for(source)?;
+        let type_ = match d.dimension {
+            TEXTURE_3D => WMTTextureType::WMTTextureType3D,
+            _ if d.depth_or_array_size > 1 => WMTTextureType::WMTTextureType2DArray,
+            _ => WMTTextureType::WMTTextureType2D,
+        };
+        let Some(view) = alias_view(&s.texture, pixel, type_, s.mips, s.slices) else {
+            fail("alias view", Some(d), None);
+            return None;
+        };
+        self.add_resident(&[view.handle()]);
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                format = d.format,
+                pixel = pixel.0,
+                source_pixel = s.pixel.0,
+                width = d.width,
+                height = d.height,
+                "Metal: a texture placed over a shader-written one is a view of it"
+            );
+        }
+        Some(MetalTexture { texture: view, pixel, desc: *d, mips: s.mips, slices: s.slices, companion: Default::default(), twin: None })
     }
 
     /// The title rewrote the memory of a title-filled texture (the D3D12
@@ -923,7 +975,7 @@ impl MetalBackend {
     /// Metal has no null texture in an argument buffer that is safe to read.
     fn null_texture(&self, words: Option<&[u32]>, unordered: bool) -> Option<DescriptorEntry> {
         let (type_, slices, format) = null_texture_shape(words, unordered);
-        let key = (0usize, [type_.0 as u32, format.0, u32::MAX, 0, 0, 0, 0, 0, 0, 0], unordered);
+        let key = (0usize, [type_.0, format.0, u32::MAX, 0, 0, 0, 0, 0, 0, 0], unordered);
         if let Some((_, e)) = self.views.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(*e);
         }
@@ -1088,7 +1140,7 @@ fn view_type(t: &MetalTexture, wanted: WMTTextureType, slices: u32) -> WMTTextur
         (b, w) if b == w => true,
         (T::WMTTextureType2D | T::WMTTextureType2DArray, T::WMTTextureType2D | T::WMTTextureType2DArray) => true,
         (T::WMTTextureType2DArray, T::WMTTextureTypeCube) => square && slices == 6,
-        (T::WMTTextureType2DArray, T::WMTTextureTypeCubeArray) => square && slices % 6 == 0 && slices > 0,
+        (T::WMTTextureType2DArray, T::WMTTextureTypeCubeArray) => square && slices.is_multiple_of(6) && slices > 0,
         _ => false,
     };
     if !ok {
@@ -1104,6 +1156,18 @@ fn view_type(t: &MetalTexture, wanted: WMTTextureType, slices: u32) -> WMTTextur
 /// (red, red, zero, one): a stencil view read as D3D's G8 formats.
 pub(crate) fn stencil_in_green() -> WMTTextureSwizzleChannels {
     WMTTextureSwizzleChannels { r: WMTTextureSwizzle(2), g: WMTTextureSwizzle(2), b: WMTTextureSwizzle(0), a: WMTTextureSwizzle(1) }
+}
+
+/// A view of all of `source` (every level and layer) in `pixel`, a format
+/// of the same texel width ([`MetalTexture::alias_texture`]).
+pub(crate) fn alias_view(source: &Texture, pixel: WMTPixelFormat, type_: WMTTextureType, mips: u32, slices: u32) -> Option<Texture> {
+    let (Ok(mips), Ok(slices)) = (u16::try_from(mips.max(1)), u16::try_from(slices.max(1))) else { return None };
+    let mut id = 0u64;
+    let _pool = victory_metal::Pool::new();
+    // SAFETY: a live texture made with the pixel-format-view usage
+    // (`make_texture`); the view keeps its storage alive.
+    let handle = unsafe { sys::MTLTexture_newTextureView(source.handle(), pixel, type_, 0, mips, 0, slices, identity(), &mut id) };
+    victory_metal::Object::adopt(handle).map(Texture::from_object)
 }
 
 pub(crate) fn identity() -> WMTTextureSwizzleChannels {

@@ -122,6 +122,7 @@ fn scissor_reversed_edges_are_empty() {
 
 #[test]
 fn packs_all_draw_variants_for_msc() {
+    victory_metal::require_metal!();
     let device = Device::first().unwrap();
     let buffer = device.shared_buffer(&[0; 64]).unwrap();
     let vertices = DrawKind::Vertices {
@@ -207,6 +208,7 @@ fn attachment(device: &Device, format: Pixel, array: bool) -> Attachment {
 
 #[test]
 fn target_identity_includes_handle_level_slice_and_slot() {
+    victory_metal::require_metal!();
     let device = Device::first().unwrap();
     let mut baseline = Targets::default();
     assert!(baseline.same(&Targets::default()));
@@ -237,6 +239,7 @@ fn target_identity_includes_handle_level_slice_and_slot() {
 
 #[test]
 fn targets_require_exact_formats_and_sample_count() {
+    victory_metal::require_metal!();
     let device = Device::first().unwrap();
     let color = Pixel::WMTPixelFormatRGBA8Unorm;
     let depth = Pixel::WMTPixelFormatDepth32Float_Stencil8;
@@ -254,6 +257,7 @@ fn targets_require_exact_formats_and_sample_count() {
         cost_ns: Default::default(),
         name: String::new(),
         depth_write: true,
+        stencil_write: false,
         pso: device
             .render_pipeline(&lib, "f71_vs", &lib, "f71_fs", color, 1)
             .unwrap(),
@@ -348,6 +352,7 @@ fn classifies_blend_factors_and_pixel_formats() {
 
 #[test]
 fn depth_resource_views_use_only_compatible_formats() {
+    victory_metal::require_metal!();
     use super::super::metal_texture::{MetalTexture, view_format};
     let device = Device::first().unwrap();
     let pixel = Pixel::WMTPixelFormatDepth32Float_Stencil8;
@@ -391,6 +396,7 @@ fn depth_resource_views_use_only_compatible_formats() {
 
 #[test]
 fn stand_in_and_packed_texture_views_use_only_compatible_formats() {
+    victory_metal::require_metal!();
     use super::super::metal_texture::{MetalTexture, identity, view_format};
     use victory_metal::Object;
     use victory_metal::sys::{self, WMTTextureType, WMTTextureUsage};
@@ -477,6 +483,7 @@ fn stand_in_and_packed_texture_views_use_only_compatible_formats() {
 /// (D3D's G8 views), as made by `make_texture_entry`.
 #[test]
 fn depth_and_stencil_views_read_their_planes() {
+    victory_metal::require_metal!();
     use super::super::metal_texture::{MetalTexture, make_texture_entry};
     use victory_metal::render::{PassDepth, RenderPass};
     use victory_metal::{Compute, texture::Texture};

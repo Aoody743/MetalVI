@@ -197,14 +197,17 @@ fn uav(ty: u32, mip: u32, start: u32, count: u32) -> [u32; 10] {
 #[test]
 #[ignore = "requires DXC-generated F59_DXIL and an isolated victorymetal Wine installation"]
 fn gpu_descriptor_coverage() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::var_os("F59_DXIL").expect("path to descriptor_coverage.dxil");
+    let Some(path) = std::env::var_os("F59_DXIL") else {
+        eprintln!("skipped: set F59_DXIL to descriptor_coverage.dxil");
+        return Ok(());
+    };
     let filter = std::env::var("F59_CASE").unwrap_or_default();
     let dxil = std::fs::read(path)?;
     let _pool = Pool::new();
     let backend = super::super::metal::backend().expect("VICTORY_METAL=compute");
     let (device, queue) = (&backend.device, &backend.queue);
     let strict = std::env::var("F59_STRICT").is_ok_and(|v| v == "1");
-    let residency = ResidencySet::new(&device, 64)?;
+    let residency = ResidencySet::new(device, 64)?;
     queue.add_residency_set(&residency);
     let sampler = device.new_sampler_state(&SamplerDescriptor {
         mip_filter: sys::WMTSamplerMipFilter::WMTSamplerMipFilterNearest,
@@ -327,12 +330,12 @@ fn gpu_descriptor_coverage() -> std::result::Result<(), Box<dyn std::error::Erro
         Ok(())
     };
 
-    let d1 = make_texture(&device, &queue, T::WMTTextureType1D, 1)?;
-    let a1 = make_texture(&device, &queue, T::WMTTextureType1DArray, 3)?;
-    let d2 = make_texture(&device, &queue, T::WMTTextureType2D, 1)?;
-    let a2 = make_texture(&device, &queue, T::WMTTextureType2DArray, 18)?;
-    let d3 = make_texture(&device, &queue, T::WMTTextureType3D, 1)?;
-    let ms = make_texture(&device, &queue, T::WMTTextureType2DMultisample, 1)?;
+    let d1 = make_texture(device, queue, T::WMTTextureType1D, 1)?;
+    let a1 = make_texture(device, queue, T::WMTTextureType1DArray, 3)?;
+    let d2 = make_texture(device, queue, T::WMTTextureType2D, 1)?;
+    let a2 = make_texture(device, queue, T::WMTTextureType2DArray, 18)?;
+    let d3 = make_texture(device, queue, T::WMTTextureType3D, 1)?;
+    let ms = make_texture(device, queue, T::WMTTextureType2DMultisample, 1)?;
 
     probe(
         "srv 1d",
@@ -412,7 +415,7 @@ fn gpu_descriptor_coverage() -> std::result::Result<(), Box<dyn std::error::Erro
         )?;
     }
     let mut swizzled = srv(4, 1, 1, 0, 0, 0.0);
-    swizzled[2] = (1 << 12) | 2 | (0 << 3) | (5 << 6) | (4 << 9);
+    swizzled[2] = ((1 << 12) | 2) | (5 << 6) | (4 << 9);
     let [r, _, b, _] = norm(rgba(1, 0, 1, 2, 0));
     probe(
         "srv swizzle B R 1 0",
@@ -546,7 +549,6 @@ fn gpu_descriptor_coverage() -> std::result::Result<(), Box<dyn std::error::Erro
         [0; 4],
         norm(rgba(1, 0, 0, 0, 0)),
     )?;
-    drop(probe);
     residency.remove(&[output.handle()]);
     residency.commit();
     assert!(ran > 0, "filter did not match any case");

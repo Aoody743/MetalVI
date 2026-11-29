@@ -344,7 +344,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (&olib, &v.shader.shader.entry), (&mlib, &g.shader.entry), &sin, None, &desc, g.config,
             )?;
             let dss = device.depth_stencil_state(&DepthStencilDesc {
-                depth_compare: WMTCompareFunction::WMTCompareFunctionLess.0 as u8,
+                depth_compare: WMTCompareFunction::WMTCompareFunctionLess.0,
                 depth_write: true,
                 stencil: false,
                 ..Default::default()

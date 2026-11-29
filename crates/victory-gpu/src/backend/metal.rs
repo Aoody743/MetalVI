@@ -17,6 +17,7 @@ use victory_metal::msc::{RootParam, StaticSampler};
 use victory_metal::{Buffer, ComputePipeline, Device, Queue};
 use victory_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE};
 
+use super::metal_phase::{self, Phase};
 use crate::pipeline::host::HostPipeline;
 
 /// What `VICTORY_METAL` asks for.
@@ -75,6 +76,21 @@ fn physical_alias(va: u64, len: u64) -> Option<u64> {
     PHYSICAL_ALIAS.get().and_then(|f| f(va, len))
 }
 
+/// The runtime's contiguous mapping of the physical pages behind a title
+/// range that runs across views of pages that do not follow on
+/// ([`victory_metal::chunks::Mirror`]); set once at start.
+static PHYSICAL_MIRROR: OnceLock<fn(u64, u64) -> Option<(u64, u64, u64)>> = OnceLock::new();
+
+/// Registers [`PHYSICAL_MIRROR`] (xmem). Same rules as
+/// [`set_physical_alias`]: no call back into the GPU side.
+pub fn set_physical_mirror(f: fn(u64, u64) -> Option<(u64, u64, u64)>) {
+    let _ = PHYSICAL_MIRROR.set(f);
+}
+
+fn physical_mirror(va: u64, len: u64) -> Option<(u64, u64, u64)> {
+    PHYSICAL_MIRROR.get().and_then(|f| f(va, len))
+}
+
 /// Held from a command buffer's commit to its completion, and by every
 /// residency-set wiring and commit: wiring never runs while the GPU executes
 /// work of this backend. A residency-set commit (wiring a 16 MiB span of a
@@ -96,22 +112,31 @@ fn wiring_gate(start: u64, len: u64, aliased: bool) -> Box<dyn std::any::Any> {
         tracing::info!(n, at = format_args!("{start:#x}"), mb = len >> 20, kb = len >> 10, aliased, "Metal: wiring title memory");
     }
     // Fields drop in order: the timeline's commits resume first.
+    // The split scope drops last: the whole wiring counts as residency.
     struct Wiring(
         #[allow(dead_code)] Option<victory_metal::exec::GpuIdle<'static>>,
         #[allow(dead_code)] crate::watch::Reading,
         #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
+        #[allow(dead_code)] super::metal_split::Scope,
     );
     impl std::ops::Drop for Wiring {
         fn drop(&mut self) {
-            work::after_wait();
+            metal_phase::after_wait();
         }
     }
+    let split = super::metal_split::scope(super::metal_split::B::Residency);
+    let t = std::time::Instant::now();
     let reading = crate::watch::title_memory_reading_range(start as usize, len as usize);
-    work::here("waiting for the GPU to go idle (wiring)");
+    super::metal_mirrors::note_gate_wait("wiring", "mapping gate", t.elapsed());
+    metal_phase::here(Phase::WaitForGpuIdle);
+    let t = std::time::Instant::now();
     let flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    super::metal_mirrors::note_gate_wait("wiring", "IN_FLIGHT", t.elapsed());
+    let t = std::time::Instant::now();
     let timeline = super::metal_exec::gpu_idle_for_wiring();
-    work::here("wiring title memory");
-    Box::new(Wiring(timeline, reading, flight))
+    super::metal_mirrors::note_gate_wait("wiring", "timeline idle", t.elapsed());
+    metal_phase::here(Phase::WireTitleMemory);
+    Box::new(Wiring(timeline, reading, flight, split))
 }
 
 /// Persistent views of physical-page sections the runtime made, to be wired
@@ -171,11 +196,12 @@ impl MetalBackend {
     /// Wires the queued persistent views whole ([`title_memory_persistent`]),
     /// before a batch encodes: inside the mapping gate and [`IN_FLIGHT`]
     /// (the chunks gate), never while this backend's GPU work runs.
-    fn prewire_pending(&self) {
+    pub(crate) fn prewire_pending(&self) {
         let pending = std::mem::take(&mut *PREWIRE.lock().unwrap_or_else(|e| e.into_inner()));
         if pending.is_empty() {
             return;
         }
+        let _split = super::metal_split::scope(super::metal_split::B::Residency);
         let mut chunks = self.chunks();
         for (at, len) in pending {
             if chunks.stats.prewired_bytes.saturating_add(len) > prewire_cap() {
@@ -202,6 +228,7 @@ pub(crate) fn title_memory_remapped(at: u64, len: u64) {
     }
     super::metal_texture::note_remap_partial(at, len);
     super::metal_slot_cache::stale();
+    prep::remapped(at, len);
     // Counted only, and never waited for: the runtime calls this holding
     // its page table, which span lookups take under `chunks`.
     if let Some(Some(m)) = BACKEND.get()
@@ -219,7 +246,7 @@ impl MetalBackend {
 }
 
 /// Why dispatches did not run on Metal, counted for the log.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Drop {
     Ran,
     NoBackend,
@@ -447,17 +474,19 @@ fn complete_checked(
     let command = cb.handle();
     work::report_large(label, encoded);
     let estimated_ns = work::reservation(ops);
-    work::here("waiting for residency changes");
+    metal_phase::here(Phase::WaitForResidency);
+    let split = super::metal_split::scope(super::metal_split::B::GpuWait);
     let flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    work::here("commit");
+    metal_phase::here(Phase::Commit);
     if !fuse::commit_if_open(cb) {
         return Err(victory_metal::Error("Metal safety stop already tripped".into()));
     }
     let watch = inflight::watch(ops);
-    work::here("waiting for a command buffer");
+    metal_phase::here(Phase::WaitForCommandBuffer);
     let result = cb.wait();
     drop(flight);
-    work::after_wait();
+    drop(split);
+    metal_phase::after_wait();
     #[cfg(test)]
     let result = result.and_then(|()| if completion::INJECT_TIMEOUT.swap(false, std::sync::atomic::Ordering::AcqRel) {
         Err(victory_metal::Error("injected system timeout after bounded GPU completion".into()))
@@ -481,9 +510,41 @@ fn complete_checked(
     diag::report(label, command as usize, || inflight::describe(ops));
     #[cfg(test)]
     diag::LAST_GPU_NS.store(gpu_ns, std::sync::atomic::Ordering::Relaxed);
+    diag::GPU_NS_TOTAL.fetch_add(gpu_ns, std::sync::atomic::Ordering::Relaxed);
+    diag::GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     work::observe(ops, gpu_ns);
     work::gpu_busy(gpu_ns, ops);
+    if super::metal_split::on() {
+        let (start, end) = cb.gpu_interval_ns();
+        super::metal_split::gpu(start, end);
+    }
     Ok(())
+}
+
+/// The execution timeline's command buffers in the periodic GPU busy line.
+pub(crate) fn timeline_gpu_busy(gpu_ns: u64) {
+    work::gpu_busy_as(gpu_ns, 0, Some("timeline"));
+}
+
+/// A residency commit that took longer than `VICTORY_METAL_RESIDENCY_LOG_MS`
+/// (default 1000), each step on its own: the mapping gate, `IN_FLIGHT`, the
+/// timeline going idle, and `commit()` (always on; a few clock reads per
+/// commit).
+fn residency_timing(total: std::time::Duration, steps: [std::time::Duration; 4], adds: u64, bytes: u64) {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let limit = *MS.get_or_init(|| std::env::var("VICTORY_METAL_RESIDENCY_LOG_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000));
+    if total.as_millis() as u64 <= limit {
+        return;
+    }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 200 || n.is_power_of_two() {
+        let ms = |d: std::time::Duration| d.as_millis() as u64;
+        let slowest = ["mapping gate", "IN_FLIGHT", "timeline idle", "commit"][(0..4).max_by_key(|&i| steps[i]).unwrap_or(0)];
+        tracing::warn!(n, total_ms = ms(total), gate_ms = ms(steps[0]), in_flight_ms = ms(steps[1]), timeline_ms = ms(steps[2]),
+            commit_ms = ms(steps[3]), slowest, adds, mb = bytes >> 20, frame = crate::frame::current(),
+            "Metal: slow residency commit (by step)");
+    }
 }
 
 /// Whether the process-wide fuse has tripped (for the execution timeline).
@@ -517,7 +578,7 @@ pub(crate) struct MetalBackend {
     pub(crate) queue: Queue,
     pub(crate) chunks: Mutex<Chunks>,
     /// By title pipeline object (its address); `None`: refused, not asked again.
-    compute: Mutex<HashMap<usize, Option<Arc<MetalCompute>>>>,
+    compute: super::metal_prebuild::Cache<usize, MetalCompute>,
     /// Metal view heaps (bind point 0), by title heap object.
     heaps: Mutex<HashMap<usize, MetalHeap>>,
     /// Texture buffer views for typed buffer views, by (title address,
@@ -543,7 +604,7 @@ pub(crate) struct MetalBackend {
     /// The GPU detile kernels, compiled on first use (`None`: they failed).
     detiler: OnceLock<Option<super::metal_detile::Detiler>>,
     /// Graphics pipelines by (title pipeline object, rectangle emulation) (`None`: refused).
-    pub(crate) graphics: Mutex<HashMap<(usize, bool), Option<Arc<super::metal_draw::MetalGraphics>>>>,
+    pub(crate) graphics: super::metal_prebuild::Cache<(usize, bool), super::metal_draw::MetalGraphics>,
     /// Depth-stencil states by description.
     pub(crate) depth_stencils: Mutex<HashMap<victory_metal::render::DepthStencilDesc, victory_metal::render::DepthStencilState>>,
     /// Render target views in another pixel format, by (resource, format).
@@ -593,10 +654,12 @@ pub(crate) fn note_slot_dirty(heap: usize, index: u32, handle: u64) {
         .or_default()
         .insert(index, handle);
     super::metal_slot_cache::dirty(heap, index);
+    prep::written(heap, index, handle);
 }
 
 pub(crate) fn forget_heap(heap: usize) {
     super::metal_slot_cache::stale();
+    prep::heap_gone(heap);
     if let Some(map) = DIRTY_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(&heap);
     }
@@ -607,6 +670,7 @@ pub(crate) fn forget_heap(heap: usize) {
 
 pub(crate) fn forget_resource(resource: usize) {
     super::metal_slot_cache::stale();
+    prep::resource_gone(resource);
     super::metal_texture::forget_resource_textures(resource);
     let Some(Some(b)) = BACKEND.get() else { return };
     b.textures.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
@@ -619,6 +683,10 @@ static BACKEND: OnceLock<Option<MetalBackend>> = OnceLock::new();
 #[path = "metal_memory.rs"]
 mod memory;
 
+/// T3 frame package: record one frame's compute work, replay it offline.
+#[path = "metal_package.rs"]
+pub(crate) mod package;
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stall_locks() -> impl Iterator<Item = (&'static str, usize)> {
     // A stall may occur while the backend is starting. Do not wait for it.
@@ -628,9 +696,71 @@ pub(crate) fn stall_locks() -> impl Iterator<Item = (&'static str, usize)> {
     ])
 }
 
+/// Hook (`pipeline::make`): the host pipeline of title pipeline `title`
+/// (owned by `owner`) was made: the Metal pipeline its first use would make
+/// is queued on the prebuild workers ([`super::metal_prebuild`]). Only once
+/// the backend runs (it is never started from here), and only while the
+/// title pipeline is alive (its address names it in the caches).
+pub(crate) fn prebuild(title: usize, owner: &Arc<crate::pipeline::make::Pending>) {
+    if title == 0 || mode() == Mode::Off || !super::metal_prebuild::enabled() {
+        return;
+    }
+    let m = {
+        // Host pipelines made before the backend runs wait for it (M1: the
+        // early list starts 0.7 s before the backend). Asked under the lock
+        // the backend's start drains it under ([`prebuild_deferred`]).
+        let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        match BACKEND.get() {
+            Some(Some(m)) => m,
+            Some(None) => return,
+            None => {
+                deferred.push(Arc::downgrade(owner));
+                HAS_DEFERRED.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+        }
+    };
+    let Some(p) = owner.host() else { return };
+    let alive = || owner.title() == title;
+    let o = owner.clone();
+    if p.compute {
+        m.compute.offer(title, alive, move || m.build_compute(o.host()?));
+    } else if super::metal_draw::draws_on() {
+        let rects = super::metal_draw::draws_rects(p);
+        m.graphics.offer((title, rects), alive, move || m.build_graphics(o.host()?, rects));
+    }
+}
+
+/// Host pipelines made before the backend ran, to prebuild once it runs.
+static DEFERRED: Mutex<Vec<std::sync::Weak<crate::pipeline::make::Pending>>> = Mutex::new(Vec::new());
+static HAS_DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Prebuilds what waited for the backend (after it started).
+fn prebuild_deferred() {
+    let waiting = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+    HAS_DEFERRED.store(false, std::sync::atomic::Ordering::Release);
+    let n = waiting.len();
+    for owner in waiting.iter().filter_map(std::sync::Weak::upgrade) {
+        prebuild(owner.title(), &owner);
+    }
+    tracing::info!(pipelines = n, "Metal pipeline prebuild: host pipelines made before the backend started, queued");
+}
+
+/// Hook (title pipeline released): its address may name another pipeline
+/// next, so what the caches keep under it goes (only while prebuilding is
+/// on, which may queue pipelines of title pipelines never drawn with).
+pub(crate) fn prebuild_forget(title: usize) {
+    if title == 0 || !super::metal_prebuild::enabled() {
+        return;
+    }
+    let Some(Some(m)) = BACKEND.get() else { return };
+    m.compute.forget(&[title]);
+    m.graphics.forget(&[(title, false), (title, true)]);
+}
+
 /// The backend, made on first use when [`mode`] is not `Off`.
 pub(crate) fn backend() -> Option<&'static MetalBackend> {
-    BACKEND
+    let b = BACKEND
         .get_or_init(|| {
             if mode() == Mode::Off {
                 return None;
@@ -646,7 +776,11 @@ pub(crate) fn backend() -> Option<&'static MetalBackend> {
                 }
             }
         })
-        .as_ref()
+        .as_ref();
+    if HAS_DEFERRED.load(std::sync::atomic::Ordering::Relaxed) {
+        prebuild_deferred();
+    }
+    b
 }
 
 impl MetalBackend {
@@ -668,21 +802,23 @@ impl MetalBackend {
             .unwrap_or(6144)
             << 20;
         chunks.alias = Some(physical_alias);
+        chunks.mirror = Some(physical_mirror);
         chunks.gate = Some(wiring_gate);
+        super::metal_mirrors::configure(&mut chunks);
         let queue = device.new_queue(64)?;
         queue.add_residency_set(chunks.residency());
         Ok(Self {
             device,
             queue,
             chunks: Mutex::new(chunks),
-            compute: Mutex::new(HashMap::new()),
+            compute: Default::default(),
             heaps: Mutex::new(HashMap::new()),
             typed: Mutex::new(HashMap::new()),
             samplers: Mutex::new(HashMap::new()),
             sampler_states: Mutex::new(HashMap::new()),
             static_sampler_tables: Mutex::new(HashMap::new()),
             detiler: OnceLock::new(),
-            graphics: Mutex::new(HashMap::new()),
+            graphics: Default::default(),
             depth_stencils: Mutex::new(HashMap::new()),
             target_views: Mutex::new(HashMap::new()),
             wave_scratch: OnceLock::new(),
@@ -705,14 +841,60 @@ impl MetalBackend {
         self.residency_dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Commits what was added to the residency set: this backend's own
+    /// buffers ([`MetalBackend::add_resident`]) and the spans whose commit
+    /// waited for the batch (batched wiring), in one commit. Each wait for
+    /// the gates and the commit itself are timed (slow ones logged).
     pub(crate) fn commit_residency(&self) {
-        if self.residency_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            let chunks = self.chunks();
-            // Wires what was added: never while xmem changes mappings.
-            let _gate = crate::watch::title_memory_reading();
-            let _flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-            let _timeline = super::metal_exec::gpu_idle_for_wiring();
-            chunks.residency().commit();
+        use super::metal_mirrors::{note_gate_wait, set_waiter};
+        let mut chunks = self.chunks();
+        let dirty = self.residency_dirty.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let (adds, bytes) = chunks.pending();
+        if !dirty && adds == 0 {
+            return;
+        }
+        let _split = super::metal_split::scope(super::metal_split::B::Residency);
+        set_waiter("residency commit (batch)");
+        // Each step timed (V0b X3 stuck here for ~20 s: which one?), and
+        // published as a host phase while it waits, so the hang watch names
+        // the step if it never returns.
+        let start = std::time::Instant::now();
+        // Wires what was added: never while xmem changes mappings.
+        let gate_phase = metal_phase::within(Phase::ResidencyGate);
+        let _gate = crate::watch::title_memory_reading();
+        drop(gate_phase);
+        let gate = start.elapsed();
+        note_gate_wait("residency commit", "mapping gate", gate);
+        let t = std::time::Instant::now();
+        let flight_phase = metal_phase::within(Phase::ResidencyInFlight);
+        let _flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        drop(flight_phase);
+        let in_flight = t.elapsed();
+        note_gate_wait("residency commit", "IN_FLIGHT", in_flight);
+        let t = std::time::Instant::now();
+        let timeline_phase = metal_phase::within(Phase::ResidencyTimeline);
+        let _timeline = super::metal_exec::gpu_idle_for_wiring();
+        drop(timeline_phase);
+        let timeline = t.elapsed();
+        note_gate_wait("residency commit", "timeline idle", timeline);
+        // One commit for the batch's spans and our own buffers.
+        let t = std::time::Instant::now();
+        let commit_phase = metal_phase::within(Phase::ResidencyCommit);
+        chunks.commit_all(if adds != 0 { "batch" } else { "own buffers" }, u64::from(dirty));
+        drop(commit_phase);
+        let commit = t.elapsed();
+        set_waiter("");
+        let ns = |d: std::time::Duration| d.as_nanos() as u64;
+        super::metal_split::residency([ns(gate), ns(in_flight), ns(timeline), ns(commit)]);
+        residency_timing(start.elapsed(), [gate, in_flight, timeline, commit], adds, bytes);
+    }
+
+    /// Retires mirror spans nobody holds (`VICTORY_METAL_MIRROR_EVICT=1`),
+    /// between batches: before this batch encodes, with no GPU work in
+    /// flight (the retire gate).
+    pub(crate) fn retire_mirrors(&self) {
+        if super::metal_mirrors::evict_on() {
+            super::metal_mirrors::retire(&mut self.chunks());
         }
     }
 
@@ -720,16 +902,25 @@ impl MetalBackend {
     /// address), made from its host pipeline's translated shader on first
     /// use. `None` if Metal Shader Converter or Metal refused it.
     pub(crate) fn compute_pipeline(&self, key: usize, p: &HostPipeline) -> Option<Arc<MetalCompute>> {
-        if let Some(known) = self.compute.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return known.clone();
-        }
-        let made = self.make_compute(p);
+        self.compute.get_or_build(key, || self.build_compute(p)).0
+    }
+
+    /// Makes the Metal pipeline of a compute pipeline (at its first use or
+    /// on a prebuild worker): timed, logged if refused, its source kept for
+    /// frame packages.
+    pub(crate) fn build_compute(&self, p: &HostPipeline) -> Option<Arc<MetalCompute>> {
+        let started = std::time::Instant::now();
+        let made = {
+            let _split = super::metal_split::scope(super::metal_split::B::Compile);
+            self.make_compute(p)
+        };
+        super::metal_draw::compile_timing::note(3, started.elapsed(), &p.name);
         super::metal_archive::tick();
         if let Err(e) = &made {
             tracing::warn!(pipeline = %p.name, error = %e, "no Metal pipeline for a compute pipeline");
         }
         let made = made.ok().map(Arc::new);
-        self.compute.lock().unwrap_or_else(|e| e.into_inner()).insert(key, made.clone());
+        package::note_compute(&made, p);
         made
     }
 
@@ -742,9 +933,12 @@ impl MetalBackend {
         static SUBMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
         // No phase while waiting for the lock: the holder's own phases show
         // whether it moves (a waiter behind a long batch is not a hang).
+        let waiting = super::metal_split::scope(super::metal_split::B::Wait);
         let _submission = SUBMISSION.lock().unwrap_or_else(|e| e.into_inner());
-        let _lane = work::lane(work::LANE_RUN);
-        work::here("run_batch");
+        drop(waiting);
+        let _split = super::metal_split::scope(super::metal_split::B::Encode);
+        let _lane = metal_phase::lane(metal_phase::LANE_RUN);
+        metal_phase::here(Phase::RunBatch);
         let ok = self.run_serial(ops);
         if !ok {
             fuse::stop();
@@ -809,8 +1003,14 @@ impl MetalBackend {
         ring_need(ops).0 * size_of::<DescriptorEntry>()
     }
 
-    fn run_batch_with(&self, ops: &[Arc<MetalOp>], mut ext: Option<&mut External>) -> bool {
+    fn run_batch_with(&self, ops: &[Arc<MetalOp>], ext: Option<&mut External>) -> bool {
+        let _split = super::metal_split::scope(super::metal_split::B::Encode);
         let external = ext.is_some();
+        // Encoding for the timeline: no lane guard of `run` sets this
+        // thread's lane idle afterwards, so every way out does (a label
+        // left behind ages through whatever the thread does next and reads
+        // as a stuck phase).
+        let _idle = external.then(metal_phase::idle_on_exit);
         if fuse::tripped() {
             return false;
         }
@@ -818,10 +1018,19 @@ impl MetalBackend {
             static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let st = self.chunks().stats;
             let last = LOGGED.load(std::sync::atomic::Ordering::Relaxed);
-            if st.spans >= (last * 2).max(64) || st.spans >= last + 2048 || (st.capped > 0 && last != u64::MAX && st.spans == last) {
+            // And every 30 s (counters of mirrors and commits move without new spans).
+            static START: OnceLock<std::time::Instant> = OnceLock::new();
+            static LAST_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now_s = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+            let timed = now_s >= LAST_S.load(std::sync::atomic::Ordering::Relaxed) + 30;
+            if timed {
+                LAST_S.store(now_s, std::sync::atomic::Ordering::Relaxed);
+            }
+            if timed || st.spans >= (last * 2).max(64) || st.spans >= last + 2048 || (st.capped > 0 && last != u64::MAX && st.spans == last) {
                 LOGGED.store(if st.capped > 0 && st.spans == last { u64::MAX } else { st.spans }, std::sync::atomic::Ordering::Relaxed);
                 let stale_uses = victory_metal::chunks::STALE_USES.load(std::sync::atomic::Ordering::Relaxed);
-                tracing::info!(spans = st.spans, direct_spans = st.direct_spans, span_mb = st.span_bytes >> 20, capped = st.capped, refused = st.refused, remaps_under_spans = st.remaps_under_spans, stale_spans = st.stale_spans, stale_uses, "Metal: title memory span buffers");
+                let mirrors = super::metal_mirrors::summary(&self.chunks());
+                tracing::info!(spans = st.spans, direct_spans = st.direct_spans, mirror_spans = st.mirror_spans, span_mb = st.span_bytes >> 20, capped = st.capped, refused = st.refused, remaps_under_spans = st.remaps_under_spans, stale_spans = st.stale_spans, stale_uses, %mirrors, "Metal: title memory span buffers");
             }
         }
         use super::metal_draw::{DrawKind, STAGE_VERTEX, draw_params, stage_buffer};
@@ -829,7 +1038,7 @@ impl MetalBackend {
         use victory_metal::{Compute, msc, sys};
         fn describe_fault_ops(ops: &[Arc<MetalOp>]) -> Vec<String> {
             let peek_u32s = |va: u64, n: usize| -> Option<Vec<u32>> {
-                if va == 0 || va % 4 != 0 || n == 0 {
+                if va == 0 || !va.is_multiple_of(4) || n == 0 {
                     return None;
                 }
                 let bytes = n * 4;
@@ -916,6 +1125,7 @@ impl MetalBackend {
         work::trace_ops(batch, ops);
         let started = std::time::Instant::now();
         self.prewire_pending();
+        self.retire_mirrors();
         super::metal_texture::drain_remap_partial();
         if !self.flush_uploads() {
             return false;
@@ -1040,6 +1250,26 @@ impl MetalBackend {
             None => self.queue.command_buffer(),
         };
         let Ok(mut cb) = made else { return false };
+        // The old path's command buffers order their encoders by a fence
+        // too when the timeline's do (`work::encoder_fence`; PACK-C left
+        // this path out): Metal does not order render passes over
+        // untracked memory within a command buffer.
+        let fence_encoders = |cb: &victory_metal::CommandBuffer| -> bool {
+            if external || !work::encoder_fence() {
+                return true;
+            }
+            match victory_metal::events::Fence::new(&self.device) {
+                Ok(f) => {
+                    cb.serialize_encoders(f);
+                    work::FENCED_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        if !fence_encoders(&cb) {
+            return work::reject("encoder fence unavailable");
+        }
         // Compute goes out a few dispatches per command buffer. Wait before
         // submitting the next buffer so a failure or fuse trip cannot leave
         // more of this batch queued. One command buffer of seconds of compute kept the window
@@ -1089,18 +1319,23 @@ impl MetalBackend {
             2 => ops.iter().any(|o| matches!(&**o, MetalOp::Draw(d) if matches!(d.kind, DrawKind::Indirect { .. }) && d.pso.geometry.is_some())),
             _ => false,
         };
+        // Same-target draws merged into one pass, clears folded into its
+        // load actions (not while isolating ops or passes for diagnosis).
+        let merge = pass_merge::on() && pass_cap != 1 && !split;
+        // Clears (op indices) folded into the next draw run's pass.
+        let mut folds: Vec<usize> = Vec::new();
         let load = sys::WMTLoadAction::WMTLoadActionLoad;
         let store = sys::WMTStoreAction::WMTStoreActionStore;
         let mut depth_sync = super::metal_depth::DepthSync::default();
         let load_depth = |sync: &mut super::metal_depth::DepthSync, cb: &victory_metal::CommandBuffer, a: &super::metal_draw::Attachment| {
             a.companion.as_ref().is_none_or(|d| {
-                let _phase = work::within("depth companion load");
+                let _phase = metal_phase::within(Phase::DepthCompanionLoad);
                 encoded("depth companion load", sync.load(&self.device, cb, d, a.level, a.slice), || format!("format {} level {} slice {}", a.pixel, a.level, a.slice))
             })
         };
         let store_depth = |sync: &mut super::metal_depth::DepthSync, cb: &victory_metal::CommandBuffer, a: &super::metal_draw::Attachment| {
             a.companion.as_ref().is_none_or(|d| {
-                let _phase = work::within("depth companion store");
+                let _phase = metal_phase::within(Phase::DepthCompanionStore);
                 encoded("depth companion store", sync.store(&self.device, cb, d, a.level, a.slice), || format!("format {} level {} slice {}", a.pixel, a.level, a.slice))
             })
         };
@@ -1132,8 +1367,27 @@ impl MetalBackend {
             if i == cb_start {
                 let max_ops = if pass_cap == 1 { 1 } else { usize::MAX };
                 planned_end = if external { ops.len() } else { i + work::prefix(&ops[i..], max_ops) };
+                // A run of same-target draws (and the clears before it) in
+                // this command buffer and one render pass (`pass_merge`).
+                if !external && merge {
+                    let g = pass_merge::group(&ops[i..]);
+                    if i + g.len > planned_end {
+                        pass_merge::note(&g);
+                        planned_end = i + g.len;
+                    }
+                }
                 if planned_end < ops.len() && split_event.is_none() {
                     return work::reject("budget split needs an ordering event");
+                }
+            }
+            // Whole-view clears right before a run of draws on the same
+            // targets in this command buffer: that pass's load actions.
+            if merge && folds.is_empty() && matches!(&*ops[i], MetalOp::Clear(c) if c.rects.is_empty()) {
+                let g = pass_merge::group(&ops[i..planned_end.max(i + 1).min(ops.len())]);
+                if g.clears > 0 && g.draws() > 0 {
+                    folds.extend(i..i + g.clears);
+                    i += g.clears;
+                    continue;
                 }
             }
             let group_start = i;
@@ -1141,7 +1395,7 @@ impl MetalBackend {
             match &*ops[i] {
                 MetalOp::BufferCopy { .. } => unreachable!("split before encoding"),
                 MetalOp::Dispatch(producer) => {
-                    work::here("encode dispatches");
+                    metal_phase::here(Phase::EncodeDispatches);
                     if pass_cap == 1 && let Some(counts) = &producer.loop_counts {
                         let sources = counts.each_ref().map(|(_, buffer, offset)| (buffer, *offset));
                         match work::snapshot_words::<1>(&self.device, &self.queue, &sources) {
@@ -1199,11 +1453,11 @@ impl MetalBackend {
                         i += 1;
                     }
                     cb_dispatches = cb_dispatches.saturating_add(in_pass);
-                    ok = encoded("compute pass", cb.compute(&steps), || String::new());
+                    ok = encoded("compute pass", cb.compute(&steps), String::new);
                     depth_sync.colour_may_change();
                 }
                 MetalOp::DispatchIndirect(c) => {
-                    work::here("encode indirect dispatch");
+                    metal_phase::here(Phase::EncodeIndirectDispatch);
                     cb_dispatches = cb_dispatches.saturating_add(1);
                     if c.max > 256 {
                         static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1271,7 +1525,7 @@ impl MetalBackend {
                                     steps.push(Compute::DispatchIndirect { arguments: rec.buffer, offset: rec.offset });
                                 }
                                 if !steps.is_empty() {
-                                    ok = encoded("indirect compute pass", cb.compute(&steps), || String::new());
+                                    ok = encoded("indirect compute pass", cb.compute(&steps), String::new);
                                     depth_sync.colour_may_change();
                                 }
                             }
@@ -1285,7 +1539,7 @@ impl MetalBackend {
                     i += 1;
                 }
                 MetalOp::FloatRowReadback { src, dst, offset, width } => {
-                    work::here("encode readback");
+                    metal_phase::here(Phase::EncodeReadback);
                     let bytes = width * 16;
                     let pitch = bytes.next_multiple_of(256);
                     if readback_scratch.as_ref().is_none_or(|b| b.len < u64::from(pitch)) {
@@ -1301,7 +1555,7 @@ impl MetalBackend {
                     i += 1;
                 }
                 MetalOp::Copy(c) => {
-                    work::here("encode texture copy");
+                    metal_phase::here(Phase::EncodeTextureCopy);
                     for (level, slice) in copied(&c.src, c.whole, c.src_level, c.src_slice) {
                         if !load_twin(&mut depth_sync, &cb, c.src.twin.as_ref(), level, slice) {
                             return false;
@@ -1334,7 +1588,7 @@ impl MetalBackend {
                     i += 1;
                 }
                 MetalOp::Resolve(r) => {
-                    work::here("encode resolve");
+                    metal_phase::here(Phase::EncodeResolve);
                     let result = match CR.get_or_init(|| victory_metal::clear_resolve::ClearResolve::new(&self.device)) {
                         Ok(cr) => cr.resolve_region(
                             &cb, &r.src, r.src_slice, &r.dst, r.dst_level, r.dst_slice, r.format, r.region,
@@ -1350,7 +1604,7 @@ impl MetalBackend {
                     i += 1;
                 }
                 MetalOp::Ambient(a) => {
-                    work::here("encode ambient");
+                    metal_phase::here(Phase::EncodeAmbient);
                     if let Err(error) = a.encode(&self.device, &cb) {
                         static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                         if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -1360,7 +1614,7 @@ impl MetalBackend {
                     i += 1;
                 }
                 MetalOp::Clear(c) if !c.rects.is_empty() => {
-                    work::here("encode rectangle clear");
+                    metal_phase::here(Phase::EncodeRectangleClear);
                     // Rectangles: F49's quad-per-rectangle clear.
                     if let Ok(cr) = CR.get_or_init(|| victory_metal::clear_resolve::ClearResolve::new(&self.device)) {
                         if !load_depth(&mut depth_sync, &cb, &c.target)
@@ -1379,6 +1633,7 @@ impl MetalBackend {
                             Some(v) => victory_metal::clear_resolve::ClearValue::Color(v.map(|x| x as f32)),
                             None => victory_metal::clear_resolve::ClearValue::DepthStencil { depth: c.depth, stencil: c.stencil },
                         };
+                        diag::RENDER_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         match cr.clear_rects(&cb, &target, &c.rects, value) {
                             Ok(()) => {
                                 depth_sync.colour_may_change();
@@ -1400,7 +1655,7 @@ impl MetalBackend {
                     i += 1;
                 }
                 MetalOp::Clear(c) => {
-                    work::here("encode clear");
+                    metal_phase::here(Phase::EncodeClear);
                     let clear = sys::WMTLoadAction::WMTLoadActionClear;
                     let mut pass = RenderPass { width: c.target.width, height: c.target.height, samples: c.target.samples, ..Default::default() };
                     if c.depth.is_none() && !load_depth(&mut depth_sync, &cb, &c.target) {
@@ -1410,6 +1665,8 @@ impl MetalBackend {
                         return false;
                     }
                     if let Some(color) = c.color {
+                        // D3D's float-to-integer conversion for an integer target, not Metal's (+inf).
+                        let color = victory_metal::clear_resolve::d3d_clear_color(sys::WMTPixelFormat(c.target.pixel), color);
                         pass.colors[0] = Some(PassColor { texture: &c.target.texture, level: c.target.level, slice: c.target.slice, load: clear, store, clear: color });
                     } else {
                         let d = PassDepth {
@@ -1426,6 +1683,7 @@ impl MetalBackend {
                             pass.stencil = Some(PassDepth { load: if c.stencil.is_some() { clear } else { load }, ..d });
                         }
                     }
+                    diag::RENDER_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     ok = encoded("clear pass", cb.render_pass_with(&pass, &[]), || format!("{}x{} format {} level {} slice {}", c.target.width, c.target.height, c.target.pixel, c.target.level, c.target.slice));
                     depth_sync.colour_may_change();
                     if ok && c.depth.is_some() {
@@ -1437,7 +1695,7 @@ impl MetalBackend {
                     i += 1;
                 }
                 MetalOp::Draw(first) => {
-                    work::here("encode draws");
+                    metal_phase::here(Phase::EncodeDraws);
                     let t = first.targets.clone();
                     if let Some(d) = &t.depth
                         && (!load_depth(&mut depth_sync, &cb, d) || !load_twin(&mut depth_sync, &cb, d.twin.as_ref(), d.level, d.slice))
@@ -1542,6 +1800,40 @@ impl MetalBackend {
                     }
                     let mut steps: Vec<Render> = Vec::new();
                     let mut depth_written = false;
+                    // Folded clears: load actions of this pass. A depth or
+                    // stencil clear changes the depth texture as a draw
+                    // writing it would (companion and twin stores after).
+                    let clear = sys::WMTLoadAction::WMTLoadActionClear;
+                    for f in std::mem::take(&mut folds) {
+                        let MetalOp::Clear(c) = &*ops[f] else { unreachable!("folded ops are clears") };
+                        match pass_merge::fold_slot(c, &t) {
+                            Some(pass_merge::Slot::Color(k)) => {
+                                if let (Some(pc), Some(color)) = (pass.colors[k].as_mut(), c.color) {
+                                    pc.load = clear;
+                                    pc.clear = victory_metal::clear_resolve::d3d_clear_color(sys::WMTPixelFormat(c.target.pixel), color);
+                                }
+                            }
+                            Some(pass_merge::Slot::Depth) => {
+                                if let (Some(pd), Some(v)) = (pass.depth.as_mut(), c.depth) {
+                                    pd.load = clear;
+                                    pd.clear_depth = v;
+                                }
+                                if let (Some(ps), Some(v)) = (pass.stencil.as_mut(), c.stencil) {
+                                    ps.load = clear;
+                                    ps.clear_stencil = v;
+                                }
+                                depth_written = true;
+                            }
+                            None => unreachable!("pass_merge::group folds only clears with a slot"),
+                        }
+                        pass_merge::FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    // A pipeline that writes depth in a pass without a depth
+                    // target (D3D12: no DSV, the depth test is off): a
+                    // GPU-side undefined write that Metal validation stops
+                    // at (`depthWriteEnabled but ... nil depthAttachment`,
+                    // op #2366 of framepkg-f000941-32). Depth off instead.
+                    let no_depth = t.depth.is_none().then(|| self.depth_stencil(&no_depth_desc())).flatten();
                     while let Some(MetalOp::Draw(d)) = ops.get(i).map(|o| &**o) {
                         if i == planned_end || !d.targets.same(&t) {
                             break;
@@ -1549,7 +1841,11 @@ impl MetalBackend {
                         let g = &d.pso;
                         depth_written |= g.depth_write;
                         steps.push(Render::Pipeline { pipeline: &g.pso });
-                        steps.push(Render::DepthStencil { state: &g.dss, stencil_ref: d.stencil_ref });
+                        let dss = match &no_depth {
+                            Some(off) if g.depth_write => off,
+                            _ => &g.dss,
+                        };
+                        steps.push(Render::DepthStencil { state: dss, stencil_ref: d.stencil_ref });
                         steps.push(Render::Rasterizer {
                             fill: g.raster[0],
                             cull: g.raster[1],
@@ -1671,8 +1967,9 @@ impl MetalBackend {
                         });
                         i += 1;
                     }
+                    diag::RENDER_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let rendered = {
-                        let _phase = work::within("encode render pass");
+                        let _phase = metal_phase::within(Phase::EncodeRenderPass);
                         cb.render_pass_with(&pass, &steps)
                     };
                     ok = encoded("render pass", rendered, || {
@@ -1732,7 +2029,7 @@ impl MetalBackend {
                 let value = SPLIT_VALUE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 cb.encode_signal_event(split_event, value);
                 tracing::debug!(batch, command = cb.handle(), first = cb_start, end = i, reason, "Metal: command buffer operations");
-                work::here("bounded pass submit");
+                metal_phase::here(Phase::BoundedPassSubmit);
                 let result = submit_checked(&cb, &ops[cb_start..i], true, "bounded pass");
                 work::report(&cb, clamp_counter.take(), batch, &mut indirect_traces, &ops[cb_start..i]);
                 if let Err(e) = result {
@@ -1753,10 +2050,13 @@ impl MetalBackend {
                             ?before, ?after, "Metal: indirect writer snapshot");
                     }
                 }
-                work::here("new command buffer");
+                metal_phase::here(Phase::NewCommandBuffer);
                 let Ok(next) = self.queue.command_buffer() else { return false };
                 next.encode_wait_for_event(split_event, value);
-                work::here("run_batch encode");
+                if !fence_encoders(&next) {
+                    return work::reject("encoder fence unavailable");
+                }
+                metal_phase::here(Phase::RunBatchEncode);
                 let total = work::SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 tracing::info!(total, reason, ops = i - cb_start, first = work::kind(&ops[cb_start]),
                     estimated_us = work::reservation(&ops[cb_start..i]) / 1000, next = work::kind(&ops[i]),
@@ -1771,21 +2071,25 @@ impl MetalBackend {
         }
         // GPU-written ocean textures back into title memory (F44).
         if ops.iter().any(|o| matches!(**o, MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_))) {
-            work::here("writeback");
+            metal_phase::here(Phase::Writeback);
             if let Err(e) = self.writeback_all(&cb) {
                 tracing::error!(error = %e, "Metal: writeback failed before commit");
                 return work::reject("writeback unavailable");
             }
         }
         let encoded_at = started.elapsed();
-        work::here("residency commit");
+        metal_phase::here(Phase::ResidencyCommit);
         self.commit_residency();
-        if let Some(x) = ext.as_deref_mut() {
+        if let Some(x) = ext {
             // The timeline commits it; this is reported once it completed.
             x.done = Some(Deferred { counter: clamp_counter.take(), traces: std::mem::take(&mut indirect_traces), batch });
+            // (`_idle` ends the phase: left at "residency commit", the label
+            // aged through whatever the thread did next, recording and
+            // compiles, and the hang watch reported a stuck residency commit
+            // at 3D entry in the 11-29 runs F, G, H, AR1 and AR2.)
             return true;
         }
-        work::here("main batch submit");
+        metal_phase::here(Phase::MainBatchSubmit);
         let committed_at = started.elapsed();
         tracing::debug!(batch, command = cb.handle(), first = cb_start, end = ops.len(), reason = "batch end", "Metal: command buffer operations");
         let waited = submit_checked(&cb, &ops[cb_start..], cb_start < ops.len(), "main batch");
@@ -1847,8 +2151,23 @@ impl MetalBackend {
     /// The heap entry for the view at `handle`, its stride table words (stride word, buffer
     /// view title address) and why the entry was left empty if it was.
     fn resolve_slot(&self, handle: u64) -> (DescriptorEntry, (u32, u64), Option<super::metal_heap::Missing>) {
+        let (entry, stride_word, missing, view) = self.resolve_view(handle);
+        if missing.is_some()
+            && let Some(v) = &view
+        {
+            EMPTY[empty_kind(v)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        (entry, stride_word, missing)
+    }
+
+    /// As [`Self::resolve_slot`], uncounted, with the view it read
+    /// (shared with the P1 binding layer, [`prep`]).
+    fn resolve_view(
+        &self,
+        handle: u64,
+    ) -> (DescriptorEntry, (u32, u64), Option<super::metal_heap::Missing>, Option<crate::descriptor::View>) {
         if handle == 0 {
-            return (DescriptorEntry::NULL, (0, 0), None);
+            return (DescriptorEntry::NULL, (0, 0), None, None);
         }
         let view = crate::descriptor::view(handle);
         let stride_word = view.as_ref().map_or((0, 0), |v| {
@@ -1911,12 +2230,7 @@ impl MetalBackend {
             None => Ok(DescriptorEntry::NULL),
         };
         let missing = entry.err();
-        if missing.is_some()
-            && let Some(v) = &view
-        {
-            EMPTY[empty_kind(v)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        (entry.unwrap_or(DescriptorEntry::NULL), stride_word, missing)
+        (entry.unwrap_or(DescriptorEntry::NULL), stride_word, missing, view)
     }
 
     fn ensure_heap(&self, heap: usize, count: u32, samplers: bool) -> bool {
@@ -1966,7 +2280,7 @@ impl MetalBackend {
         index: u32,
         handle: u64,
     ) -> Option<(Buffer, u64, Option<super::metal_heap::Missing>)> {
-        let (entry, stride_word, missing) = self.resolve_slot(handle);
+        let ((entry, stride_word, missing), pins) = super::metal_mirrors::slot_scope(|| self.resolve_slot(handle));
         if !self.ensure_heap(heap, count, samplers) {
             return None;
         }
@@ -1977,6 +2291,7 @@ impl MetalBackend {
         }
         // SAFETY: index < count, the entries' memory holds >= count entries.
         unsafe { h.entries.add(index as usize).write(entry) };
+        super::metal_mirrors::slot_written(heap, index, pins);
         if let Some((_, strides_ptr)) = h.strides {
             // SAFETY: the strides table holds SLOT_STRIDES_DWORDS dwords (`new_heap`).
             unsafe { crate::descriptor::host::write_stride_slot(strides_ptr, index, stride_word.0, stride_word.1) };
@@ -2015,12 +2330,12 @@ impl MetalBackend {
             .unwrap_or_default();
         let started = (!dirty.is_empty()).then(std::time::Instant::now);
         let slots = dirty.len();
-        let resolved: Vec<(u32, DescriptorEntry, (u32, u64))> = dirty
+        let resolved: Vec<(u32, DescriptorEntry, (u32, u64), Option<victory_metal::chunks::Pins>)> = dirty
             .into_iter()
             .filter(|&(idx, _)| idx < count)
             .map(|(idx, handle)| {
-                let (entry, stride_word, _) = self.resolve_slot(handle);
-                (idx, entry, stride_word)
+                let ((entry, stride_word, _), pins) = super::metal_mirrors::slot_scope(|| self.resolve_slot(handle));
+                (idx, entry, stride_word, pins)
             })
             .collect();
         if !self.flush_uploads() {
@@ -2031,10 +2346,11 @@ impl MetalBackend {
         }
         let heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         let h = heaps.get(&heap)?;
-        for (idx, entry, stride_word) in resolved {
+        for (idx, entry, stride_word, pins) in resolved {
             if idx < h.count {
                 // SAFETY: idx < h.count.
                 unsafe { h.entries.add(idx as usize).write(entry) };
+                super::metal_mirrors::slot_written(heap, idx, pins);
                 if let Some((_, strides_ptr)) = h.strides {
                     // SAFETY: the strides table holds SLOT_STRIDES_DWORDS dwords (`new_heap`).
                     unsafe { crate::descriptor::host::write_stride_slot(strides_ptr, idx, stride_word.0, stride_word.1) };
@@ -2088,7 +2404,8 @@ impl MetalBackend {
         if elem == 0 {
             return None;
         }
-        let (buffer, offset) = self.chunks().window_buffer(va, bytes)?;
+        // Cached for good (the texture view keeps the span's address).
+        let (buffer, offset) = super::metal_mirrors::forever(|| self.chunks().window_buffer(va, bytes))?;
         let pixel = WMTPixelFormat(pixel as u32);
         // SAFETY: a plain query.
         let align = unsafe { victory_metal::sys::MTLDevice_minimumLinearTextureAlignmentForPixelFormat(self.device.handle(), pixel) }.max(1);
@@ -2331,6 +2648,9 @@ impl MetalBackend {
             return Err("not a compute pipeline".into());
         }
         let stage = p.stages.first().ok_or("no stage")?;
+        if let Some(why) = msc_known_crash(&stage.shader.hash) {
+            return Err(why);
+        }
         let host = &stage.translated().host;
         let _pool = victory_metal::Pool::new();
         let params = root_params(host);
@@ -2350,7 +2670,7 @@ impl MetalBackend {
         }
         let (pso, mut converted) = self.device.compute_pipeline_dxil(&host.dxil, &params, &samplers).map_err(|e| e.to_string())?;
         if let Some(path) = &path {
-            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            let tmp = tmp_path(path);
             if std::fs::write(&tmp, converted.to_bytes()).is_ok() {
                 let _ = std::fs::rename(&tmp, path);
             }
@@ -2360,6 +2680,35 @@ impl MetalBackend {
     }
 }
 
+
+/// Compute shaders whose Metal translation Metal Shader Converter 4.0.3
+/// crashes on (a bus error in its own optimizer, `InstCombinerImpl::
+/// visitPHINode`, with or without bounds checks; `metal-shaderconverter`
+/// natively and under Wine alike). A crash inside MSC can end the process,
+/// so they are not converted and their dispatches are dropped ("no Metal
+/// pipeline"). By the console shader's hash, which no translator change
+/// moves. `VICTORY_MSC_TRY_KNOWN_CRASHES=1` converts them anyway (after an
+/// MSC update, say); `metal_msc_check_tests` checks them one a process.
+const MSC_KNOWN_CRASHES: [&str; 2] = ["926c46bab3b86bd6", "a10179ab7eda0dc3"];
+
+pub(crate) fn msc_known_crash(shader: &str) -> Option<String> {
+    static TRY: OnceLock<bool> = OnceLock::new();
+    let known = MSC_KNOWN_CRASHES.iter().find(|h| shader.len() >= 8 && (h.starts_with(shader) || shader.starts_with(**h)))?;
+    if *TRY.get_or_init(|| std::env::var("VICTORY_MSC_TRY_KNOWN_CRASHES").is_ok_and(|v| v == "1")) {
+        return None;
+    }
+    Some(format!("Metal Shader Converter crashes on compute {known} (InstCombine): not converted"))
+}
+
+/// A temporary name beside `path` that no other writer uses: pipelines are
+/// made on several threads (prebuild workers, recording threads), and two
+/// may convert the same shader at once; each writes its own file, then
+/// renames it into place.
+pub(crate) fn tmp_path(path: &std::path::Path) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("tmp{}.{n}", std::process::id()))
+}
 
 /// Where Metal Shader Converter's output for a shader and root signature is
 /// kept between runs: `VICTORY_METAL_CACHE`, else `<VICTORY_CACHE_DIR>/metal`.
@@ -2563,7 +2912,7 @@ impl Census {
                 }
             }
         }
-        if self.pipelines.is_power_of_two() || self.pipelines % 256 == 0 {
+        if self.pipelines.is_power_of_two() || self.pipelines.is_multiple_of(256) {
             let pipeline_attempts = self.made + self.pipeline_failed;
             tracing::info!(
                 pipelines = self.pipelines,
@@ -2590,6 +2939,15 @@ impl Census {
     }
 }
 
+/// Whether a cached conversion can be used for `stage`: a mesh stage
+/// needs its threadgroup size, which conversions by older converter
+/// libraries left at zero (150 such `.Mesh.vmsc` in `warm-metal-m4`; the
+/// game converted ~90 of them again in every V0 run, the 15–24 s stall
+/// entering 3D). [`super::metal_warm`] applies the same rule.
+pub(crate) fn cached_usable(stage: victory_metal::msc::Stage, c: &victory_metal::msc::Converted) -> bool {
+    !(stage == victory_metal::msc::Stage::Mesh && c.threadgroup == [0, 0, 0])
+}
+
 /// One stage through Metal Shader Converter, from the disk cache when there.
 pub(crate) fn convert_cached(host: &HostShader, stage: victory_metal::msc::Stage) -> Result<victory_metal::msc::Converted, String> {
     let params = root_params(host);
@@ -2598,13 +2956,13 @@ pub(crate) fn convert_cached(host: &HostShader, stage: victory_metal::msc::Stage
     if let Some(path) = &path
         && let Ok(bytes) = crate::read_file(path)
         && let Some(c) = victory_metal::msc::Converted::from_bytes(&bytes)
-        && !(stage == victory_metal::msc::Stage::Mesh && c.threadgroup == [0, 0, 0])
+        && cached_usable(stage, &c)
     {
         return Ok(c);
     }
     let c = victory_metal::msc::convert(&host.dxil, stage, &params, &samplers).map_err(|e| e.to_string())?;
     if let Some(path) = &path {
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let tmp = tmp_path(path);
         if std::fs::write(&tmp, c.to_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
@@ -2673,11 +3031,27 @@ mod stencil_twin_tests;
 #[path = "metal_ambient_tests.rs"]
 mod ambient_tests;
 
+#[cfg(test)]
+#[path = "metal_alias_view_tests.rs"]
+mod alias_view_tests;
+
+#[cfg(test)]
+#[path = "metal_no_depth_tests.rs"]
+mod no_depth_tests;
+
 #[path = "metal_work.rs"]
 pub(super) mod work;
 
+/// P4 start: same-target draws in one render pass (`VICTORY_METAL_PASS_MERGE`).
+#[path = "metal_pass_merge.rs"]
+pub(crate) mod pass_merge;
+
 #[path = "metal_completion.rs"]
 mod completion;
+
+/// Stage P1: the independent binding layer (`VICTORY_METAL_PREP`).
+#[path = "metal_prep.rs"]
+pub(crate) mod prep;
 
 /// Stage 4 start: compute ops as execution-timeline segments.
 #[path = "metal_exec_compute.rs"]
@@ -2697,10 +3071,17 @@ mod append_idiom_repro_tests;
 #[cfg(test)]
 #[path = "metal_submit_tests.rs"]
 mod submit_tests;
+#[cfg(test)]
+#[path = "metal_mirrors_tests.rs"]
+mod mirrors_tests;
 
 #[cfg(test)]
 #[path = "metal_msc_check_tests.rs"]
 mod msc_check_tests;
+
+#[cfg(test)]
+#[path = "metal_rt_builder_tests.rs"]
+mod rt_builder_tests;
 
 #[cfg(test)]
 #[path = "metal_archive_tests.rs"]
@@ -2710,11 +3091,20 @@ mod archive_tests;
 #[path = "metal_mesh32k_tests.rs"]
 mod mesh32k_tests;
 
+#[cfg(test)]
+#[path = "metal_entry_compile_tests.rs"]
+mod entry_compile_tests;
+
+#[cfg(test)]
+#[path = "metal_prebuild_tests.rs"]
+mod prebuild_tests;
+
 /// Names what a command buffer that does not complete was running: a
 /// GPU-side hang (a shader that never ends) blocks `cb.wait()` with no
 /// error and no log, and the title stops presenting.
 mod inflight {
     use super::MetalOp;
+    use super::metal_phase;
     use std::sync::{Arc, Mutex, Once};
     use std::time::{Duration, Instant};
 
@@ -2726,7 +3116,7 @@ mod inflight {
 
     /// Up to `n` dwords of title memory at `va`, when committed.
     fn peek(va: u64, n: usize) -> Option<Vec<u32>> {
-        if va == 0 || va % 4 != 0 {
+        if va == 0 || !va.is_multiple_of(4) {
             return None;
         }
         let bytes = n * 4;
@@ -2813,16 +3203,17 @@ mod inflight {
         MONITOR.call_once(|| {
             let _ = std::thread::Builder::new().name("metal-hang-watch".into()).spawn(|| {
                 let mut told = 0;
-                let mut stuck_told = [0u64; super::work::LANES];
+                let mut stuck_told = [0u64; metal_phase::LANES];
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
                     // Host phases first: lock-free, so a thread stuck holding a
                     // lock (or in a Metal call) cannot keep this quiet.
-                    for (lane, told_at) in stuck_told.iter_mut().enumerate() {
-                        if let Some((phase, since_ms, at)) = super::work::stuck_phase(lane, 8_000)
-                            && *told_at != at
+                    for (lane, told_publication) in stuck_told.iter_mut().enumerate() {
+                        if let Some((phase, since_ms, publication)) =
+                            metal_phase::stuck_phase(lane, 8_000)
+                            && *told_publication != publication
                         {
-                            *told_at = at;
+                            *told_publication = publication;
                             tracing::warn!(lane, phase, since_ms, "Metal: stuck in a host phase (hang?)");
                         }
                     }
@@ -2910,4 +3301,10 @@ mod fuse {
             assert!(!super::unsafe_timing(0, 0));
         }
     }
+}
+
+/// The depth-stencil state of a draw in a pass without a depth target whose
+/// pipeline writes depth: no depth test, no depth write, no stencil.
+pub(crate) fn no_depth_desc() -> victory_metal::render::DepthStencilDesc {
+    victory_metal::render::DepthStencilDesc { depth_compare: 7, depth_write: false, ..Default::default() }
 }

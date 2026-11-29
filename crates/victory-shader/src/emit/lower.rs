@@ -369,9 +369,8 @@ mod clip_discard;
 pub use clip_discard::{last_clip_alias, set_mesh_drop_clip, set_pixel_clip_inputs};
 #[path = "lds_start.rs"]
 mod lds_start_impl;
-pub(super) use lds_start_impl::lds_start;
 #[cfg(test)]
-pub(super) use lds_start_impl::TEST_LDS_START;
+pub(super) use lds_start_impl::{TEST_LDS_START, lds_start};
 #[path = "lower_diag.rs"]
 mod diag;
 
@@ -1026,7 +1025,7 @@ pub fn set_host_f64(supported: bool) {
     HOST_F64.store(supported, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub(crate) fn host_has_f64() -> bool {
+pub fn host_has_f64() -> bool {
     HOST_F64.load(std::sync::atomic::Ordering::Relaxed)
 }
 
