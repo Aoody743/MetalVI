@@ -895,6 +895,13 @@ fn target_frame(s: &Settings, frame: u64) -> Option<u64> {
     if s.frame != 0 {
         return Some(s.frame);
     }
+    if let Some(path) = trigger() {
+        if TARGET.load(Relaxed) == 0 && path.exists() {
+            TARGET.store(frame + 2, Relaxed);
+            tracing::warn!(frame = frame + 2, path = %path.display(), "frame package: frame chosen by trigger file");
+        }
+        return Some(TARGET.load(Relaxed)).filter(|&n| n != 0);
+    }
     let seconds = s.seconds?;
     let base = if from_3d() { base_3d(frame) } else { START.get().copied() };
     if TARGET.load(Relaxed) == 0 && base.is_some_and(|t| t.elapsed().as_secs() >= seconds) {
@@ -902,6 +909,17 @@ fn target_frame(s: &Settings, frame: u64) -> Option<u64> {
         tracing::warn!(frame = frame + 2, seconds, "frame package: frame chosen by time");
     }
     Some(TARGET.load(Relaxed)).filter(|&n| n != 0)
+}
+
+/// `VICTORY_METAL_PACKAGE_TRIGGER=<path>` (with `VICTORY_METAL_PACKAGE_SECONDS`
+/// set to anything, which it replaces): the frame two on from the first
+/// present after `<path>` exists is recorded. The intro's shots come at
+/// times that vary by tens of seconds between runs (run char3Q: a cloud
+/// shot 77 s after 3D where char3P showed the dialogue at 67 s), so the
+/// person watching the window creates the file when the shot is on screen.
+fn trigger() -> Option<&'static std::path::Path> {
+    static P: OnceLock<Option<PathBuf>> = OnceLock::new();
+    P.get_or_init(|| std::env::var_os("VICTORY_METAL_PACKAGE_TRIGGER").filter(|v| !v.is_empty()).map(PathBuf::from)).as_deref()
 }
 
 /// `VICTORY_METAL_PACKAGE_SECONDS_FROM=3d`: `VICTORY_METAL_PACKAGE_SECONDS`
