@@ -155,7 +155,7 @@ test_titles = []
 cd ~/metalvi-runtime
 VICTORY_METAL=compute /path/to/MetalVI/scripts/run-mac.sh /path/to/MetalVI/target/x86_64-pc-windows-gnullvm/release/victory.exe \
   warm --metal 'Z:\Users\<you>\path\to\your\game_dump' 2>&1 | tee warm.log
-VICTORY_METAL=compute VICTORY_NO_HANG_WATCHDOG=1 \
+VICTORY_NO_HANG_WATCHDOG=1 \
 /path/to/MetalVI/scripts/run-mac.sh /path/to/MetalVI/target/x86_64-pc-windows-gnullvm/release/victory.exe \
   run --execute --console series-x 'Z:\Users\<you>\path\to\your\game_dump\title.exe' 2>&1 | tee run.log
 ```
@@ -164,7 +164,7 @@ Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the con
 ### Useful switches
 | Variable | Effect |
 | --- | --- |
-| `VICTORY_METAL=compute` | Run GPU work on the native Metal backend |
+| `VICTORY_METAL=0` | Run on the D3D12 path (D3DMetal) instead of the native Metal backend. Metal is the default where victorymetal gives a Metal device; `VICTORY_GPU_NULL`, `VICTORY_METAL_DRAW` and `VICTORY_METAL_PRESENT` follow it unless set (`=0` turns each off) |
 | `VICTORY_METAL_EXEC=0` | Use the old synchronous path instead of the execution timeline (on by default) |
 | `VICTORY_METAL_PREP=off` / `shadow` | Old preparation path / compare the new one with it (`on` by default) |
 | `VICTORY_METAL_ARCHIVE=1` | Keep compiled pipelines in a Metal binary archive between runs |

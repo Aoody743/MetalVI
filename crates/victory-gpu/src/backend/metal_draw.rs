@@ -34,11 +34,17 @@ use super::metal_render_map as map;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
-/// Whether draws are recorded on Metal too.
+/// Whether draws are recorded on Metal too: `VICTORY_METAL_DRAW=1`, or
+/// unset where Metal is the default path ([`super::metal_defaults`]); never
+/// without Metal compute.
 pub(crate) fn draws_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        super::metal::mode() == super::metal::Mode::Compute && std::env::var("VICTORY_METAL_DRAW").is_ok_and(|v| v == "1")
+        super::metal::mode() == super::metal::Mode::Compute
+            && super::metal_defaults::flag(
+                std::env::var("VICTORY_METAL_DRAW").ok().as_deref(),
+                super::metal_defaults::metal_by_default(),
+            )
     }) && !DRAWS_BROKEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
