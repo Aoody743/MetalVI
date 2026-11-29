@@ -305,6 +305,9 @@ pub(crate) extern "system" fn create_dsv(
         // SAFETY: just written by `create_rtv`.
         unsafe { (handle as *mut u32).write_unaligned(DSV_TAG) };
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    // SAFETY: the title passes a description or null.
+    crate::dsvlog::view_written(handle, resource as usize, unsafe { desc.as_ref() });
 }
 const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 

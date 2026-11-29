@@ -95,22 +95,24 @@ const GROUP_BASE: u32 = 65_535;
 
 /// A compute program that reads its group's number in x alone adds the number of
 /// the first group: a dispatch of more groups than the host runs comes in
-/// parts.
+/// parts. One that reads y too adds it to x only with
+/// `VICTORY_GROUP_BASE_2D=1` (`emit::group_base_2d`), and never to y.
 #[test]
 fn a_group_number_in_x_counts_from_the_host_s_first_group() {
-    let program = |y: bool| -> Vec<u32> {
+    // `read_y`: the program reads its group's number in y; `store_y`: it
+    // stores that (else the number in x).
+    let program = |read_y: bool, store_y: bool| -> Vec<u32> {
         // s12 and s13: the group's number in x and in y (s5 and s6, after
         // the 5 user SGPRs).
         let mut words = vec![s_mov_b32(12, 5)];
-        if y {
+        if read_y {
             words.push(s_mov_b32(13, 6));
         }
         words.push(s_mov_b32(5, 0x80));
         words.extend_from_slice(&s_load_dwordx4(8, 4));
-        words.push(vop1(0x001, 1, sgpr(if y { 13 } else { 12 }))); // v_mov_b32 v1
+        words.push(vop1(0x001, 1, sgpr(if read_y { 13 } else { 12 }))); // v_mov_b32 v1
         words.push(vop1(0x001, 0, sgpr(12))); // v_mov_b32 v0, s12
-        // With y: what is stored is the number in y.
-        if y {
+        if store_y {
             words.push(vop1(0x001, 0, vgpr(1))); // v_mov_b32 v0, v1
         }
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
@@ -120,11 +122,18 @@ fn a_group_number_in_x_counts_from_the_host_s_first_group() {
     };
     const X: u32 = 1 << 7;
     const Y: u32 = 1 << 8;
-    for (enabled, y, expected) in [(X, false, GROUP_BASE), (X | Y, false, GROUP_BASE), (X | Y, true, 0)] {
-        let shader = lower_words(program(y), 1, 0, enabled);
+    let two_d = super::group_base_2d();
+    // (enabled ids, reads y, stores y, asks for the base, value stored)
+    for (enabled, read_y, store_y, asks_base, expected) in [
+        (X, false, false, true, GROUP_BASE),
+        (X | Y, false, false, true, GROUP_BASE),
+        (X | Y, true, true, two_d, 0),
+        (X | Y, true, false, two_d, if two_d { GROUP_BASE } else { 0 }),
+    ] {
+        let shader = lower_words(program(read_y, store_y), 1, 0, enabled);
         let asks = shader.user_data.iter().any(|u| u.root == RootType::Other(super::USER_GROUP_BASE));
-        assert_eq!(asks, expected != 0);
-        run_cases(&shader, &[[1, 2, 3, 4]], |label, _, _, out| assert_eq!(out, expected, "{label}"));
+        assert_eq!(asks, asks_base, "read_y {read_y} store_y {store_y}");
+        run_cases(&shader, &[[1, 2, 3, 4]], |label, _, _, out| assert_eq!(out, expected, "{label} read_y {read_y} store_y {store_y}"));
     }
 }
 

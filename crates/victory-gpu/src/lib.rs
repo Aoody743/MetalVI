@@ -21,6 +21,8 @@ pub(crate) mod backend;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod dsvlog;
 pub mod descriptor;
 pub mod device;
 #[cfg(any(windows, test))]

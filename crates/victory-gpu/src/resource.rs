@@ -1799,6 +1799,41 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+impl Resource {
+    /// Where the resource's memory is (diagnostics).
+    fn memory(&self) -> String {
+        match self.backing {
+            Backing::Committed(_) => format!("committed at {:?}", self.data()),
+            Backing::Placed { heap, offset } => format!("heap {heap:?} offset {offset:#x} at {:?}", self.data()),
+            Backing::Address(at) => format!("title address {at:?}"),
+        }
+    }
+}
+
+/// A texture's size, format, flags and memory (diagnostics); a pointer that
+/// is not a live texture is only named so.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn describe(this: This) -> String {
+    // Under the table's lock: a texture leaves it before it is freed.
+    let live = textures();
+    if this.is_null() || !live.contains(&(this as usize)) {
+        return "not a live texture".into();
+    }
+    let r = resource(this);
+    let d = &r.desc;
+    format!(
+        "{}x{}x{} mips {} format {} flags {:#x} {}",
+        d.width,
+        d.height,
+        d.depth_or_array_size,
+        d.mip_levels,
+        d.format,
+        d.flags,
+        r.memory()
+    )
+}
+
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
@@ -1837,6 +1872,10 @@ fn hand_out_resource(
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
+        #[cfg(feature = "diagnostics")]
+        if desc.flags & 0x2 != 0 {
+            crate::dsvlog::texture_made(at, &desc, &resource.memory());
+        }
         if !fills(&desc) {
             TARGETS_AT
                 .lock()

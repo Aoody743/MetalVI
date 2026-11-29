@@ -2,10 +2,11 @@
 using namespace metal;
 
 struct Options {
-    // 14 words (56 bytes), in the order of `values` in indirect.rs.
+    // 15 words (60 bytes), in the order of `values` in indirect.rs.
     // `groups` (non-zero: bounded) is the dispatch budget, `mesh_groups`
-    // the mesh draw and rectangle segment budget, `inputs` the draw budget.
-    uint kind, stride, max_count, has_count, index_capacity, object_stride, mesh_threads, groups, inputs, trace, segments, segment_groups, first, mesh_groups;
+    // the mesh draw and rectangle segment budget, `inputs` the draw budget,
+    // `uncut` the budget of a dispatch record not cut in segments.
+    uint kind, stride, max_count, has_count, index_capacity, object_stride, mesh_threads, groups, inputs, trace, segments, segment_groups, first, mesh_groups, uncut;
 };
 
 struct Record {
@@ -73,7 +74,7 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
                     if (result.words[0] == 0) result = {};
                     if (seg == 0 && covered != total) atomic_fetch_add_explicit(clamped, 1u, memory_order_relaxed);
                 } else if (seg == 0) {
-                    uint remaining = opts.groups;
+                    uint remaining = opts.uncut;
                     for (uint axis = 0; axis < 3; ++axis) {
                         result.words[axis] = min(result.words[axis], remaining);
                         remaining /= max(1u, result.words[axis]);
@@ -88,7 +89,8 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
                 if (opts.kind == 12 && (result.words[1] != 1 || result.words[2] != 1)) {
                     result = {};
                 } else {
-                    uint remaining = opts.kind == 2 ? opts.groups : opts.mesh_groups;
+                    // A dispatch here is not cut in segments: the uncut budget.
+                    uint remaining = opts.kind == 2 ? opts.uncut : opts.mesh_groups;
                     for (uint axis = 0; axis < 3; ++axis) {
                         result.words[axis] = min(result.words[axis], remaining);
                         remaining /= max(1u, result.words[axis]);

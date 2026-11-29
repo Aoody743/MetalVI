@@ -865,6 +865,57 @@ fn record_budget_defaults_and_bounds() {
     assert_eq!((b.groups, b.inputs), (32, 1));
 }
 
+/// `VICTORY_METAL_INDIRECT_UNCUT`: off by default (the dispatch budget),
+/// `on` the segments' total, a number within the ABI, never below `groups`.
+#[test]
+fn uncut_budget_parses() {
+    let get = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned());
+    assert_eq!(RecordBudget::parse(|_| None).uncut, GROUPS_PER_RECORD);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_UNCUT", "off")])).uncut, GROUPS_PER_RECORD);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_UNCUT", "on")])).uncut, UNCUT_GROUPS_PER_RECORD);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_UNCUT", "1")])).uncut, UNCUT_GROUPS_PER_RECORD);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_UNCUT", "5000")])).uncut, 5000);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_UNCUT", "99999999")])).uncut, 1 << 20);
+    assert_eq!(RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_UNCUT", "x")])).uncut, GROUPS_PER_RECORD);
+    let b = RecordBudget::parse(get(&[("VICTORY_METAL_INDIRECT_UNCUT", "16"), ("VICTORY_METAL_INDIRECT_GROUPS", "64")]));
+    assert_eq!((b.groups, b.uncut), (64, 64));
+    assert_eq!(UNCUT_GROUPS_PER_RECORD, DispatchSegments::DEFAULT.segments * DispatchSegments::DEFAULT.groups);
+}
+
+/// The uncut budget: a record of a program without a group base keeps up
+/// to `uncut` groups (whole, not cut), one row or more, and records past
+/// the ABI bounds still go (CHAR-1: `CS_ScreenProbe_RayMiss` asks for
+/// 3,705 x 1 x 1 and kept 32).
+#[test]
+fn uncut_budget_keeps_records_whole() {
+    crate::require_metal!();
+    let _pool = Pool::new();
+    let device = Device::first().unwrap();
+    let queue = device.new_queue(1).unwrap();
+    let budget = RecordBudget { uncut: UNCUT_GROUPS_PER_RECORD, ..RecordBudget::DEFAULT };
+    let translator = IndirectTranslator::with_budget(&device, budget).unwrap();
+    let counter = ClampCounter::new(&device).unwrap();
+    // 80 x 45 (a screen of 32-pixel tiles): whole. 3705 x 1: whole. 400 x
+    // 400: over the budget, cut along y. 70000 x 2: cut to the budget
+    // (70,000 x 1), then to 65,535 an axis.
+    let src = Shared::new(&device, &[80u32, 45, 1, 3705, 1, 1, 400, 400, 1, 70_000, 2, 1]);
+    let out = Shared::new(&device, &[u32::MAX; 4 * 5]);
+    let cb = queue.command_buffer().unwrap();
+    let source = IndirectSource { dispatch_segments: None, kind: IndirectKind::Dispatch, records: (&src.0, 0), stride: 12, max_count: 4, count: None };
+    let batch = translator.encode_bounded(&device, &cb, &source, &counter).unwrap().unwrap();
+    let mut blit = cb.blit_encoder().unwrap();
+    blit.copy_buffer(&batch.output, 0, &out.0, 0, 4 * RECORD_BYTES);
+    blit.finish();
+    cb.commit();
+    cb.wait().unwrap();
+    let w = out.words();
+    assert_eq!(&w[0..5], &[80, 45, 1, 0, 0]);
+    assert_eq!(&w[5..10], &[3705, 1, 1, 0, 0]);
+    assert_eq!(&w[10..15], &[400, UNCUT_GROUPS_PER_RECORD / 400, 1, 0, 0]);
+    assert_eq!(&w[15..20], &[65_535, 1, 1, 0, 0]);
+    assert_eq!(unsafe { counter.completed_count() }, 2);
+}
+
 #[test]
 fn counted_index_clamp() {
     crate::require_metal!();

@@ -637,6 +637,16 @@ pub(crate) struct MetalHeap {
 // The entries and stride table are only written under the heaps lock.
 unsafe impl Send for MetalHeap {}
 
+impl MetalHeap {
+    /// The texture view ids its title slots hold (`DescriptorEntry::texture`).
+    pub(crate) fn texture_views(&self, out: &mut std::collections::HashSet<u64>) {
+        // SAFETY: the entries' memory holds `count` entries; a racing write
+        // replaces a whole entry's words, and a torn read only makes one id wrong.
+        let entries = unsafe { std::slice::from_raw_parts(self.entries.cast_const(), self.count as usize) };
+        out.extend(entries.iter().filter(|e| e.gpu_va == 0 && e.texture_view_id != 0).map(|e| e.texture_view_id));
+    }
+}
+
 /// Title descriptor slots written since the last [`MetalBackend::sync_heap`]:
 /// `heap -> (index -> handle)`. Always a leaf lock.
 static DIRTY_SLOTS: Mutex<Option<HashMap<usize, HashMap<u32, u64>>>> = Mutex::new(None);
@@ -2294,6 +2304,19 @@ impl MetalBackend {
     /// Writes slot `index` of title heap `heap` (`count` slots) from the
     /// view at `handle`; returns the Metal heap buffer, stride table GPU address,
     /// and why the slot was left empty if it was.
+    /// The texture view ids (`DescriptorEntry::texture_view_id`) held by
+    /// any view heap's title slots now: what shaders can bind, directly or
+    /// picked by index (`metal_texture::recheck`).
+    pub(crate) fn heap_texture_views(&self) -> std::collections::HashSet<u64> {
+        let mut out = std::collections::HashSet::new();
+        for h in self.heaps.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            h.texture_views(&mut out);
+        }
+        // The independent binding layer's heaps (`VICTORY_METAL_PREP`, the default).
+        prep::texture_views(&mut out);
+        out
+    }
+
     pub(crate) fn refresh_slot(
         &self,
         heap: usize,
@@ -3085,6 +3108,10 @@ pub(crate) mod diag;
 #[cfg(test)]
 #[path = "metal_half_sync_repro_tests.rs"]
 mod half_sync_repro_tests;
+
+#[cfg(test)]
+#[path = "metal_group_base_tests.rs"]
+mod group_base_tests;
 
 #[cfg(test)]
 #[path = "metal_append_idiom_repro_tests.rs"]

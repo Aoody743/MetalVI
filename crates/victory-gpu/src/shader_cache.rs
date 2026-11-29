@@ -91,6 +91,8 @@ fn build() -> &'static [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             // and whether DispatchX tails of the structure builder run as lanes outside EXEC
             "VICTORY_TAIL_LANES",
+            // and whether 2D compute programs count x from a group base
+            "VICTORY_GROUP_BASE_2D",
         ] {
             hash.update(name.as_bytes());
             hash.update(b"=");

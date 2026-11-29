@@ -895,12 +895,56 @@ fn target_frame(s: &Settings, frame: u64) -> Option<u64> {
     if s.frame != 0 {
         return Some(s.frame);
     }
+    if let Some(path) = trigger() {
+        if TARGET.load(Relaxed) == 0 && path.exists() {
+            TARGET.store(frame + 2, Relaxed);
+            tracing::warn!(frame = frame + 2, path = %path.display(), "frame package: frame chosen by trigger file");
+        }
+        return Some(TARGET.load(Relaxed)).filter(|&n| n != 0);
+    }
     let seconds = s.seconds?;
-    if TARGET.load(Relaxed) == 0 && START.get().is_some_and(|t| t.elapsed().as_secs() >= seconds) {
+    let base = if from_3d() { base_3d(frame) } else { START.get().copied() };
+    if TARGET.load(Relaxed) == 0 && base.is_some_and(|t| t.elapsed().as_secs() >= seconds) {
         TARGET.store(frame + 2, Relaxed);
         tracing::warn!(frame = frame + 2, seconds, "frame package: frame chosen by time");
     }
     Some(TARGET.load(Relaxed)).filter(|&n| n != 0)
+}
+
+/// `VICTORY_METAL_PACKAGE_TRIGGER=<path>` (with `VICTORY_METAL_PACKAGE_SECONDS`
+/// set to anything, which it replaces): the frame two on from the first
+/// present after `<path>` exists is recorded. The intro's shots come at
+/// times that vary by tens of seconds between runs (run char3Q: a cloud
+/// shot 77 s after 3D where char3P showed the dialogue at 67 s), so the
+/// person watching the window creates the file when the shot is on screen.
+fn trigger() -> Option<&'static std::path::Path> {
+    static P: OnceLock<Option<PathBuf>> = OnceLock::new();
+    P.get_or_init(|| std::env::var_os("VICTORY_METAL_PACKAGE_TRIGGER").filter(|v| !v.is_empty()).map(PathBuf::from)).as_deref()
+}
+
+/// `VICTORY_METAL_PACKAGE_SECONDS_FROM=3d`: `VICTORY_METAL_PACKAGE_SECONDS`
+/// count from the first slow frame (a present 500 ms or more after the one
+/// before, past frame 300: the world's first 3D frames) instead of the
+/// backend's first submission. The intro's dialogue follows its audio, so
+/// a shot comes at the same time after 3D begins while the loading before
+/// it varies (runs amb1, char2A, char2B: "Do you know this guy?" 67, 62
+/// and 68 s after 3D began, 165, 122 and 121 s after the window opened).
+fn from_3d() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_PACKAGE_SECONDS_FROM").is_ok_and(|v| v == "3d"))
+}
+
+/// The first slow frame's present ([`from_3d`]), seen at the present of `frame`.
+fn base_3d(frame: u64) -> Option<std::time::Instant> {
+    static STATE: Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)> = Mutex::new((None, None));
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if st.1.is_none() && frame > 300 && st.0.is_some_and(|last| now.duration_since(last).as_millis() >= 500) {
+        st.1 = Some(now);
+        tracing::warn!(frame, "frame package: the first slow frame; seconds count from here");
+    }
+    st.0 = Some(now);
+    st.1
 }
 
 /// Runs since the last present (counted only while a package is set up).
@@ -997,6 +1041,14 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
 /// Hook (`queue::present`): frame `frame` was presented; starts the
 /// recording after frame n-1 and writes it out at frame n.
 pub(crate) fn frame_presented(frame: u64) {
+    // Not the package's own work, but its once-a-present hook
+    // (`queue.rs`): stale texture copies (`metal_texture::recheck`, and
+    // in diagnostics builds `stale`).
+    if let Some(m) = super::BACKEND.get().and_then(Option::as_ref) {
+        crate::backend::metal_texture::recheck::tick(m, frame);
+        #[cfg(feature = "diagnostics")]
+        crate::backend::metal_texture::stale::tick(m, frame);
+    }
     let Some(s) = settings() else { return };
     let runs = FRAME_RUNS.swap(0, std::sync::atomic::Ordering::Relaxed);
     let Some(n) = target_frame(s, frame) else { return };
@@ -1005,13 +1057,20 @@ pub(crate) fn frame_presented(frame: u64) {
     }
     if frame + 1 == n {
         // A package must fit with room to spare: refused below cap + 5 GiB free.
-        let need = s.cap + (5 << 30);
+        let heap_reach = std::env::var("VICTORY_METAL_PACKAGE_HEAP_TEXTURES").map_or(true, |v| v.trim() != "used");
+        let reach_cap = if heap_reach {
+            std::env::var("VICTORY_METAL_PACKAGE_REACH_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(6144) << 20
+        } else {
+            0
+        };
+        // The heap-reach textures come on top of the cap.
+        let need = s.cap + reach_cap + (5 << 30);
         let _ = crate::make_dir(&s.dir);
         match free_bytes(&s.dir) {
             Some(free) if free >= need => {}
             free => {
                 tracing::error!(free_mb = free.map(|f| f >> 20), need_mb = need >> 20, dir = %s.dir.display(),
-                    "frame package: not enough free disk (cap + 5 GiB); not recording");
+                    "frame package: not enough free disk (cap + heap-reach cap + 5 GiB); not recording");
                 collect_used(false);
                 return;
             }
@@ -1020,6 +1079,8 @@ pub(crate) fn frame_presented(frame: u64) {
         match Recorder::new(&dir, n, s.cap) {
             Ok(mut r) => {
                 r.heap_filter = true;
+                r.heap_reach = heap_reach;
+                r.reach_cap = reach_cap;
                 r.from_run = s.from_run.first(runs);
                 tracing::warn!(dir = %dir.display(), previous_frame_runs = runs, from_run = r.from_run, "frame package: recording");
                 *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
@@ -1122,6 +1183,11 @@ pub(crate) struct Recorder {
     pending_written: BTreeSet<u32>,
     /// Only heap slots noted as used ([`note_used`]) count as referenced.
     pub(crate) heap_filter: bool,
+    /// With `heap_filter`: the textures of heap slots no op resolved are
+    /// recorded too (once, within `reach_cap` bytes):
+    /// `VICTORY_METAL_PACKAGE_HEAP_TEXTURES` (unset: on; `used`: off).
+    pub(crate) heap_reach: bool,
+    pub(crate) reach_cap: u64,
     /// The frame's first run recorded ([`FromRun::first`]); earlier ones
     /// run unrecorded ([`Recorder::take_run`]).
     pub(crate) from_run: u32,
@@ -1192,6 +1258,8 @@ impl Recorder {
             graphics_bin: Vec::new(),
             pending_written: BTreeSet::new(),
             heap_filter: false,
+            heap_reach: false,
+            reach_cap: 0,
             from_run: 0,
         })
     }
@@ -1406,7 +1474,9 @@ impl Recorder {
     /// Snapshots the heaps `ops` bind: their layout once, then the entries
     /// and stride words that changed. Returns the title ranges their buffer
     /// entries name.
-    fn snapshot_heaps(&mut self, m: &MetalBackend, map: &AddressMap, ops: &[POp]) -> (Vec<(u64, u64)>, BTreeSet<u32>) {
+    /// Also returns the texture views of slots no op resolved, when
+    /// [`Recorder::heap_reach`] is on (textures shaders may pick by index).
+    fn snapshot_heaps(&mut self, m: &MetalBackend, map: &AddressMap, ops: &[POp]) -> (Vec<(u64, u64)>, BTreeSet<u32>, BTreeSet<u32>) {
         let mut wanted = BTreeSet::new();
         for op in ops {
             for r in op.refs() {
@@ -1417,6 +1487,7 @@ impl Recorder {
         }
         let mut ranges = Vec::new();
         let mut views = BTreeSet::new();
+        let mut reach = BTreeSet::new();
         let heaps = m.heaps.lock().unwrap_or_else(|e| e.into_inner());
         for (&key, h) in heaps.iter() {
             let Some(&id) = self.heap_ids.get(&key) else { continue };
@@ -1501,6 +1572,14 @@ impl Recorder {
                     if !matches!(e.gpu, Ref::Null) || !matches!(e.view, Ref::Null) {
                         self.stats.heap_entries_unused += 1;
                     }
+                    // A shader can still pick it by index (the title's
+                    // materials do: their texture numbers are in constant
+                    // buffers, so no op resolves the slot on the CPU).
+                    if self.heap_reach
+                        && let Ref::Texture { id } = e.view
+                    {
+                        reach.insert(id);
+                    }
                     continue;
                 }
                 if let Ref::Title { va, len } = e.gpu {
@@ -1511,7 +1590,7 @@ impl Recorder {
                 }
             }
         }
-        (ranges, views)
+        (ranges, views, reach)
     }
 
     /// Before `ops` run: translates them, snapshots the heaps they bind and
@@ -1526,7 +1605,7 @@ impl Recorder {
         let map = self.address_map(m);
         let texmap = draw::TexMap::of(m);
         let pops = self.translate(&map, &texmap, ops);
-        let (mut ranges, views) = self.snapshot_heaps(m, &map, &pops);
+        let (mut ranges, views, reach_views) = self.snapshot_heaps(m, &map, &pops);
         // Textures: the ops' own, and those of the heap views they may read.
         let mut texture_ids = BTreeSet::new();
         let mut written = BTreeSet::new();
@@ -1540,6 +1619,17 @@ impl Recorder {
             texture_ids.insert(id);
             if unordered {
                 written.insert(id);
+            }
+        }
+        // Textures only a heap slot no op resolved names: recorded once,
+        // smallest first, within `reach_cap` (`VICTORY_METAL_PACKAGE_REACH_MB`).
+        let mut reach_ids = BTreeSet::new();
+        for v in reach_views {
+            let Some(&(key, _)) = self.view_keys.get(v as usize) else { continue };
+            let Some(t) = texmap.textures.get(&key) else { continue };
+            let id = self.tex.id(key, t, &mut self.tex_stats);
+            if !texture_ids.contains(&id) {
+                reach_ids.insert(id);
             }
         }
         for op in &pops {
@@ -1587,7 +1677,7 @@ impl Recorder {
                 Some(page) => page.hash != hash,
             };
             if store {
-                if self.stats.memory_bytes + self.tex_stats.bytes + len > self.cap {
+                if self.stats.memory_bytes + self.tex_stats.bytes - self.tex_stats.reach_bytes + len > self.cap {
                     self.stop(cp, format!("cap ({} MiB) reached by memory at run {}: that run and the later ones are not recorded", self.cap >> 20, self.run));
                     return Vec::new();
                 }
@@ -1601,6 +1691,12 @@ impl Recorder {
         }
         let room = self.cap.saturating_sub(self.stats.memory_bytes);
         if let Err(why) = self.tex.snapshot(m, &texmap, &texture_ids, self.run, room, &mut self.tex_stats) {
+            self.stop(cp, format!("{why} at run {}: that run and the later ones are not recorded", self.run));
+            return Vec::new();
+        }
+        if !reach_ids.is_empty()
+            && let Err(why) = self.tex.snapshot_reach(m, &texmap, &reach_ids, self.run, self.reach_cap, &mut self.tex_stats)
+        {
             self.stop(cp, format!("{why} at run {}: that run and the later ones are not recorded", self.run));
             return Vec::new();
         }
@@ -1769,6 +1865,11 @@ impl Recorder {
             ("pipelines.bin", &pipelines),
             ("reference/memory.idx", &ref_idx),
         ];
+        // `textures.check` (diagnostics, VICTORY_METAL_PACKAGE_TEXCHECK) is
+        // written beside the package, not part of its manifest.
+        if let Some((name, bytes)) = texture_files.get(3) {
+            std::fs::write(self.dir.join(name), bytes)?;
+        }
         let mut hashes = Vec::new();
         for (name, bytes) in files {
             std::fs::write(self.dir.join(name), bytes)?;
@@ -1802,7 +1903,7 @@ impl Recorder {
         let samples = s.unknown_samples.iter().map(|v| format!("\"{v:#x}\"")).collect::<Vec<_>>().join(", ");
         let hashes = hashes.iter().map(|(n, h)| format!("    \"{n}\": \"{h}\"")).collect::<Vec<_>>().join(",\n");
         format!(
-            "{{\n  \"format\": \"victory-frame-package\",\n  \"version\": {VERSION},\n  \"frame\": {},\n  \"crate_version\": \"{}\",\n  \"commit\": \"{}\",\n  \"debug_assertions\": {},\n  \"diagnostics\": {},\n  \"msc_cache_key\": \"msc-4.0.3/bounds-check/v1\",\n  \"runs\": {},\n  \"from_run\": {},\n  \"ops\": {},\n  \"dispatches\": {},\n  \"indirect_dispatches\": {},\n  \"buffer_copies\": {},\n  \"ops_by_kind\": {{{kinds}}},\n  \"unsupported_ops_by_kind\": {{{unsupported}}},\n  \"unknown_addresses\": {},\n  \"heap_unknown\": {},\n  \"unknown_samples\": [{samples}],\n  \"heap_texture_view_refs\": {},\n  \"memory_directory_refs\": {},\n  \"pipelines\": {},\n  \"pipelines_without_source\": {},\n  \"pages\": {},\n  \"page_versions\": {},\n  \"unreadable_pages\": {},\n  \"memory_bytes\": {},\n  \"cap_bytes\": {},\n  \"heap_entries_written\": {},\n  \"heap_entries_unused_per_run_sum\": {},\n  \"reference_pages\": {},\n  \"pages_changed_by_cpu_after_last_run\": {},\n  \"remaps_under_spans_during_frame\": {},\n  \"stopped\": {},\n  \"graphics_pipelines\": {},\n  \"graphics_pipelines_without_source\": {},\n  \"textures\": {},\n  \"texture_versions\": {},\n  \"texture_bytes\": {},\n  \"textures_not_read\": {},\n  \"textures_with_stencil_twins\": {},\n  \"reference_textures\": {},\n  \"files\": {{\n{hashes}\n  }},\n  \"env\": {{\n{env}\n  }}\n}}\n",
+            "{{\n  \"format\": \"victory-frame-package\",\n  \"version\": {VERSION},\n  \"frame\": {},\n  \"crate_version\": \"{}\",\n  \"commit\": \"{}\",\n  \"debug_assertions\": {},\n  \"diagnostics\": {},\n  \"msc_cache_key\": \"msc-4.0.3/bounds-check/v1\",\n  \"runs\": {},\n  \"from_run\": {},\n  \"ops\": {},\n  \"dispatches\": {},\n  \"indirect_dispatches\": {},\n  \"buffer_copies\": {},\n  \"ops_by_kind\": {{{kinds}}},\n  \"unsupported_ops_by_kind\": {{{unsupported}}},\n  \"unknown_addresses\": {},\n  \"heap_unknown\": {},\n  \"unknown_samples\": [{samples}],\n  \"heap_texture_view_refs\": {},\n  \"memory_directory_refs\": {},\n  \"pipelines\": {},\n  \"pipelines_without_source\": {},\n  \"pages\": {},\n  \"page_versions\": {},\n  \"unreadable_pages\": {},\n  \"memory_bytes\": {},\n  \"cap_bytes\": {},\n  \"heap_entries_written\": {},\n  \"heap_entries_unused_per_run_sum\": {},\n  \"reference_pages\": {},\n  \"pages_changed_by_cpu_after_last_run\": {},\n  \"remaps_under_spans_during_frame\": {},\n  \"stopped\": {},\n  \"graphics_pipelines\": {},\n  \"graphics_pipelines_without_source\": {},\n  \"textures\": {},\n  \"texture_versions\": {},\n  \"texture_bytes\": {},\n  \"textures_not_read\": {},\n  \"textures_with_stencil_twins\": {},\n  \"reference_textures\": {},\n  \"heap_reach_textures\": {},\n  \"heap_reach_bytes\": {},\n  \"heap_reach_skipped\": {},\n  \"files\": {{\n{hashes}\n  }},\n  \"env\": {{\n{env}\n  }}\n}}\n",
             self.frame,
             env!("CARGO_PKG_VERSION"),
             option_env!("VICTORY_GIT_COMMIT").unwrap_or("unknown"),
@@ -1839,6 +1940,9 @@ impl Recorder {
             s.textures.unread,
             s.textures.twins,
             s.textures.reference,
+            s.textures.reach_textures,
+            s.textures.reach_bytes,
+            s.textures.reach_skipped,
         )
     }
 }

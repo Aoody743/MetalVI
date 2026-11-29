@@ -42,6 +42,22 @@ pub const MESH_GROUPS_PER_RECORD: u32 = 4096;
 /// is still clamped and counted.
 pub const RECT_SEGMENTS: u32 = 16;
 
+/// Work groups a bounded dispatch record that is not cut in segments keeps
+/// with `VICTORY_METAL_INDIRECT_UNCUT=on`: what a record cut in segments
+/// keeps in all ([`DispatchSegments::DEFAULT`], 16 x 8,192). Only programs
+/// that read the x group id alone have a group base and are cut; the
+/// others (and records of more than one row) kept [`GROUPS_PER_RECORD`]
+/// (32) groups. In the title these are the ray-miss and resolve programs
+/// (`CS_RayMiss`, `CS_ScreenProbe_RayMiss`, `CS_ResolveScreenSpace`,
+/// `CS_DummyResolve`; they read y too) and the particle light atlases
+/// (`ptfx_CS_lightAtlas_*`): framepkg-f001115-32 asks `CS_RayMiss` for 940
+/// groups and `CS_ScreenProbe_RayMiss` for 3,705 (one row each), and with
+/// the structure builder off every ray misses, so all rays but the first
+/// 32 groups' got no sky radiance (CHAR-1). The kernel still drops any
+/// record over the ABI's 2^20 groups and 65,535 an axis, and the fuse
+/// bounds the time.
+pub const UNCUT_GROUPS_PER_RECORD: u32 = 16 * 8192;
+
 /// How a bounded dispatch record of a program that adds a group base to its
 /// group id (`victory_shader::emit::USER_GROUP_BASE`, one-dimensional
 /// programs) is cut: `segments` dispatches of at most `groups` groups in x,
@@ -65,6 +81,10 @@ impl DispatchSegments {
 pub struct RecordBudget {
     /// Work groups of a dispatch record that is not cut in segments.
     pub groups: u32,
+    /// Work groups of a dispatch record that is not cut in segments
+    /// (the program has no group base, or the record has more than one
+    /// row); the kernel takes the larger of this and [`Self::groups`].
+    pub uncut: u32,
     /// Object/mesh groups of a mesh draw record or a rectangle segment.
     pub mesh_groups: u32,
     /// Vertex inputs (count x instances) of a draw record.
@@ -72,18 +92,31 @@ pub struct RecordBudget {
 }
 
 impl RecordBudget {
-    pub const DEFAULT: Self = Self { groups: GROUPS_PER_RECORD, mesh_groups: MESH_GROUPS_PER_RECORD, inputs: DRAW_INPUTS_PER_RECORD };
+    pub const DEFAULT: Self = Self { groups: GROUPS_PER_RECORD, uncut: GROUPS_PER_RECORD, mesh_groups: MESH_GROUPS_PER_RECORD, inputs: DRAW_INPUTS_PER_RECORD };
 
     /// `DEFAULT` unless `VICTORY_METAL_INDIRECT_GROUPS` /
     /// `_MESH_GROUPS` / `_INPUTS` give other values: at least 1 and at most
     /// the ABI bounds the kernel applies anyway (2^20 groups, 65,535 mesh
     /// groups, 2^26 inputs). The clamp stays on either way.
+    ///
+    /// `VICTORY_METAL_INDIRECT_UNCUT`: the budget of dispatch records not
+    /// cut in segments. Unset, `0` or `off`: the dispatch budget
+    /// (`groups`), as before; `on` or `1`: [`UNCUT_GROUPS_PER_RECORD`]; a
+    /// larger number: that many (at most 2^20). Never below `groups`.
     pub fn parse(get: impl Fn(&str) -> Option<String>) -> Self {
         let var = |name: &str, default: u32, max: u32| {
             get(name).and_then(|v| v.trim().parse::<u32>().ok()).map_or(default, |v| v.clamp(1, max))
         };
+        let groups = var("VICTORY_METAL_INDIRECT_GROUPS", GROUPS_PER_RECORD, 1 << 20);
+        let uncut = match get("VICTORY_METAL_INDIRECT_UNCUT").as_deref().map(str::trim) {
+            None | Some("" | "0" | "off") => groups,
+            Some("on" | "1") => UNCUT_GROUPS_PER_RECORD,
+            Some(v) => v.parse::<u32>().map_or(groups, |v| v.min(1 << 20)),
+        }
+        .max(groups);
         Self {
-            groups: var("VICTORY_METAL_INDIRECT_GROUPS", GROUPS_PER_RECORD, 1 << 20),
+            groups,
+            uncut,
             mesh_groups: var("VICTORY_METAL_INDIRECT_MESH_GROUPS", MESH_GROUPS_PER_RECORD, 65_535),
             inputs: var("VICTORY_METAL_INDIRECT_INPUTS", DRAW_INPUTS_PER_RECORD, 1 << 26),
         }
@@ -280,7 +313,7 @@ impl IndirectTranslator {
         let rect = if let IndirectKind::Rectangles(cfg) = source.kind {
             Some((cfg.object_vertex_stride().ok_or_else(|| Error("invalid MSC geometry stride".into()))?, cfg.max_input_primitives))
         } else { None };
-        // `Options` in indirect.metal, field by field (14 words, 56 bytes).
+        // `Options` in indirect.metal, field by field (15 words, 60 bytes).
         let budget = self.1.unwrap_or_else(record_budget);
         let values: [u32; OPTION_WORDS] = [
             kind,
@@ -297,6 +330,7 @@ impl IndirectTranslator {
             segment_groups,
             first,
             budget.mesh_groups,
+            budget.uncut.max(budget.groups),
         ];
         let mut options = [0; OPTION_WORDS * 4];
         for (dst, value) in options.as_chunks_mut::<4>().0.iter_mut().zip(values) {
@@ -358,7 +392,7 @@ impl IndirectTranslator {
 }
 
 /// Words of the translate kernel's `Options` (indirect.metal).
-const OPTION_WORDS: usize = 14;
+const OPTION_WORDS: usize = 15;
 
 #[cfg(test)]
 mod tests;

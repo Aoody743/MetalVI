@@ -785,6 +785,18 @@ fn fill_r8(backend: &MetalBackend, t: &victory_metal::texture::Texture, value: u
 /// new backend: every texture the frame wrote must come out identical.
 #[test]
 fn synthetic_draw_package_replays_pixel_identical() {
+    synthetic_draw_package(false);
+}
+
+/// The same with `Recorder::heap_reach`: the heap view no op resolved (as a
+/// texture shaders pick by index is, in the game) is recorded too, and the
+/// replay has a texture for every heap view.
+#[test]
+fn synthetic_draw_package_keeps_textures_heap_slots_reach() {
+    synthetic_draw_package(true);
+}
+
+fn synthetic_draw_package(reach: bool) {
     use crate::backend::metal_draw::{Attachment, DrawKind, MetalClear, MetalDraw, MetalGraphics, MetalTexCopy, STAGE_FRAGMENT, STAGE_VERTEX, StageBind, Targets, VertexFetch};
     use victory_metal::msc::{self, RootParam, Stage, StaticSampler};
     use victory_metal::render::{ColorDesc, DepthStencilDesc, RenderPipelineDesc};
@@ -795,7 +807,7 @@ fn synthetic_draw_package_replays_pixel_identical() {
         return;
     };
     let _pool = victory_metal::Pool::new();
-    let dir = std::env::temp_dir().join(format!("t3-framepkg-draw-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("t3-framepkg-draw-{}-{}", std::process::id(), u8::from(reach)));
     let _ = std::fs::remove_dir_all(&dir);
     // Title memory (positions, indices) in the middle of a reservation.
     // SAFETY: a fresh reservation, released before the replay.
@@ -1015,6 +1027,8 @@ fn synthetic_draw_package_replays_pixel_identical() {
         // notes them; these ops are built by hand, so the test does).
         let mut rec = Recorder::new(&dir, 9, 64 << 20).unwrap();
         rec.heap_filter = true;
+        rec.heap_reach = reach;
+        rec.reach_cap = 64 << 20;
         collect_used(true);
         note_used(0x7e57_0b01, 5);
         note_used(0x7e57_0b02, 0);
@@ -1044,10 +1058,16 @@ fn synthetic_draw_package_replays_pixel_identical() {
     assert!(stats.unsupported.is_empty());
     assert_eq!(stats.unknown + stats.heap_unknown, 0, "unknown: {:x?}", stats.unknown_samples);
     assert_eq!((stats.graphics_pipelines, stats.graphics_without_source), (2, 0));
-    assert_eq!(stats.textures.textures, 5, "the unused heap view's texture is left out");
+    if reach {
+        assert_eq!(stats.textures.textures, 6, "the unused heap view's texture is kept");
+        assert_eq!((stats.textures.reach_textures, stats.textures.reach_skipped), (1, 0));
+    } else {
+        assert_eq!(stats.textures.textures, 5, "the unused heap view's texture is left out");
+        assert_eq!(stats.textures.reach_textures, 0);
+    }
     assert!(stats.heap_entries_unused > 0);
     assert_eq!(stats.textures.unread, 0);
-    assert_eq!(stats.textures.versions, 6, "five textures, and the source again after the CPU changed it");
+    assert_eq!(stats.textures.versions, 6 + u64::from(reach), "five textures (six with reach), and the source again after the CPU changed it");
     assert_eq!(stats.textures.reference, 4, "target, depth, copy and ambient textures");
     assert!(stats.stopped.is_none());
 
@@ -1068,11 +1088,11 @@ fn synthetic_draw_package_replays_pixel_identical() {
     println!("replay: {report:?}");
     assert_eq!(report.failed_run, None);
     assert_eq!((report.runs, report.ops_run), (2, 9));
-    assert_eq!((report.graphics_built, report.textures_made, report.texture_uploads), (2, 5, 6));
+    assert_eq!((report.graphics_built, report.textures_made, report.texture_uploads), (2, 5 + u32::from(reach), 6 + u64::from(reach)));
     assert!(report.graphics_errors.is_empty() && report.texture_errors.is_empty(), "{report:?}");
     assert_eq!(report.skipped_unsupported + report.skipped_no_pipeline + report.skipped_memory_directory + report.skipped_unmapped + report.skipped_texture, 0);
     assert_eq!(report.zeroed_unknown + report.zeroed_texture + report.unmapped_title, 0);
-    assert_eq!(report.heap_views_without_texture, 1, "the unused view, left out");
+    assert_eq!(report.heap_views_without_texture, u64::from(!reach), "the unused view: left out without reach");
     let cmp = replay::compare_textures(&backend, &pkg).unwrap();
     println!("textures: {cmp:?}");
     assert_eq!(cmp.pages, 4);

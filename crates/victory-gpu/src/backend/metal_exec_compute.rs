@@ -298,11 +298,22 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
         }
         if steps.is_empty() { Ok(()) } else { e.cb.compute(&steps) }
     });
-    let per_record = builder_budget.map_or(victory_metal::indirect::GROUPS_PER_RECORD, |b| b.groups);
+    // A record not cut in segments keeps the uncut budget
+    // (`VICTORY_METAL_INDIRECT_UNCUT`; the dispatch budget when off).
+    let per_record = builder_budget.map_or_else(|| {
+        let b = victory_metal::indirect::record_budget();
+        b.uncut.max(b.groups)
+    }, |b| b.groups);
     let groups = u64::from(max).saturating_mul(u64::from(per_record)).saturating_mul(segments_of(&op));
     // Its command buffer holds it alone: its time is its own (learned as a
     // solo time with `VICTORY_METAL_INDIRECT_LEARN=1`, which only changes
     // its in-flight reservation; logged when long, so a fuse names it).
+    // What the clamp line names: the pipeline, and whether its records
+    // could be cut in segments (a group base) or keep the record budget.
+    let (pipeline, segmented) = match &*op {
+        MetalOp::DispatchIndirect(c) => (c.pso.name.clone(), c.group_base_at.is_some() && work::dispatch_segments_on()),
+        _ => (String::new(), false),
+    };
     let mut seg = Segment::new("title indirect compute", Work::Encode { ring_bytes: tables * 24, groups, encode });
     seg.observe = Some(observer(vec![op.clone()]));
     seg.describe = Some(describe(std::slice::from_ref(&op), format!(", records {first}..{}", first + max)));
@@ -314,7 +325,8 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
                 if records != 0 {
                     static CLAMPED: AtomicU64 = AtomicU64::new(0);
                     let total = CLAMPED.fetch_add(u64::from(records), Ordering::Relaxed) + u64::from(records);
-                    tracing::warn!(records, total, "Metal: indirect arguments clamped; not a correctness sample");
+                    tracing::warn!(records, total, %pipeline, segmented, uncut = victory_metal::indirect::record_budget().uncut,
+                        "Metal: indirect arguments clamped; not a correctness sample");
                     if builder {
                         crate::pipeline::builder_off("its indirect dispatch was clamped (VICTORY_METAL_INDIRECT_GROUPS)");
                     }

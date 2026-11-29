@@ -246,6 +246,20 @@ pub(crate) struct State {
     alone_bindings: std::collections::HashSet<u64>,
     #[cfg(windows)]
     alone_textures: std::collections::HashSet<(usize, u32)>,
+    /// Copies of the target and depth view records as they were when the
+    /// title set the targets ([`target_snapshot`]): eight render targets,
+    /// then the depth view, each [`TARGET_RECORD`] bytes; the handles kept
+    /// below point into it while the switch is on. Empty until first used,
+    /// never grown after (the handles must stay valid).
+    target_snap: Box<[u8]>,
+    /// The title's depth view slot and the resource its record named when
+    /// the title set the targets (diagnostics: `dsvlog`).
+    #[cfg(feature = "diagnostics")]
+    title_depth_slot: u64,
+    #[cfg(feature = "diagnostics")]
+    bound_depth: Option<usize>,
+    #[cfg(feature = "diagnostics")]
+    bound_depth_size: Option<(u64, u32)>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -391,6 +405,26 @@ fn mesh_kept(pipeline: usize) -> bool {
         return true;
     }
     last.as_bytes().contains(&hash[15]) && (before.is_empty() || before.as_bytes().contains(&hash[14]))
+}
+
+/// Bytes of a target or depth view record (`descriptor::RtvRecord`).
+const TARGET_RECORD: usize = size_of::<crate::descriptor::RtvRecord>();
+/// Eight render targets and the depth view.
+const TARGET_SLOTS: usize = 9;
+
+/// Whether the bound targets are kept as the view records were when the
+/// title set them (D3D12 semantics) rather than read again from the title's
+/// slots at the first draw after (`State::snapshot_targets`).
+/// `VICTORY_METAL_TARGET_SNAPSHOT=1`; off by default.
+fn target_snapshot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_TARGET_SNAPSHOT").is_ok_and(|v| v == "1" || v == "on");
+        if on {
+            tracing::warn!("VICTORY_METAL_TARGET_SNAPSHOT: targets kept as their view records were when set");
+        }
+        on
+    })
 }
 
 /// Draws go to Metal alone, with no D3D12 host recording (stage O, O1):
@@ -687,8 +721,68 @@ impl State {
         self.index = view.copied().unwrap_or_default();
     }
 
+    /// The handles to keep for the bound targets: the title's, or (with
+    /// [`target_snapshot`]) copies of the records they hold now. D3D12
+    /// copies the views when the targets are set, so the title may write
+    /// the slots again before the draws that use them; the Metal targets are
+    /// made at the first draw after, from the records the handles point at.
+    fn snapshot_targets(&mut self, handles: &[u64], depth: u64) -> (Vec<u64>, u64) {
+        self.snapshot_targets_if(target_snapshot(), handles, depth)
+    }
+
+    fn snapshot_targets_if(&mut self, on: bool, handles: &[u64], depth: u64) -> (Vec<u64>, u64) {
+        let base = self.target_snap.as_ptr() as u64;
+        let len = self.target_snap.len() as u64;
+        let ours = |h: u64| h != 0 && h >= base && h < base + len;
+        #[cfg(feature = "diagnostics")]
+        if !ours(depth) {
+            self.title_depth_slot = depth;
+            self.bound_depth = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
+            self.bound_depth_size = self
+                .bound_depth
+                .and_then(|r| crate::resource::texture_memory(r as This))
+                .map(|(_, d)| (d.width, d.height));
+        }
+        if !on || handles.len() > TARGET_SLOTS - 1 {
+            return (handles.to_vec(), depth);
+        }
+        // Every record is read before any is written: on a replay the
+        // handles already point into the copies.
+        let mut records = [[0u8; TARGET_RECORD]; TARGET_SLOTS];
+        let read = |h: u64, out: &mut [u8; TARGET_RECORD]| {
+            if ours(h) {
+                let at = (h - base) as usize;
+                out.copy_from_slice(&self.target_snap[at..at + TARGET_RECORD]);
+            } else {
+                // SAFETY: a render target or depth view slot the title
+                // passed (128 bytes, the first holding a record).
+                *out = unsafe { (h as *const [u8; TARGET_RECORD]).read_unaligned() };
+            }
+        };
+        for (i, &h) in handles.iter().enumerate() {
+            if h != 0 {
+                read(h, &mut records[i]);
+            }
+        }
+        if depth != 0 {
+            read(depth, &mut records[TARGET_SLOTS - 1]);
+        }
+        if self.target_snap.len() != TARGET_SLOTS * TARGET_RECORD {
+            self.target_snap = vec![0u8; TARGET_SLOTS * TARGET_RECORD].into_boxed_slice();
+        }
+        for (i, r) in records.iter().enumerate() {
+            self.target_snap[i * TARGET_RECORD..(i + 1) * TARGET_RECORD].copy_from_slice(r);
+        }
+        let base = self.target_snap.as_ptr() as u64;
+        let at = |i: usize| base + (i * TARGET_RECORD) as u64;
+        let kept = handles.iter().enumerate().map(|(i, &h)| if h == 0 { 0 } else { at(i) }).collect();
+        (kept, if depth == 0 { 0 } else { at(TARGET_SLOTS - 1) })
+    }
+
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        let (handles, depth) = self.snapshot_targets(handles, depth);
+        let handles = handles.as_slice();
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -2408,6 +2502,13 @@ impl State {
         kind: crate::backend::metal_draw::DrawKindIn,
     ) -> Result<crate::backend::metal_draw::MetalDraw, crate::backend::metal_draw::DrawDrop> {
         use crate::backend::metal::prep;
+        #[cfg(feature = "diagnostics")]
+        if self.title_depth_slot != 0 {
+            let now = crate::descriptor::dsv_record(self.title_depth_slot).map(|r| r.resource as usize);
+            crate::dsvlog::target_record_at_draw(self.title_depth_slot, self.bound_depth, now, name);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::dsvlog::draw_depth(if self.title_depth_slot != 0 { self.bound_depth_size } else { None }, name);
         let mode = prep::mode();
         if mode == prep::Mode::Off {
             return self.metal_draw_old(m, name, mesh, stages, g, as_triangles, kind);
@@ -4512,5 +4613,67 @@ mod alone_key_tests {
         assert_ne!(alone_binding_key(7, false, &[Root::None, Root::Table(0x1000), Root::None, Root::Table(0x3000)]), k);
         assert_ne!(alone_binding_key(8, false, &roots), k);
         assert_ne!(alone_binding_key(7, true, &roots), k);
+    }
+}
+
+#[cfg(test)]
+mod target_snapshot_tests {
+    use super::{State, TARGET_RECORD};
+    use crate::descriptor::{create_dsv, create_rtv, dsv_record, rtv_record};
+
+    /// A descriptor slot (128 bytes, as the title's heaps have them).
+    fn slot() -> Box<[u8; 128]> {
+        Box::new([0u8; 128])
+    }
+
+    fn at(s: &[u8; 128]) -> u64 {
+        s.as_ptr() as u64
+    }
+
+    #[test]
+    fn records_are_read_again_at_the_draw_without_the_switch() {
+        let (depth, color) = (slot(), slot());
+        let (a, b, c) = (0x1000usize as crate::object::This, 0x2000usize as crate::object::This, 0x3000usize as crate::object::This);
+        create_dsv(std::ptr::null(), a, std::ptr::null(), at(&depth));
+        create_rtv(std::ptr::null(), c, std::ptr::null(), at(&color));
+        let mut s = State::default();
+        let (h, d) = s.snapshot_targets_if(false, &[at(&color)], at(&depth));
+        assert_eq!((h.as_slice(), d), ([at(&color)].as_slice(), at(&depth)));
+        // The title writes the slot again before the pass's draws: the draw
+        // finds the new view (the f941 suspicion).
+        create_dsv(std::ptr::null(), b, std::ptr::null(), at(&depth));
+        assert_eq!(dsv_record(d).map(|r| r.resource), Some(b));
+    }
+
+    #[test]
+    fn snapshot_keeps_the_views_bound_when_the_targets_were_set() {
+        let (depth, color) = (slot(), slot());
+        let (a, b, c, e) = (
+            0x1000usize as crate::object::This,
+            0x2000usize as crate::object::This,
+            0x3000usize as crate::object::This,
+            0x4000usize as crate::object::This,
+        );
+        create_dsv(std::ptr::null(), a, std::ptr::null(), at(&depth));
+        create_rtv(std::ptr::null(), c, std::ptr::null(), at(&color));
+        let mut s = State::default();
+        let (h, d) = s.snapshot_targets_if(true, &[at(&color), 0], at(&depth));
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[1], 0, "a null target stays null");
+        assert_ne!(d, at(&depth));
+        create_dsv(std::ptr::null(), b, std::ptr::null(), at(&depth));
+        create_rtv(std::ptr::null(), e, std::ptr::null(), at(&color));
+        assert_eq!(dsv_record(d).map(|r| r.resource), Some(a));
+        assert_eq!(rtv_record(h[0]).map(|r| r.resource), Some(c));
+        assert!(dsv_record(h[0]).is_none() && rtv_record(d).is_none(), "tags kept");
+        // A replay passes the kept handles back: the records stay.
+        let (h2, d2) = s.snapshot_targets_if(true, &h, d);
+        assert_eq!(dsv_record(d2).map(|r| r.resource), Some(a));
+        assert_eq!(rtv_record(h2[0]).map(|r| r.resource), Some(c));
+        // Setting the targets again takes the slots as they are now.
+        let (h3, d3) = s.snapshot_targets_if(true, &[at(&color)], at(&depth));
+        assert_eq!(dsv_record(d3).map(|r| r.resource), Some(b));
+        assert_eq!(rtv_record(h3[0]).map(|r| r.resource), Some(e));
+        assert_eq!(TARGET_RECORD, 40);
     }
 }
