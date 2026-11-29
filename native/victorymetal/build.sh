@@ -19,7 +19,17 @@ HDR="${WINE_HEADERS:-$WINE}"
 if [ ! -f "$HDR/include/wine/unixlib.h" ]; then
   HDR="$HOME/Library/Application Support/com.gamemac.www/wine-engine/containers/wine_installations/10000073"
 fi
-[ -f "$HDR/include/wine/unixlib.h" ] || { echo "no Wine headers (set WINE_HEADERS)" >&2; exit 1; }
+# A fresh GameHub Wine has no headers at all: take the ones
+# scripts/macos/wine-headers.sh fetched for this Wine's version.
+if [ ! -f "$HDR/include/wine/unixlib.h" ]; then
+  HDR="$(WINE_ROOT="$WINE" "$HERE/../../scripts/macos/wine-headers.sh" --print-dir 2>/dev/null || true)"
+fi
+if [ ! -f "$HDR/include/wine/unixlib.h" ]; then
+  echo "no Wine headers: $WINE has no include/wine/unixlib.h. Fetch the matching ones with" >&2
+  echo "  WINE_ROOT=\"$WINE\" scripts/macos/wine-headers.sh" >&2
+  echo "or set WINE_HEADERS to a Wine install that has them." >&2
+  exit 1
+fi
 
 DEFS=(-D__WINE_PE_BUILD -D__WINESRC__ -DNOMINMAX -DNDEBUG -D_WIN32_WINNT=0x0a00)
 INC=("-I$SRC" "-I$SRC/airconv" "-I$HDR/include" "-I$HDR/include/wine" "-I$HDR/include/wine/windows")
