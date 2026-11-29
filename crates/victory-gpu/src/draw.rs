@@ -199,6 +199,27 @@ pub(crate) enum DrawOrder {
 /// (`backend::metal::pass_merge`). Logged with the pass-merge counts.
 pub(crate) static DRAW_ORDERINGS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Stage O texture checks ([`State::metal_alone_textures`]): draws walked,
+/// draws passed over (binding already walked in the list), textures queued.
+#[cfg(windows)]
+pub(crate) static ALONE_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The key of a draw's binding for [`State::metal_alone_textures`]: its
+/// pipeline, kind and every descriptor table root (slot and handle); the
+/// tables' handles are absolute, so the heaps need no part of their own.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn alone_binding_key(pipeline: usize, compute: bool, roots: &[Root]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (pipeline, compute).hash(&mut h);
+    for (slot, root) in roots.iter().enumerate() {
+        if let Root::Table(table) = root {
+            (slot, *table).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -218,6 +239,13 @@ pub(crate) struct State {
     /// after they were set (`None`: not made yet).
     #[cfg(windows)]
     metal_targets: Option<std::sync::Arc<crate::backend::metal_draw::Targets>>,
+    /// Stage O ([`State::metal_alone_textures`]): the (pipeline, tables)
+    /// bindings whose textures this list already queued for the submission
+    /// check, and the (texture, first mip) pairs queued.
+    #[cfg(windows)]
+    alone_bindings: std::collections::HashSet<u64>,
+    #[cfg(windows)]
+    alone_textures: std::collections::HashSet<(usize, u32)>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -366,8 +394,9 @@ fn mesh_kept(pipeline: usize) -> bool {
 }
 
 /// Draws go to Metal alone, with no D3D12 host recording (stage O, O1):
-/// `VICTORY_METAL_HOST_DRAWS=0` with `VICTORY_METAL_PREP=on` and Metal
-/// draws on (opt-in: the 2D screens turned green without the host prepare). The independent binding layer builds them from the title's
+/// by default (since 2026-11-29) when `VICTORY_METAL_PREP` is on and Metal
+/// draws are on; `VICTORY_METAL_HOST_DRAWS=1` keeps host recording. The
+/// independent binding layer builds them from the title's
 /// state; the host prepare (descriptor tables, host shadow copies of vertex
 /// and index buffers, resource states) and the host draw are skipped. Off
 /// by default only where the layer is off: there Metal draws still need the record step.
@@ -375,14 +404,21 @@ fn mesh_kept(pipeline: usize) -> bool {
 pub(crate) fn metal_draws_alone() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Opt-in again (`0`): with Metal alone the 2D screens before 3D
-        // (intro, loading) turned all green (runs o1, o1c and every default
-        // run from 108d4b2 on); their textures depend on something the host
-        // prepare does. It also made frames no faster.
-        let on = std::env::var("VICTORY_METAL_HOST_DRAWS").as_deref() == Ok("0")
-            && crate::backend::metal::prep::mode() == crate::backend::metal::prep::Mode::On;
+        // Default again since 2026-11-29: the green 2D screens (runs o1,
+        // o1c) were textures the host prepare used to refill; Metal-alone
+        // draws now queue that check themselves (34f3606, cached per
+        // binding in ed00efc). In game (atex1/atex2): 2D screens right,
+        // 1161/1144 ms a frame vs 1165-1257 with host draws, no safety
+        // stops. `VICTORY_METAL_HOST_DRAWS=1` (any value but `0`) keeps the
+        // D3D12 host recording; unit tests keep it too.
+        let wanted = match std::env::var("VICTORY_METAL_HOST_DRAWS").as_deref() {
+            Ok("0") => true,
+            Ok(v) if !v.trim().is_empty() => false,
+            _ => !cfg!(test),
+        };
+        let on = wanted && crate::backend::metal::prep::mode() == crate::backend::metal::prep::Mode::On;
         if on {
-            tracing::warn!("VICTORY_METAL_HOST_DRAWS=0: draws go to Metal alone (no D3D12 host recording)");
+            tracing::warn!("Metal-alone draws: no D3D12 host recording (VICTORY_METAL_HOST_DRAWS=1 brings it back)");
         }
         on
     }) && crate::backend::metal_draw::draws_on()
@@ -3220,15 +3256,41 @@ impl State {
     /// title-filled texture's Metal copy again when the title rewrites it
     /// (the 2D screens before 3D, movies among them, stayed green without
     /// it). `VICTORY_METAL_ALONE_TEXTURES=0` turns it off.
+    ///
+    /// Once per list: a draw whose pipeline and descriptor tables an earlier
+    /// draw of this list already had is passed over before any lookup, and a
+    /// texture is queued once (the check runs at each submission of the list
+    /// either way). Walking every draw's views cost about 0.3 s a frame
+    /// (o2A 2.74 s against 2.42 s without the walk).
+    /// `VICTORY_METAL_ALONE_TEXTURES_CACHE=0`: every draw walks, as before.
     #[cfg(windows)]
-    fn metal_alone_textures(&self, list: &HostList, compute: bool) {
+    fn metal_alone_textures(&mut self, list: &HostList, compute: bool) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("VICTORY_METAL_ALONE_TEXTURES").as_deref() != Ok("0")) {
             return;
         }
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cache = *CACHE.get_or_init(|| std::env::var("VICTORY_METAL_ALONE_TEXTURES_CACHE").as_deref() != Ok("0"));
+        if cache {
+            let key = alone_binding_key(self.pipeline, compute, self.roots_ref(compute));
+            if !self.alone_bindings.insert(key) {
+                ALONE_CHECKS[1].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        let walked = ALONE_CHECKS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if walked.is_power_of_two() && walked >= 1024 {
+            tracing::info!(
+                walked,
+                passed_over = ALONE_CHECKS[1].load(Ordering::Relaxed),
+                queued = ALONE_CHECKS[2].load(Ordering::Relaxed),
+                "Metal-alone texture checks (draws walked, draws whose binding the list had walked, textures queued)"
+            );
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return;
         };
+        let mut found: Vec<(usize, &ID3D12Resource, u32)> = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
             for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
@@ -3256,9 +3318,16 @@ impl State {
                         (Some(_), Some(desc)) => crate::resource::first_mip(desc),
                         _ => 0,
                     };
-                    crate::texture::defer_check(list, *resource as This, texture, first);
+                    found.push((*resource, texture, first));
                 }
             }
+        }
+        for (resource, texture, first) in found {
+            if cache && !self.alone_textures.insert((resource, first)) {
+                continue;
+            }
+            ALONE_CHECKS[2].fetch_add(1, Ordering::Relaxed);
+            crate::texture::defer_check(list, resource as This, texture, first);
         }
     }
 
@@ -4424,5 +4493,24 @@ mod draw_order_tests {
         s.metal_draws_ordered(DrawOrder::Wait);
         assert!(!s.metal_draw_since_barrier);
         assert_eq!(DRAW_ORDERINGS[1].load(Ordering::Relaxed) - before[1], 1);
+    }
+}
+
+#[cfg(test)]
+mod alone_key_tests {
+    use super::{Root, alone_binding_key};
+
+    #[test]
+    fn binding_key_follows_pipeline_kind_and_tables_only() {
+        let roots = vec![Root::Table(0x1000), Root::Constants(vec![1, 2]), Root::View(0x2000), Root::Table(0x3000)];
+        let k = alone_binding_key(7, false, &roots);
+        // Constants and root views do not change which textures tables name.
+        let other = vec![Root::Table(0x1000), Root::Constants(vec![9]), Root::View(0x9000), Root::Table(0x3000)];
+        assert_eq!(alone_binding_key(7, false, &other), k);
+        // Another table, slot, pipeline or kind is another binding.
+        assert_ne!(alone_binding_key(7, false, &[Root::Table(0x1000), Root::None, Root::None, Root::Table(0x3040)]), k);
+        assert_ne!(alone_binding_key(7, false, &[Root::None, Root::Table(0x1000), Root::None, Root::Table(0x3000)]), k);
+        assert_ne!(alone_binding_key(8, false, &roots), k);
+        assert_ne!(alone_binding_key(7, true, &roots), k);
     }
 }
