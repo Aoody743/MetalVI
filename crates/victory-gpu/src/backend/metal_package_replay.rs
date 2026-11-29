@@ -1213,7 +1213,13 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
         // The run's uploads are not an op's doing.
         watcher.refresh(m, &r);
         let numbered: Vec<(u64, &POp)> = ops.iter().enumerate().map(|(i, op)| (first + i as u64, op)).collect();
-        let (steps, stopped) = super::inspect::steps(numbered, inspect);
+        // `VICTORY_FRAMEPKG_REPEAT`: the ops it names run alone.
+        let run_inspect = inspect.repeat.as_ref().map(|(part, _)| {
+            let mut i = inspect.clone();
+            i.alone_ops = numbered.iter().filter(|(_, op)| op_pipeline(op, pkg).contains(part.as_str())).map(|(n, _)| *n).collect();
+            i
+        });
+        let (steps, stopped) = super::inspect::steps(numbered, run_inspect.as_ref().unwrap_or(inspect));
         r.report.runs += 1;
         for step in steps {
             if let [(n, _)] = step.as_slice() && inspect.alone(*n) {
@@ -1225,6 +1231,17 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
             }
             let ops: Vec<Arc<MetalOp>> = step.iter().filter_map(|(_, op)| r.op(op, &pipelines, &graphics)).map(Arc::new).collect();
             r.report.ops_run += ops.len() as u64;
+            let repeated = match (step.as_slice(), &inspect.repeat) {
+                ([(n, op)], Some((part, times))) if !ops.is_empty() && op_pipeline(op, pkg).contains(part.as_str()) => Some((*n, op_pipeline(op, pkg), *times)),
+                _ => None,
+            };
+            if let Some((n, name, times)) = repeated {
+                if !repeat_op(m, pkg, &r, &ops, (n, &name, times), inspect.restore) {
+                    r.report.failed_run = Some(*run);
+                    break 'runs;
+                }
+                continue;
+            }
             let before = gpu_clock();
             if !ops.is_empty() && !m.run(&ops) {
                 r.report.failed_run = Some(*run);
@@ -1249,6 +1266,108 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
         }
     }
     Ok(r.report)
+}
+
+/// The memory a repeated op starts from ([`super::inspect::Restore`]).
+struct Snapshot(Vec<(u64, Vec<u8>)>);
+
+impl Snapshot {
+    fn take(ranges: &[(u64, u64)]) -> Self {
+        // SAFETY: placed by `place`; the GPU is done (every run was waited for).
+        Self(ranges.iter().map(|&(va, n)| (va, unsafe { std::slice::from_raw_parts(va as *const u8, n as usize) }.to_vec())).collect())
+    }
+
+    fn restore(&self) {
+        for (va, bytes) in &self.0 {
+            // SAFETY: as in `take`.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), *va as *mut u8, bytes.len()) };
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.iter().map(|(_, b)| b.len()).sum()
+    }
+}
+
+/// The shader counters of the last command buffer that counted anything
+/// (`metal::diag::LAST`, kept in tests only; the replay is a test).
+fn last_diag() -> Vec<(u32, u32)> {
+    #[cfg(test)]
+    {
+        std::mem::take(&mut *metal::diag::LAST.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    #[cfg(not(test))]
+    Vec::new()
+}
+
+/// The counters as a line: budget cuts and each loop (index, threads cut,
+/// header offset, the header's joined values), half-wave sync timeouts and
+/// their sites.
+pub(crate) fn diag_line(counts: &[(u32, u32)]) -> String {
+    use victory_shader::emit::{DIAG_HALF_SYNC_TIMEOUTS, DIAG_LOOP_BUDGET, DIAG_LOOP_DWORDS, DIAG_LOOPS, DIAG_SITES};
+    let get = |d: u32| counts.iter().find(|c| c.0 == d).map_or(0, |c| c.1);
+    let loops: Vec<String> = counts
+        .iter()
+        .filter(|c| c.0 >= DIAG_LOOPS && (c.0 - DIAG_LOOPS).is_multiple_of(DIAG_LOOP_DWORDS))
+        .map(|&(d, n)| {
+            let values: Vec<String> = (2..DIAG_LOOP_DWORDS).map(|i| format!("{:#x}", get(d + i))).collect();
+            format!("loop{}:{n}@{:#x}[{}]", (d - DIAG_LOOPS) / DIAG_LOOP_DWORDS, get(d + 1), values.join(" "))
+        })
+        .collect();
+    let sites: Vec<String> = counts.iter().filter(|c| (DIAG_SITES..DIAG_LOOPS).contains(&c.0)).map(|&(d, n)| format!("{}:{n}", d - DIAG_SITES)).collect();
+    format!(
+        "budget cuts {} [{}], half-sync timeouts {} [{}]",
+        get(DIAG_LOOP_BUDGET),
+        loops.join(","),
+        get(DIAG_HALF_SYNC_TIMEOUTS),
+        sites.join(",")
+    )
+}
+
+/// `VICTORY_FRAMEPKG_REPEAT`: runs op `n` (alone, `ops`) once as the frame
+/// does and `times` more, each from the memory it started from; a
+/// `repeat:` line per run. False if a run failed (the replay stops).
+fn repeat_op(m: &MetalBackend, pkg: &Package, r: &Replayer<'_>, ops: &[Arc<MetalOp>], (n, name, times): (u64, &str, u32), restore: super::inspect::Restore) -> bool {
+    use super::inspect::Restore;
+    let ranges: Vec<(u64, u64)> = match restore {
+        Restore::All => r.placed.clone(),
+        Restore::Reference => pkg.reference.iter().map(|p| (p.va, u64::from(p.len))).collect(),
+        Restore::None => Vec::new(),
+    };
+    let snapshot = Snapshot::take(&ranges);
+    let groups = match &*ops[0] {
+        MetalOp::Dispatch(c) => format!("{:?}", c.groups),
+        MetalOp::DispatchIndirect(c) => format!("indirect max {}", c.max),
+        _ => "-".into(),
+    };
+    println!("repeat: op #{n} {name} groups {groups}: {times} more runs, restoring {} MB ({restore:?})", snapshot.bytes() >> 20);
+    let mut hashes = std::collections::BTreeMap::<String, u32>::new();
+    let mut slowest = 0u64;
+    for k in 0..=times {
+        if k > 0 {
+            snapshot.restore();
+        }
+        let _ = last_diag();
+        let before = gpu_clock();
+        let wall = std::time::Instant::now();
+        let ok = m.run(ops);
+        let ns = gpu_clock().0 - before.0;
+        slowest = slowest.max(ns);
+        let hash = memory_hash(pkg);
+        *hashes.entry(hash.clone()).or_default() += 1;
+        println!(
+            "repeat: op #{n} run {k}: {} GPU {:.3} ms (wall {:.1} ms), {}, written pages {hash}",
+            if ok { "ok" } else { "FAILED" },
+            ns as f64 / 1e6,
+            wall.elapsed().as_secs_f64() * 1e3,
+            diag_line(&last_diag())
+        );
+        if !ok {
+            return false;
+        }
+    }
+    println!("repeat: op #{n} {name}: {} runs, slowest GPU {:.3} ms, results {hashes:?}", times + 1, slowest as f64 / 1e6);
+    true
 }
 
 /// `VICTORY_FRAMEPKG_FILL`: every texel of texture `id` set to `texel`.
