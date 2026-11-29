@@ -11,7 +11,8 @@
 #   WINE_ROOT / GPTK_ROOT as for scripts/run-mac.sh (default: GameHub's)
 #   GPU_TESTS_CRATES   crates to test (default: victory-gpu victory-metal victory-hle)
 #   GPU_TESTS_TIMEOUT  seconds per test (default 120)
-#   F85_DXIL_DIR, F37_DXIL_DIR, F59_DXIL: fixtures; tests without them skip
+#   F85_DXIL_DIR, F37_DXIL_DIR, F59_DXIL: fixtures; tests without them skip.
+#     Taken from scripts/macos/build-fixtures.sh's output when it was run.
 # Prints PASS / FAIL / SKIP per test and a summary; exit 1 if any failed.
 # Logs of failed tests go to $TMPDIR/metalvi-gpu-tests/<test>.log.
 set -euo pipefail
@@ -50,6 +51,27 @@ for line in sys.stdin:
             and m.get("executable") and "lib" in m["target"]["kind"]:
         print(m["executable"])') || { tail -20 "$logs/build.log" >&2; exit 1; }
 
+# The fixtures build-fixtures.sh made, unless the caller names others.
+STATE_ROOT="${METALVI_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/metalvi}"
+wine_path() { printf 'Z:%s' "${1//\//\\}"; }
+if [[ -z "${F85_DXIL_DIR:-}" && -f "$STATE_ROOT/fixtures/F85/cs_order.dxil" ]]; then
+  export F85_DXIL_DIR="$(wine_path "$STATE_ROOT/fixtures/F85")"
+fi
+if [[ -z "${F37_DXIL_DIR:-}" && -f "$STATE_ROOT/fixtures/F37/rect_gs_a.dxil" ]]; then
+  export F37_DXIL_DIR="$(wine_path "$STATE_ROOT/fixtures/F37")"
+fi
+if [[ -z "${F59_DXIL:-}" && -f "$STATE_ROOT/fixtures/F59/descriptor_coverage.dxil" ]]; then
+  export F59_DXIL="$(wine_path "$STATE_ROOT/fixtures/F59/descriptor_coverage.dxil")"
+fi
+
+# Switches some tests need, as their ignore reasons say.
+test_env() {
+  case "$1" in
+    list::resolve_metal_tests::*) echo VICTORY_METAL=compute VICTORY_METAL_DRAW=1 ;;
+    backend::metal_texture::descriptor_coverage::*) echo VICTORY_METAL=compute ;;
+  esac
+}
+
 run() {
   /usr/bin/perl -e 'alarm shift; exec @ARGV or die "$!\n"' "$timeout" \
     "$SCRIPT_DIR/../run-mac.sh" "$@"
@@ -64,7 +86,7 @@ for exe in $exes; do
   for t in $names; do
     log="$logs/${t//::/__}.log"
     # Through a pipe: under Wine, `>` into a file drops the console output.
-    { rc=0; run "$exe" --exact "$t" --include-ignored --nocapture 2>&1 || rc=$?; echo "gpu-tests: exit $rc"; } | cat >"$log"
+    { rc=0; env $(test_env "$t") /usr/bin/perl -e 'alarm shift; exec @ARGV or die "$!\n"' "$timeout" "$SCRIPT_DIR/../run-mac.sh" "$exe" --exact "$t" --include-ignored --nocapture 2>&1 || rc=$?; echo "gpu-tests: exit $rc"; } | cat >"$log"
     rc=$(sed -n 's/^gpu-tests: exit //p' "$log" | tail -1)
     if (( rc == 0 )) && grep -q '^skipped:' "$log"; then
       skip=$((skip + 1))

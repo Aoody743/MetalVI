@@ -222,6 +222,7 @@ Series S 和 Series X 有很多不同（显示平面数、FSR 超分、渲染目
 欢迎人类开发者和 **AI 编程 agent** 参与。工作被拆成可以客观检验的小任务（带测试的纯函数、GPU 与 CPU 结果逐字节比对、原生 Metal 探测、帧包重放），不需要游戏也能验证。
 - 不要提交任何来自游戏的东西，包括截图。`cargo xtask policy` 和 pre-commit 钩子会检查（见 `docs/asset-policy.md`）。
 - 请在 PR 里写明你是怎么验证的（命令和输出）。
+- 不用游戏的 GPU 测试（需在装好 victorymetal 的 Mac 上）：`scripts/macos/build-fixtures.sh` 从 `tests/fixtures/shaders` 编译测试着色器（一次即可），`scripts/macos/gpu-tests.sh --ignored` 让每个 Metal 测试在各自的进程里运行。
 
 ## 法律声明
 
