@@ -81,13 +81,25 @@ shaders and emulates the one instruction.
 - The node test (`image_bvh(64)_intersect_ray`) is checked through MSC and
   Metal against `bvh.rs` (`backend/metal_rt_builder_tests.rs`), as is the
   builder's `PrefixSum256` against a CPU prefix sum.
+- `DispatchX` tails: 14 of the builder's programs (wave64 ones, which Metal's
+  32-lane waves run as two exchanging halves, and those with group barriers)
+  had no tail, so a partial last group was refused and the builder turned
+  off (run3-rtB-1129-1020: Box32Rehydration). Their lanes past the count now
+  run on as lanes outside EXEC (`victory-shader` `emit/tail_lanes.rs`): their
+  stores and atomics are guarded, and wave counts, prefixes and reductions
+  leave them out. `VICTORY_TAIL_LANES=0` restores the refusal. Checked on
+  Metal with a wave64 program and with `PrefixSum256` on partial groups.
+- `VICTORY_RT_INDIRECT_GROUPS=<n>`: the indirect clamp's groups a record for
+  the builder's dispatches only (default: `VICTORY_METAL_INDIRECT_GROUPS`).
+  The log names each builder pipeline's first partial-group (`Tail`) and
+  indirect dispatch.
 - Not yet seen in a game run; no frame package holds builder dispatches yet.
 
 ## Known gaps
 
-- With `VICTORY_BVH_BUILDER=1` the builder still stays off in a real run: a few
-  of its pipelines are refused by the host (they still ask for 64-lane waves on
-  a 32-lane GPU) or do not translate.
+- On the D3D12 path, with `VICTORY_BVH_BUILDER=1` the builder may still stay
+  off in a real run: a few of its pipelines were refused by the host (64-lane
+  waves on a 32-lane GPU).
 - Five shadow-mask trace programs do not translate yet.
 - An access to a title page that has no host copy is lost (a read gives zero, a
   store is dropped).

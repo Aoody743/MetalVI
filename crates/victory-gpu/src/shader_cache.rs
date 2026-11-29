@@ -89,6 +89,8 @@ fn build() -> &'static [u8; 32] {
             "VICTORY_F16_NEAREST",
             "VICTORY_STRICT_JOINS",
             "VICTORY_MESH_OUTPUT_STRICT",
+            // and whether DispatchX tails of the structure builder run as lanes outside EXEC
+            "VICTORY_TAIL_LANES",
         ] {
             hash.update(name.as_bytes());
             hash.update(b"=");

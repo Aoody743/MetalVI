@@ -16,8 +16,9 @@ use victory_metal::ir::DescriptorEntry;
 use victory_shader::native::RootType;
 
 /// Runs a PrefixSum-shaped builder program over `groups` groups of 256
-/// counts; returns (counts after, totals).
-fn run_prefix_sum(backend: &MetalBackend, shader: &victory_shader::emit::HostShader, counts: &[u32], groups: u64, flag: u32) -> (Vec<u32>, Vec<u32>, f64) {
+/// counts, of whose threads (64 a group) the first `limit` run (0: all, the
+/// dispatch's `USER_DISPATCH_THREADS_X`); returns (counts after, totals).
+fn run_prefix_sum(backend: &MetalBackend, shader: &victory_shader::emit::HostShader, counts: &[u32], groups: u64, flag: u32, limit: u32) -> (Vec<u32>, Vec<u32>, f64) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
     const BYTES: usize = 64 << 10;
     let alloc = || {
@@ -59,6 +60,7 @@ fn run_prefix_sum(backend: &MetalBackend, shader: &victory_shader::emit::HostSha
                         (RootType::Descriptor, 1, d) => (totals_buf.gpu_address >> (32 * d)) as u32,
                         // The views begin on the buffers' first byte.
                         (RootType::Other(victory_shader::emit::USER_VIEW_BIAS), _, _) => 0,
+                        (RootType::Other(victory_shader::emit::USER_DISPATCH_THREADS_X), _, _) => limit,
                         other => panic!("unexpected user data {other:?}"),
                     };
                     words[u.index as usize] = value;
@@ -141,7 +143,7 @@ fn builder_prefix_sum_runs_on_metal_as_on_the_console() {
         .collect();
     let (want, want_totals) = prefix_sum_reference(&counts);
     for flag in [1u32, 0] {
-        let (got, totals, ms) = run_prefix_sum(&backend, &shader, &counts, GROUPS, flag);
+        let (got, totals, ms) = run_prefix_sum(&backend, &shader, &counts, GROUPS, flag, 0);
         let wrong = got.iter().zip(&want).filter(|(a, b)| a != b).count();
         println!("flag {flag}: {wrong} of {} sums differ, GPU {ms:.3} ms; totals {:?}", got.len(), &totals[..GROUPS as usize]);
         assert_eq!(wrong, 0, "first sums {:?} want {:?}", &got[..8], &want[..8]);
@@ -153,6 +155,188 @@ fn builder_prefix_sum_runs_on_metal_as_on_the_console() {
         // Past the last group: untouched.
         assert_eq!(totals[GROUPS as usize], 0xdead_beef);
     }
+    // A dispatch counted in threads whose last group is partial (`DispatchX`, the
+    // translator's `tail_lanes`): its threads past the count are outside EXEC on the
+    // console, so their four counts stay as they were, the threads below get their sums
+    // (a scan reads only lower lanes), and the last group's total, which lane 63 stores,
+    // is not stored.
+    assert!(
+        shader.user_data.iter().any(|u| u.root == RootType::Other(victory_shader::emit::USER_DISPATCH_THREADS_X)),
+        "PrefixSum256 asks for the dispatch's count of threads"
+    );
+    for limit in [6 * 64 + 37, 6 * 64 + 1, 6 * 64 + 63, 5 * 64 + 32] {
+        let (got, totals, ms) = run_prefix_sum(&backend, &shader, &counts, GROUPS, 1, limit);
+        let groups = limit.div_ceil(64) as usize;
+        let ran = 4 * limit as usize;
+        let wrong = got[..ran].iter().zip(&want[..ran]).filter(|(a, b)| a != b).count();
+        let touched = got[ran..].iter().zip(&counts[ran..]).filter(|(a, b)| a != b).count();
+        println!("limit {limit}: {wrong} of {ran} sums differ, {touched} counts past the limit changed, GPU {ms:.3} ms");
+        assert_eq!(wrong, 0, "sums of the threads that run");
+        assert_eq!(touched, 0, "a thread past the count stored");
+        assert_eq!(&totals[..groups - 1], &want_totals[..groups - 1], "the full groups' totals");
+        assert!(totals[groups - 1..].iter().all(|&t| t == 0xdead_beef), "a total stored by a lane past the count");
+    }
+}
+
+/// The program of `victory_shader`'s `tail_lanes_tests` (`counted_program_words`; kept in
+/// step by hand): a wave64 program of the structure builder's kind (spilled user-data
+/// table, dispatched by a count of threads). Per thread of the dispatch, at 16 bytes each:
+/// the lanes in EXEC (`s_bcnt1 exec`), those of them below it (`v_mbcnt`), the wave's
+/// `WaveActiveSum(thread + 1)` over the saved EXEC, `thread + 1`; and every lane that runs
+/// adds 1 to the dword at byte 4092.
+fn counted_program() -> Vec<u32> {
+    vec![
+        0x8701_FF01, 0x0000_00FF, // s_and_b32 s1, s1, 0xff
+        0xF400_0200, 0xFA00_0010, // s_load_dword s8, s[0:1], 0x10
+        0xBE89_0380, // s_mov_b32 s9, 0
+        0xF408_0304, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[8:9], 0x0
+        0xBE94_107E, // s_bcnt1_i32_b64 s20, exec
+        0xD765_000A, 0x0001_007E, // v_mbcnt_lo_u32_b32 v10, exec_lo, 0
+        0xD766_000A, 0x0002_147F, // v_mbcnt_hi_u32_b32 v10, exec_hi, v10
+        0x8F15_8602, // s_lshl_b32 s21, s2, 6
+        0x4A04_0015, // v_add_nc_u32 v2, s21, v0
+        0x3406_0484, // v_lshlrev_b32 v3, 4, v2
+        0x4A0E_0081, // v_add_nc_u32 v7, 1, v0
+        // WaveActiveSum(v7) into s7, as the console compiler expands it
+        0xBE84_25C1, // s_or_saveexec_b64 s[4:5], -1
+        0xD501_0001, 0x0012_0E80, // v_cndmask_b32 v1, 0, v7, s[4:5]
+        0x4A02_02E9, 0xDE54_C101, // v_add_nc_u32 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+        0x4A02_02E9, 0x9360_1201, // v_add_nc_u32 v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+        0x4A02_02E9, 0x0009_2401, // v_add_nc_u32 v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+        0x4A02_02FA, 0xFF09_4001, // v_add_nc_u32 v1, v1, v1 row_mirror bound_ctrl:1
+        0xD778_0002, 0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+        0x4A02_0302, // v_add_nc_u32 v1, v2, v1
+        0xD760_0007, 0x0001_4101, // v_readlane_b32 s7, v1, 32
+        0x4A02_0207, // v_add_nc_u32 v1, s7, v1
+        0xD760_0007, 0x0001_0101, // v_readlane_b32 s7, v1, 0
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        0x7E18_0214, // v_mov_b32 v12, s20
+        0x7E1A_030A, // v_mov_b32 v13, v10
+        0x7E1C_0207, // v_mov_b32 v14, s7
+        0x7E1E_0307, // v_mov_b32 v15, v7
+        0xE078_1000, 0x8003_0C03, // buffer_store_dwordx4 v[12:15], v3, s[12:15], 0 offen
+        0x7E0C_0281, // v_mov_b32 v6, 1
+        0xE0C8_0FFC, 0x8003_0600, // buffer_atomic_add v6, off, s[12:15], 0 offset:4092
+        0xBF81_0000, // s_endpgm
+    ]
+}
+
+/// [`counted_program`] as the console has it (`tail_lanes_tests::counted_native`).
+fn counted_native() -> victory_shader::native::NativeProgram {
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, StageIo, UsedResource};
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 16, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 20, slot: 1 },
+        ],
+        used: vec![UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 4, dwords: 4, user_data: 20, slot: 1 }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1 | 1 << 7, threads: [64, 1, 1] }),
+        code: counted_program().iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// A wave64 program dispatched by a count of threads whose last group is partial, on
+/// Metal's 32-lane waves (two host waves per console wave, exchanging through LDS): the
+/// lanes past the count store nothing and add nothing, and the wave counts, prefix counts
+/// and wave sums of the lanes that run are the console's, which counts only them
+/// (`victory_shader` `emit/tail_lanes.rs`). Before, the translation had no tail and the
+/// host refused such a dispatch (`dispatch_dims::plan`), which turned the structure
+/// builder off (Box32Rehydration, run3-rtB-1129-1020).
+#[test]
+fn a_partial_last_group_on_metal_counts_only_its_lanes() {
+    let _pool = victory_metal::Pool::new();
+    let backend = MetalBackend::new().unwrap();
+    victory_shader::emit::set_metal_host();
+    let shader = victory_shader::emit::translate_native(&counted_native()).expect("translate");
+    assert!(
+        shader.user_data.iter().any(|u| u.root == RootType::Other(victory_shader::emit::USER_DISPATCH_THREADS_X)),
+        "the translation asks for the dispatch's count of threads"
+    );
+    println!("user data {:?}", shader.user_data.iter().map(|u| (u.index, u.root, u.slot, u.dword)).collect::<Vec<_>>());
+    println!("root layout {:?}", root_layout(&shader));
+    let (pso, conv) = backend.device.compute_pipeline_dxil(&shader.dxil, &root_params(&shader), &static_samplers(&shader)).unwrap();
+    let mp = Arc::new(MetalCompute {
+        cost_ns: Default::default(),
+        name: "counted wave64 program".to_owned(),
+        pso,
+        threadgroup: conv.threadgroup.map(u64::from),
+        top_level: conv.top_level.clone(),
+    });
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    const BYTES: usize = 64 << 10;
+    const MARK: u32 = 0xabab_abab;
+    const COUNTER: usize = 4092 / 4;
+    let alloc = || {
+        // SAFETY: fresh zeroed memory, never freed (test).
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!mem.is_null());
+        // SAFETY: as above.
+        (mem.cast::<u32>(), unsafe { backend.device.wrap(mem, BYTES as u64) }.unwrap())
+    };
+    let ((out, out_buf), (heap_mem, heap)) = (alloc(), alloc());
+    const SLOT: u32 = 4;
+    // SAFETY: inside the heap allocation.
+    unsafe { heap_mem.cast::<DescriptorEntry>().add(SLOT as usize).write(DescriptorEntry::buffer(out_buf.gpu_address, BYTES as u64)) };
+    backend.chunks().residency().add(&[out_buf.handle(), heap.handle()]);
+    backend.chunks().residency().commit();
+    // (count of threads, groups launched); 0: all of every group
+    for (count, groups) in [(1u32, 1u64), (5, 1), (31, 1), (32, 1), (33, 1), (63, 1), (64, 1), (65, 2), (100, 2), (127, 2), (128, 2), (0, 2)] {
+        // SAFETY: inside the allocation; no GPU work is running.
+        unsafe {
+            std::slice::from_raw_parts_mut(out, COUNTER).fill(MARK);
+            out.add(COUNTER).write(0);
+        }
+        let mut top = conv.top_level.clone();
+        let mut tables = Vec::new();
+        for (i, r) in root_layout(&shader).into_iter().enumerate() {
+            match r {
+                RootSlot::Constants(n) => {
+                    let mut words = vec![0u32; n as usize];
+                    for u in &shader.user_data {
+                        words[u.index as usize] = match (u.root, u.slot, u.dword) {
+                            (RootType::Table, 1, 0) => SLOT * 32,
+                            (RootType::Other(victory_shader::emit::USER_DISPATCH_THREADS_X), _, _) => count,
+                            other => panic!("unexpected user data {other:?}"),
+                        };
+                    }
+                    assert!(top.set_constants(victory_shader::emit::USER_DATA_SPACE, 0, &words));
+                }
+                RootSlot::TableUav(1) => tables.push((top.offset_of(i).unwrap(), DescriptorEntry::buffer(out_buf.gpu_address, BYTES as u64))),
+                RootSlot::Uav(s) if s == victory_shader::emit::SLOT_DIAG => assert!(top.set_u64(i, diag::gpu(&backend))),
+                other => panic!("unexpected root slot {other:?}"),
+            }
+        }
+        let op = Arc::new(MetalOp::Dispatch(MetalCmd {
+            pso: mp.clone(),
+            heap: Some(heap.clone()),
+            sampler_heap: Some(heap.clone()),
+            top: top.bytes,
+            groups: [groups, 1, 1],
+            tables,
+            loop_counts: None,
+            after_barrier: true,
+        }));
+        assert!(backend.run(&[op]), "submission failed");
+        // SAFETY: the work is done.
+        let got = unsafe { std::slice::from_raw_parts(out, COUNTER + 1) }.to_vec();
+        let runs = if count == 0 { 64 * groups as u32 } else { count };
+        for t in 0..64 * groups as u32 {
+            let record = &got[4 * t as usize..4 * t as usize + 4];
+            if t >= runs {
+                assert_eq!(record, &[MARK; 4], "count {count}: thread {t} past the count stored");
+                continue;
+            }
+            // the lanes of t's console wave that run, and t's lane in it
+            let n = (runs - t / 64 * 64).min(64);
+            let lane = t % 64;
+            assert_eq!(record, &[n, lane, n * (n + 1) / 2, lane + 1], "count {count}: thread {t}");
+        }
+        assert_eq!(got[COUNTER], runs, "count {count}: lanes that added to the counter");
+    }
+    println!("partial last groups on Metal: wave counts, prefix counts and wave sums of the lanes that run only");
 }
 
 // The ray queries' node test on Metal.

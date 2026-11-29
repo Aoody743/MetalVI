@@ -1,6 +1,7 @@
 //! Translation survey: every `*.cdxil` in a directory, natively, on a host of
 //! `SURVEY_HOST_WAVE` lanes (default 32). One line per container on stdout:
-//! `<file>\tok\t<wave>\t<DXIL hash>` or `<file>\terr\t<error>`.
+//! `<file>\tok\t<wave>\t<DXIL hash>\t<counted|->` or `<file>\terr\t<error>` (`counted`: the
+//! translation asks for a `DispatchX` count of threads, `USER_DISPATCH_THREADS_X`).
 //!
 //! `cargo run --release -p victory-shader --example survey -- <dir> [filter]`
 //! (`SURVEY_METAL=1`: the Metal backend's settings, `emit::set_metal_host`;
@@ -66,10 +67,16 @@ fn main() {
                                 }
                                 let mut d = std::collections::hash_map::DefaultHasher::new();
                                 h.dxil.hash(&mut d);
+                                // whether it asks for the dispatch's count of threads (a
+                                // partial last group of a `DispatchX` is representable)
+                                let counted = h.user_data.iter().any(|u| {
+                                    u.root == victory_shader::native::RootType::Other(victory_shader::emit::USER_DISPATCH_THREADS_X)
+                                });
                                 format!(
-                                    "{name}\tok\t{:?}\t{:016x}",
+                                    "{name}\tok\t{:?}\t{:016x}\t{}",
                                     victory_shader::emit::last_wave(),
-                                    d.finish()
+                                    d.finish(),
+                                    if counted { "counted" } else { "-" }
                                 )
                             }
                             Ok(Err(e)) => format!("{name}\terr\t{e}"),
