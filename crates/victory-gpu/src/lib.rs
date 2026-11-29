@@ -66,6 +66,8 @@ pub use host::on_failure;
 #[cfg(windows)]
 pub use backend::metal_warm;
 #[cfg(windows)]
+pub use backend::metal_defaults::metal_by_default;
+#[cfg(windows)]
 pub use backend::metal::{set_physical_alias, set_physical_mirror};
 #[cfg(windows)]
 pub use backend::metal_mirrors::set_mirror_lifecycle;

@@ -21,6 +21,9 @@ pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::{present_count, stall_locks};
+/// Whether a run takes the native Metal path when its switches are unset.
+#[cfg(windows)]
+pub use victory_gpu::metal_by_default;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

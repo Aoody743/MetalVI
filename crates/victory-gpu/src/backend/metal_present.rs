@@ -15,10 +15,17 @@ use victory_metal::texture::Texture;
 use super::metal::MetalBackend;
 use crate::object::This;
 
-/// Whether presents go through Metal.
+/// Whether presents go through Metal: `VICTORY_METAL_PRESENT=1`, or unset
+/// where Metal is the default path ([`super::metal_defaults`]); only with
+/// Metal draws.
 pub(crate) fn present_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_PRESENT").is_ok_and(|v| v == "1")) && super::metal_draw::draws_on()
+    *ON.get_or_init(|| {
+        super::metal_defaults::flag(
+            std::env::var("VICTORY_METAL_PRESENT").ok().as_deref(),
+            super::metal_defaults::metal_by_default(),
+        )
+    }) && super::metal_draw::draws_on()
 }
 
 const BLIT_MSL: &str = r"

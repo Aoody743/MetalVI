@@ -14,6 +14,7 @@ pub mod metal_heap;
 pub mod metal;
 #[cfg(any(windows, test))]
 mod metal_budget;
+pub(crate) mod metal_defaults;
 #[cfg(any(windows, test))]
 mod metal_phase;
 #[cfg(windows)]
