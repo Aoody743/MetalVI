@@ -2028,7 +2028,9 @@ impl State {
             if self.metal_dispatch(p, [x, y, z], limit) {
                 DISPATCHED.fetch_add(1, Ordering::Relaxed);
                 if builder {
-                    crate::pipeline::builder_dispatched(&p.name);
+                    use crate::pipeline::BuilderDispatch;
+                    let kind = if limit != 0 { BuilderDispatch::Tail { threads: limit } } else { BuilderDispatch::Groups };
+                    crate::pipeline::builder_dispatched(&p.name, kind);
                 }
             } else {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3856,7 +3858,7 @@ impl State {
             let recorded = self.metal_dispatch_indirect(p, arguments, stride, max, count);
             if crate::pipeline::is_builder(self.pipeline as This) {
                 if recorded {
-                    crate::pipeline::builder_dispatched(&p.name);
+                    crate::pipeline::builder_dispatched(&p.name, crate::pipeline::BuilderDispatch::Indirect);
                 } else {
                     // A dropped stage of the structure builder: the others stop too.
                     crate::pipeline::builder_off("the Metal path dropped one of its indirect dispatches");

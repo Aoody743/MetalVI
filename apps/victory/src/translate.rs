@@ -306,8 +306,17 @@ pub fn run(
     Ok(())
 }
 
-fn is_metal_warm(metal_flag: bool, victory_metal_env: Option<&str>) -> bool {
-    metal_flag || victory_metal_env == Some("compute")
+/// Whether `victory warm` fills the caches of the Metal path: `--metal` or
+/// `VICTORY_METAL=compute`; `VICTORY_METAL` set to anything else: the D3D12
+/// path's; unset: what a run would use (`default`, the Metal path where
+/// victorymetal gives a Metal device), so a plain warm matches a plain run.
+fn is_metal_warm(metal_flag: bool, victory_metal_env: Option<&str>, default: bool) -> bool {
+    metal_flag
+        || match victory_metal_env.map(str::trim) {
+            Some("compute") => true,
+            None | Some("") => default,
+            Some(_) => false,
+        }
 }
 
 /// `victory warm`: fills the caches a run reads (`Command::Warm`).
@@ -315,7 +324,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool, metal: bo
     let paths = crate::default_paths(paths)?;
     let cfg = victory_core::Config::load()?;
     let shader_cache_dir = cfg.cache_subdir("shaders")?;
-    let metal_mode = is_metal_warm(metal, std::env::var("VICTORY_METAL").ok().as_deref());
+    #[cfg(windows)]
+    let default = victory_hle::metal_by_default();
+    #[cfg(not(windows))]
+    let default = false;
+    let metal_mode = is_metal_warm(metal, std::env::var("VICTORY_METAL").ok().as_deref(), default);
     if metal_mode {
         if std::env::var("VICTORY_METAL").as_deref() != Ok("compute") {
             // SAFETY: called single-threaded before worker threads spawn.
@@ -914,12 +927,15 @@ mod warm_tests {
 
     #[test]
     fn metal_warm_detects_flag_or_env() {
-        assert!(!is_metal_warm(false, None));
-        assert!(!is_metal_warm(false, Some("0")));
-        assert!(!is_metal_warm(false, Some("off")));
-        assert!(is_metal_warm(true, None));
-        assert!(is_metal_warm(true, Some("0")));
-        assert!(is_metal_warm(false, Some("compute")));
-        assert!(is_metal_warm(true, Some("compute")));
+        for default in [false, true] {
+            assert_eq!(is_metal_warm(false, None, default), default);
+            assert_eq!(is_metal_warm(false, Some(""), default), default);
+            assert!(!is_metal_warm(false, Some("0"), default));
+            assert!(!is_metal_warm(false, Some("off"), default));
+            assert!(is_metal_warm(true, None, default));
+            assert!(is_metal_warm(true, Some("0"), default));
+            assert!(is_metal_warm(false, Some("compute"), default));
+            assert!(is_metal_warm(true, Some("compute"), default));
+        }
     }
 }

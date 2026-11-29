@@ -186,20 +186,25 @@ fn segments_of(op: &MetalOp) -> u64 {
 /// Records `first..first + max` of an indirect dispatch.
 fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
     static TRANSLATOR: OnceLock<Option<Sendable<IndirectTranslator>>> = OnceLock::new();
+    // the structure builder's own budget (`VICTORY_RT_INDIRECT_GROUPS`)
+    static BUILDER_TRANSLATOR: OnceLock<Option<Sendable<IndirectTranslator>>> = OnceLock::new();
     let estimate = work::reservation(std::slice::from_ref(&op));
     let counter: Arc<OnceLock<Sendable<ClampCounter>>> = Arc::new(OnceLock::new());
     let for_encode = counter.clone();
     let for_report = counter;
     // A clamped stage of the ray-tracing structure builder ran in part.
     let builder = matches!(&*op, MetalOp::DispatchIndirect(c) if crate::pipeline::is_builder_name(&c.pso.name));
+    let builder_budget = crate::pipeline::builder_indirect_budget().filter(|_| builder);
     let encoded = Sendable(op.clone());
     let encode = Box::new(move |e: &mut Encoding<'_>| -> victory_metal::Result<()> {
         let op = &encoded.0;
         let MetalOp::DispatchIndirect(c) = &**op else { unreachable!("an indirect dispatch") };
-        let tr = TRANSLATOR
-            .get_or_init(|| IndirectTranslator::new(e.device).ok().map(Sendable))
-            .as_ref()
-            .ok_or_else(|| Error("indirect translator unavailable".into()))?;
+        let tr = match builder_budget {
+            Some(b) => BUILDER_TRANSLATOR.get_or_init(|| IndirectTranslator::with_budget(e.device, b).ok().map(Sendable)),
+            None => TRANSLATOR.get_or_init(|| IndirectTranslator::new(e.device).ok().map(Sendable)),
+        }
+        .as_ref()
+        .ok_or_else(|| Error("indirect translator unavailable".into()))?;
         if for_encode.get().is_none() {
             let _ = for_encode.set(Sendable(ClampCounter::new(e.device)?));
         }
@@ -248,7 +253,8 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
         }
         if steps.is_empty() { Ok(()) } else { e.cb.compute(&steps) }
     });
-    let groups = u64::from(max).saturating_mul(u64::from(victory_metal::indirect::GROUPS_PER_RECORD)).saturating_mul(segments_of(&op));
+    let per_record = builder_budget.map_or(victory_metal::indirect::GROUPS_PER_RECORD, |b| b.groups);
+    let groups = u64::from(max).saturating_mul(u64::from(per_record)).saturating_mul(segments_of(&op));
     // Its command buffer holds it alone: its time is its own (learned as a
     // solo time with `VICTORY_METAL_INDIRECT_LEARN=1`, which only changes
     // its in-flight reservation; logged when long, so a fuse names it).

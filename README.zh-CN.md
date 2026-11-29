@@ -23,9 +23,9 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 ## 现状（2026-11-29）
 
-游戏能启动、进菜单、加载进 3D 世界，并开始播放开场过场。**3D 场景现在能画出来，也有光照了**：G-buffer 完整（街道、行人、车辆都在）；2026-11-29 起光照体积能完整画出，人物、草地、树木和建筑都被照亮了。曝光和泛光还不对，夜晚的街道场景几乎全被泛光盖住。速度**非常慢：M1 Max 上 3D 约 0.35 fps**（Series X 配置，新执行时间线加新准备路径，含停顿），大约 3 秒一帧，所以声音会跑在画面前面。**目前不可玩。**
+游戏能启动、进菜单、加载进 3D 世界，并开始播放开场过场。**3D 场景现在能画出来，也有光照了**：G-buffer 完整（街道、行人、车辆都在）；2026-11-29 起光照体积能完整画出，人物、草地、树木和建筑都被照亮了。曝光和泛光还不对，夜晚的街道场景几乎全被泛光盖住。速度**非常慢：M1 Max 上 3D 约 0.8 fps**（Series X 配置，含停顿），大约 1.2 秒一帧，所以声音会跑在画面前面。**目前不可玩。**
 
-为什么还这么慢：3D 每帧 GPU 要做约 1.2 秒的工作（主机目标是 33 毫秒），而且因为同步等待，GPU 只有一半左右的时间在忙。D3D12 时代的旧机制已经关掉，并且默认就是关的，省下了 CPU 和内存，但帧时间没有变化。下一步是在录下的帧上逐 pass 计 GPU 时间，找出最耗时的部分。
+为什么还这么慢：2026-11-29 起，画到同一目标的绘制合进同一个渲染 pass（pass 合并，默认开），帧时间从约 2.4 秒减半到约 1.2 秒。这 1.2 秒里 GPU 真正干活只有约 0.55 秒（主机目标是 33 毫秒），其余时间 GPU 在每帧约 2,000 个命令缓冲之间空等。现在的工作就是减少这段空等（命令缓冲之间换更便宜的排序方式、减少编码线程的停顿）。只走 Metal 的绘制（`VICTORY_METAL_HOST_DRAWS=0`）省下了 CPU 和内存，但帧时间没有变化，所以仍需手动开启。
 
 > ⚠️ **安全提示：** 实验性的 Metal 路径以前让整台 Mac 卡死过（GPU 工作连续跑好几秒，有一次内核崩溃）。现在每次运行都经过一个监督程序：有 GPU 时间熔断、间接参数钳位、循环预算和卡死监视，最近的运行都没有再卡死机器。但仍然**不要在存有重要工作的 Mac 上运行完整游戏。**
 
@@ -38,7 +38,7 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 | 启动、菜单、加载 | ✅ 约 20–25 秒出现第一帧画面 |
 | 进入 3D 世界、开场过场 | ✅ 约 85–95 秒进入 |
 | 3D 画面 | 🚧 G-buffer 完整；光照体积已修好（人物和场景有光照）；曝光、泛光不对 |
-| 3D 真实帧率（含停顿） | ⚠️ 旧路径约 0.25 fps · 新执行时间线加新准备路径约 0.35 fps |
+| 3D 真实帧率（含停顿） | ⚠️ 约 0.8 fps（每帧约 1.2 秒，pass 合并开）· `VICTORY_METAL_PASS_MERGE=0` 时约 0.4 fps |
 | 稳定性 | ✅ 最近的运行：没有崩溃、没有 GPU 挂起、没有卡死机器 |
 | 着色器翻译 | ✅ 样本库里 25,758 个程序全部能翻译；有 2 个会让苹果的转换器崩溃，现在改为拒绝，不再杀进程 |
 | 超出 Metal 32 KiB 输出上限的网格管线 | ✅ 24 / 24 都放进了限制（重排输出、截掉未读分量，最后一条把裁剪交给像素着色器） |
@@ -68,8 +68,8 @@ flowchart LR
 | --- | --- | --- |
 | 零拷贝游戏内存 | 游戏内存包装成不复制的 `MTLBuffer` span；游戏乱序映射的页面按顺序做一份镜像，span 不会读到过期数据；按地址能访问到的都放进常驻集 | ✅ |
 | 着色器路径 | RDNA2 → DXIL 重编译器，苹果的 Metal Shader Converter 在进程内转换，磁盘缓存，离线预热，可选二进制归档（`VICTORY_METAL_ARCHIVE`） | ✅ |
-| 执行时间线 | 每个游戏队列对应一个 Metal 队列，栅栏和标签变成 `MTLSharedEvent`，完成线程，操作按上限切成多个命令缓冲 | 🚧 需手动开启 |
-| 独立准备 | 由游戏自己的描述符写入直接生成 Metal 描述符堆，按游戏地址跟踪根状态和缓冲区，不经 D3D12 路径构建绘制和分发；**shadow** 模式逐项和旧路径比对，画面仍用旧路径 | 🚧 需手动开启 |
+| 执行时间线 | 每个游戏队列对应一个 Metal 队列，栅栏和标签变成 `MTLSharedEvent`，完成线程，操作按上限切成多个命令缓冲 | ✅ 默认开启 |
+| 独立准备 | 由游戏自己的描述符写入直接生成 Metal 描述符堆，按游戏地址跟踪根状态和缓冲区，不经 D3D12 路径构建绘制和分发；**shadow** 模式逐项和旧路径比对，画面仍用旧路径 | ✅ 默认开启（shadow 模式按需开） |
 | 纹理归属 | 知道是谁写了纹理背后的内存，用来取代每帧哈希（目前只做判定） | 🚧 需手动开启 |
 | 安全 | GPU 时间熔断、间接参数钳位、循环预算、卡死监视、外部监督程序 | ✅ |
 | 工具 | 帧包（录下一帧，在测试里离线重放）、标准运行报告、逐 pass 截图对比 | 🚧 |
@@ -162,7 +162,7 @@ test_titles = []
 cd ~/metalvi-runtime
 VICTORY_METAL=compute /path/to/MetalVI/scripts/run-mac.sh /path/to/MetalVI/target/x86_64-pc-windows-gnullvm/release/victory.exe \
   warm --metal 'Z:\Users\<you>\path\to\your\game_dump' 2>&1 | tee warm.log
-VICTORY_METAL=compute VICTORY_NO_HANG_WATCHDOG=1 \
+VICTORY_NO_HANG_WATCHDOG=1 \
 /path/to/MetalVI/scripts/run-mac.sh /path/to/MetalVI/target/x86_64-pc-windows-gnullvm/release/victory.exe \
   run --execute --console series-x 'Z:\Users\<you>\path\to\your\game_dump\title.exe' 2>&1 | tee run.log
 ```
@@ -171,7 +171,7 @@ VICTORY_METAL=compute VICTORY_NO_HANG_WATCHDOG=1 \
 ### 常用开关
 | 变量 | 作用 |
 | --- | --- |
-| `VICTORY_METAL=compute` | GPU 工作走原生 Metal 后端 |
+| `VICTORY_METAL=0` | 改走 D3D12 路径（D3DMetal），不用原生 Metal 后端。装了 victorymetal、能拿到 Metal 设备时，默认就是 Metal；`VICTORY_GPU_NULL`、`VICTORY_METAL_DRAW`、`VICTORY_METAL_PRESENT` 没设时跟着它走（各自 `=0` 可关） |
 | `VICTORY_METAL_EXEC=0` | 不用执行时间线，改用旧的同步路径（默认开） |
 | `VICTORY_METAL_PREP=off` / `shadow` | 旧准备路径 / 新路径和旧路径比对（默认 `on`） |
 | `VICTORY_METAL_ARCHIVE=1` | 把编译好的管线存进 Metal 二进制归档，下次直接用 |
@@ -180,7 +180,7 @@ VICTORY_METAL=compute VICTORY_NO_HANG_WATCHDOG=1 \
 | `VICTORY_PATCH_MASKED=none` | 保留原样的掩码存储（在 Rosetta 下不建议） |
 | `VICTORY_NO_HANG_WATCHDOG=1` | 关掉游戏自己的卡死看门狗 |
 
-全部约 190 个开关见 [docs/switches.md](docs/switches.md)。
+全部约 300 个开关见 [docs/switches.md](docs/switches.md)。
 
 ### 键盘操作
 | 按键 | 作用 |

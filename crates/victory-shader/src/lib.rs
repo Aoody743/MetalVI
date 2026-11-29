@@ -71,6 +71,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lds_start.rs"),
         include_str!("emit/lds_start_tests.rs"),
         include_str!("emit/shader_gaps_tests.rs"),
+        include_str!("emit/tail_lanes.rs"),
+        include_str!("emit/tail_lanes_tests.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/valu_tests.rs"),

@@ -28,18 +28,22 @@ pub(crate) enum Mode {
     Compute,
 }
 
+/// `VICTORY_METAL=compute` on, `0` (or any other value) off; unset: on
+/// where victorymetal gives a Metal device ([`super::metal_defaults`]).
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_METAL").as_deref() {
-        Ok("compute") => {
-            tracing::warn!("VICTORY_METAL=compute: compute dispatches run on Metal (experimental)");
-            Mode::Compute
+    *MODE.get_or_init(|| {
+        let set = std::env::var("VICTORY_METAL").ok();
+        let on = super::metal_defaults::metal_compute(set.as_deref(), super::metal_defaults::metal_by_default());
+        match (on, set.as_deref().map(str::trim)) {
+            (true, Some("compute")) => tracing::warn!("VICTORY_METAL=compute: compute dispatches run on Metal"),
+            (true, _) => tracing::info!("Metal path by default (VICTORY_METAL unset): compute dispatches run on Metal"),
+            (false, Some(other)) if !other.is_empty() && other != "0" => {
+                tracing::warn!(value = other, "VICTORY_METAL: unknown value, Metal stays off");
+            }
+            (false, _) => {}
         }
-        Ok(other) if !other.is_empty() && other != "0" => {
-            tracing::warn!(value = other, "VICTORY_METAL: unknown value, Metal stays off");
-            Mode::Off
-        }
-        _ => Mode::Off,
+        if on { Mode::Compute } else { Mode::Off }
     })
 }
 
@@ -1478,7 +1482,13 @@ impl MetalBackend {
                             tracing::info!(max = c.max, stride = c.stride, kind = "dispatch", "Metal: large ExecuteIndirect max_count");
                         }
                     }
-                    if let Some(tr) = TRANSLATOR.get_or_init(|| victory_metal::indirect::IndirectTranslator::new(&self.device).ok()) {
+                    // the structure builder's own budget (`VICTORY_RT_INDIRECT_GROUPS`)
+                    static BUILDER_TRANSLATOR: std::sync::OnceLock<Option<victory_metal::indirect::IndirectTranslator>> = std::sync::OnceLock::new();
+                    let tr = match crate::pipeline::builder_indirect_budget().filter(|_| crate::pipeline::is_builder_name(&c.pso.name)) {
+                        Some(b) => BUILDER_TRANSLATOR.get_or_init(|| victory_metal::indirect::IndirectTranslator::with_budget(&self.device, b).ok()),
+                        None => TRANSLATOR.get_or_init(|| victory_metal::indirect::IndirectTranslator::new(&self.device).ok()),
+                    };
+                    if let Some(tr) = tr {
                         use victory_metal::indirect::{DispatchSegments, IndirectKind, IndirectSource};
                         // A program that adds a group base: the record is cut
                         // in segments, each with its own base in its top bytes.

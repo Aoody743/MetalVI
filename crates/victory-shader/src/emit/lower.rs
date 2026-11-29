@@ -90,30 +90,13 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_counted(parts, counted_in_threads(parts))
+    lower_counted(parts, tail_lanes::counted_in_threads(parts))
 }
 
-/// Whether the title dispatches the program by a count of threads whose last
-/// group may be partial: the structure builder's programs of one dimension.
-/// Their lanes past the count must not run (they count the lanes of a wave
-/// and store). Not where a group barrier would wait for lanes that left, nor
-/// where two host waves of 32 stand for a console wave (they exchange, which
-/// takes all lanes).
-fn counted_in_threads(parts: &Parts) -> bool {
-    let crate::native::StageIo::Cs(cs) = &parts.native.io else {
-        return false;
-    };
-    cs.threads[0] > 1
-        && cs.threads[1..] == [1, 1]
-        && crate::spill::is_spilled(parts.native)
-        && (!parts.native.wave64 || host_max_wave() >= 64)
-        && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
-}
-
-/// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
-/// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
+/// [`lower`]; `counted`: what the lanes past a dispatch's count of threads do
+/// (`shader.rs` `USER_DISPATCH_THREADS_X`; leaving at once after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
-pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+pub(super) fn lower_counted(parts: &Parts, counted: Counted) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
         match Lower::new(parts, &bad).run(counted) {
@@ -346,6 +329,9 @@ struct Lower<'a> {
     /// [`Self::sync_sites`] when each loop header was lowered: a loop whose back edge
     /// finds more has half-wave meetings inside.
     loop_sites: HashMap<usize, u32>,
+    /// [`Counted::Keep`] ([`tail_lanes`]), and [`Self::inside`] once made.
+    keep_tail: bool,
+    inside: Option<V>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -373,6 +359,9 @@ mod lds_start_impl;
 pub(super) use lds_start_impl::{TEST_LDS_START, lds_start};
 #[path = "lower_diag.rs"]
 mod diag;
+#[path = "tail_lanes.rs"]
+pub(super) mod tail_lanes;
+pub(crate) use tail_lanes::Counted;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -1803,6 +1792,8 @@ impl<'a> Lower<'a> {
             abort: None,
             sync_sites: 0,
             loop_sites: HashMap::new(),
+            keep_tail: false,
+            inside: None,
             budget: None,
             pops: false,
         }
@@ -2047,6 +2038,7 @@ impl<'a> Lower<'a> {
                     .ok_or("a wave reduction's untracked mask")?;
                 let c = self.cur;
                 let on = self.boolean(m, c)?;
+                let on = self.counted_mask_bit(mask, on, c);
                 let x = self.i32_of(src)?;
                 let id = self.s.m.i32(ident);
                 return Ok(self.s.m.select(self.cur, on, x, id));
@@ -2076,6 +2068,7 @@ impl<'a> Lower<'a> {
             .get(&mask)
             .ok_or("a wave reduction's untracked mask")?;
         let on = self.boolean(m, self.cur)?;
+        let on = self.counted_mask_bit(mask, on, self.cur);
         let x = self.i32_of(src)?;
         let id = self.s.m.i32(ident);
         let x = self.s.m.select(self.cur, on, x, id);
@@ -2222,6 +2215,7 @@ impl<'a> Lower<'a> {
             .get(&mask)
             .ok_or("a wave reduction's untracked mask")?;
         let on = self.boolean(m, self.cur)?;
+        let on = self.counted_mask_bit(mask, on, self.cur);
         let lo = self.i32_of(lo)?;
         let hi = self.i32_of(hi)?;
         let c = self.cur;
@@ -2397,9 +2391,12 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
+    fn run(mut self, counted: Counted) -> Result<Lowered, Stop> {
         let p = self.x.p;
-        if counted {
+        if counted == Counted::Keep {
+            self.keep_tail();
+        }
+        if counted == Counted::Leave {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
             let original = self.s.entry;
@@ -3559,7 +3556,7 @@ impl<'a> Lower<'a> {
                 }
                 let bit = self.boolean(m, at);
                 self.balloting.remove(&lo);
-                let bit = bit?;
+                let bit = self.counted_mask_bit(lo, bit?, at);
                 let i32t = self.s.t.i32;
                 let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
                 let r = self
@@ -4476,6 +4473,7 @@ impl<'a> Lower<'a> {
             Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
         };
         let bit = self.boolean(m, at)?;
+        let bit = self.counted_bit(bit, at);
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
@@ -4502,6 +4500,7 @@ impl<'a> Lower<'a> {
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
             let c = self.cur;
             let mine = self.boolean(when, c)?;
+            let mine = self.counted_vote(mine, any, c);
             let i1t = self.s.t.i1;
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
@@ -4525,6 +4524,7 @@ impl<'a> Lower<'a> {
             let t = self.s.m.bool(true);
             self.s.m.bin(c, Bin::Xor, mine, t)
         };
+        let set = self.counted_bit(set, c);
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
         self.s.flags |= flags::WAVE_OPS;
@@ -4600,10 +4600,11 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
-        match self.x.st.guards[b][i] {
-            None => Ok(None),
-            Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
-        }
+        let g = match self.x.st.guards[b][i] {
+            None => None,
+            Some(g) => Some(self.boolean(g, self.cur)?),
+        };
+        Ok(self.tail_guard(b, i, g))
     }
 
     // ---- results ----
@@ -5049,6 +5050,7 @@ impl<'a> Lower<'a> {
         let Some(g) = guard else {
             return (first, self.s.m.bool(true));
         };
+        let g = self.counted_bit(g, c);
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
         let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
