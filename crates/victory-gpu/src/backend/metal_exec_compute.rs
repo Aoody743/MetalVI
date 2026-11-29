@@ -190,6 +190,8 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
     let counter: Arc<OnceLock<Sendable<ClampCounter>>> = Arc::new(OnceLock::new());
     let for_encode = counter.clone();
     let for_report = counter;
+    // A clamped stage of the ray-tracing structure builder ran in part.
+    let builder = matches!(&*op, MetalOp::DispatchIndirect(c) if crate::pipeline::is_builder_name(&c.pso.name));
     let encoded = Sendable(op.clone());
     let encode = Box::new(move |e: &mut Encoding<'_>| -> victory_metal::Result<()> {
         let op = &encoded.0;
@@ -261,6 +263,9 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
                     static CLAMPED: AtomicU64 = AtomicU64::new(0);
                     let total = CLAMPED.fetch_add(u64::from(records), Ordering::Relaxed) + u64::from(records);
                     tracing::warn!(records, total, "Metal: indirect arguments clamped; not a correctness sample");
+                    if builder {
+                        crate::pipeline::builder_off("its indirect dispatch was clamped (VICTORY_METAL_INDIRECT_GROUPS)");
+                    }
                 }
             }
         })

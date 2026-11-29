@@ -2998,6 +2998,10 @@ mod mirrors_tests;
 mod msc_check_tests;
 
 #[cfg(test)]
+#[path = "metal_rt_builder_tests.rs"]
+mod rt_builder_tests;
+
+#[cfg(test)]
 #[path = "metal_archive_tests.rs"]
 mod archive_tests;
 

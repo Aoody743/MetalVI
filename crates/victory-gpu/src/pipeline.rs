@@ -373,10 +373,14 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// made" would be a dropped stage). One that cannot be made turns the
 /// builder off for the rest of the run.
 ///
-/// shortcut: and only with `VICTORY_BVH_BUILDER=1`, until a run has shown
+/// On Metal (`VICTORY_METAL=compute`) "a host pipeline" means a Metal
+/// pipeline too, and a builder dispatch the Metal path drops (no pipeline,
+/// no binding, memory by address not ready) is a dropped stage.
+///
+/// shortcut: and only with `VICTORY_RT_BUILDER=on` (the older
+/// `VICTORY_BVH_BUILDER=1` too; [`builder_switch`]), until a run has shown
 /// the whole builder and the host side of title memory by address
-/// (`memory.rs`) working on a card; nothing reads the structures before
-/// the programs that walk them translate.
+/// (`memory.rs`, `backend/metal_memory.rs`) working on a card.
 #[cfg(windows)]
 struct Builder {
     pipelines: Vec<Arc<make::Pending>>,
@@ -432,6 +436,9 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// A stage of the builder was dropped after all: none runs from here on.
 #[cfg(windows)]
 pub(crate) fn builder_off(why: &'static str) {
+    if !builder_asked() {
+        return;
+    }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
     if !b.off {
         b.off = true;
@@ -439,12 +446,80 @@ pub(crate) fn builder_off(why: &'static str) {
     }
 }
 
+/// `VICTORY_RT_BUILDER` (`rt`) and the older `VICTORY_BVH_BUILDER`
+/// (`legacy`): whether the structure builder is asked for. `on`/`1` asks,
+/// `off`/`0` does not (whatever the older switch says); unset (or empty)
+/// leaves it to `VICTORY_BVH_BUILDER=1`. Anything else does not ask
+/// (`Err` carries it, for a warning). Default: off.
+pub(crate) fn builder_switch(rt: Option<&str>, legacy: Option<&str>) -> Result<bool, String> {
+    match rt.map(str::trim) {
+        Some("on" | "1") => Ok(true),
+        Some("off" | "0") => Ok(false),
+        None | Some("") => Ok(legacy.is_some_and(|v| v.trim() == "1")),
+        Some(other) => Err(other.to_owned()),
+    }
+}
+
+/// Whether the structure builder is asked for ([`builder_switch`] of the
+/// environment), read once.
+pub(crate) fn builder_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let rt = std::env::var("VICTORY_RT_BUILDER").ok();
+        let legacy = std::env::var("VICTORY_BVH_BUILDER").ok();
+        match builder_switch(rt.as_deref(), legacy.as_deref()) {
+            Ok(on) => {
+                if on {
+                    tracing::warn!("VICTORY_RT_BUILDER=on: the title's ray-tracing structure builder may run (experimental)");
+                }
+                on
+            }
+            Err(value) => {
+                tracing::warn!(%value, "VICTORY_RT_BUILDER: not on or off; the ray-tracing structure builder stays off");
+                false
+            }
+        }
+    })
+}
+
+/// Whether the builder is asked for and has not been turned off: the
+/// title's rays may find structures (no pipelines made, unlike
+/// [`builder_runs`]).
+#[cfg(windows)]
+pub(crate) fn builder_on() -> bool {
+    builder_asked() && !BUILDER.lock().unwrap_or_else(|e| e.into_inner()).off
+}
+
+/// Builder dispatches recorded so far (logged at powers of two).
+#[cfg(windows)]
+static BUILDER_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A builder dispatch was recorded for the host (`what`: its pipeline).
+#[cfg(windows)]
+pub(crate) fn builder_dispatched(what: &str) {
+    let n = BUILDER_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(dispatches = n, frame = crate::frame::current(), pipeline = %what, "ray-tracing structure builder: dispatches recorded");
+    }
+}
+
+/// The host pipelines' names of the builder, once it runs (for logs that
+/// only have a name, e.g. the frame package's runs).
+#[cfg(windows)]
+static BUILDER_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether `name` is a host pipeline name of the running builder.
+#[cfg(windows)]
+pub(crate) fn is_builder_name(name: &str) -> bool {
+    let names = BUILDER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    !names.is_empty() && names.iter().any(|n| n == name)
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_asked() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,7 +529,8 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing = b.pipelines.iter().filter(|p| !make::now(p)).count();
+    let metal = crate::backend::metal::mode() == crate::backend::metal::Mode::Compute;
+    let missing = b.pipelines.iter().filter(|p| !make::now(p) || (metal && !make::metal_now(p))).count();
     if missing > 0 {
         b.off = true;
         tracing::warn!(
@@ -464,8 +540,11 @@ pub(crate) fn builder_runs() -> bool {
         );
         return false;
     }
+    *BUILDER_NAMES.lock().unwrap_or_else(|e| e.into_inner()) =
+        b.pipelines.iter().filter_map(|p| p.host().map(|h| h.name.clone())).collect();
     tracing::info!(
         pipelines = b.pipelines.len(),
+        metal,
         "the ray-tracing structure builder runs: all of its programs have host pipelines"
     );
     b.whole = true;
@@ -990,6 +1069,40 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rt_builder_switch_is_off_by_default_and_parses() {
+        use super::builder_switch as sw;
+        // Default off.
+        assert_eq!(sw(None, None), Ok(false));
+        assert_eq!(sw(Some(""), None), Ok(false));
+        // The new switch.
+        assert_eq!(sw(Some("on"), None), Ok(true));
+        assert_eq!(sw(Some(" 1 "), None), Ok(true));
+        assert_eq!(sw(Some("off"), None), Ok(false));
+        assert_eq!(sw(Some("0"), None), Ok(false));
+        // The older one, only while the new one is unset; off wins.
+        assert_eq!(sw(None, Some("1")), Ok(true));
+        assert_eq!(sw(Some(""), Some("1")), Ok(true));
+        assert_eq!(sw(None, Some("yes")), Ok(false));
+        assert_eq!(sw(Some("off"), Some("1")), Ok(false));
+        assert_eq!(sw(Some("on"), Some("0")), Ok(true));
+        // Anything else stays off, reported.
+        assert_eq!(sw(Some("true"), Some("1")), Err("true".to_owned()));
+        assert_eq!(sw(Some("ON"), None), Err("ON".to_owned()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hit_shading_follows_the_builder_unless_asked() {
+        use super::make::resolve_made;
+        assert!(!resolve_made(None, false));
+        assert!(resolve_made(None, true));
+        assert!(resolve_made(Some("1"), false));
+        assert!(!resolve_made(Some("0"), true));
+        assert!(resolve_made(Some("yes"), true));
+        assert!(!resolve_made(Some("yes"), false));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

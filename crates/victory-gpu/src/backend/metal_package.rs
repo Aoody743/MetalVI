@@ -948,7 +948,17 @@ pub(crate) fn run(m: &MetalBackend, ops: &[Arc<MetalOp>]) -> bool {
     if active.is_none() && COLLECT.load(std::sync::atomic::Ordering::Relaxed) {
         // The frame before the recorded one: its runs, to choose FROM_RUN by.
         let [dispatches, draws, other] = run_shape(ops);
-        tracing::warn!(run = index, ops = ops.len(), dispatches, draws, other, "frame package: frame n-1 run");
+        // The structure builder's dispatches (`VICTORY_RT_BUILDER=on`): a
+        // package that should hold them must start at or before this run.
+        let builder = ops
+            .iter()
+            .filter(|op| match &***op {
+                MetalOp::Dispatch(c) => crate::pipeline::is_builder_name(&c.pso.name),
+                MetalOp::DispatchIndirect(c) => crate::pipeline::is_builder_name(&c.pso.name),
+                _ => false,
+            })
+            .count();
+        tracing::warn!(run = index, ops = ops.len(), dispatches, draws, other, builder, "frame package: frame n-1 run");
     }
     let recorded = active.as_mut().is_some_and(Recorder::take_run);
     let (true, Some(rec)) = (recorded, active.as_mut()) else {

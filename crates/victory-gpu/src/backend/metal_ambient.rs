@@ -1,7 +1,7 @@
 //! A stand-in for the indirect light the title traces rays for, on the
 //! Metal path (Lead B of `depth-probe-scan-20261128`).
 //!
-//! With the ray-tracing structure builder off (`crate::pipeline::builder_runs`)
+//! With the ray-tracing structure builder off (`crate::pipeline::builder_on`)
 //! the title's rays find nothing, and its program that resolves the diffuse
 //! light of its screen probes (`CS_ScreenProbes_TemporalResolve_*`) leaves
 //! nothing indoors and, in blocks of tiles, what the probes' memory held.
@@ -64,7 +64,7 @@ fn set() -> Set {
 /// rays find nothing (the builder does not run).
 pub(crate) fn level() -> Option<f32> {
     match set() {
-        Set::Constant(level) if !crate::pipeline::builder_runs() => Some(level),
+        Set::Constant(level) if !crate::pipeline::builder_on() => Some(level),
         _ => None,
     }
 }
