@@ -177,7 +177,7 @@ Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the con
 | `VICTORY_PATCH_MASKED=none` | Keep the masked stores as they are (not recommended under Rosetta) |
 | `VICTORY_NO_HANG_WATCHDOG=1` | Turn off the game's hang watchdog |
 
-All ~190 switches: [docs/switches.md](docs/switches.md).
+All ~300 switches: [docs/switches.md](docs/switches.md).
 
 ### Metal title-memory budgets
 

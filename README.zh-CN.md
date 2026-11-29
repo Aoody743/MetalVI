@@ -180,7 +180,7 @@ VICTORY_METAL=compute VICTORY_NO_HANG_WATCHDOG=1 \
 | `VICTORY_PATCH_MASKED=none` | 保留原样的掩码存储（在 Rosetta 下不建议） |
 | `VICTORY_NO_HANG_WATCHDOG=1` | 关掉游戏自己的卡死看门狗 |
 
-全部约 190 个开关见 [docs/switches.md](docs/switches.md)。
+全部约 300 个开关见 [docs/switches.md](docs/switches.md)。
 
 ### 键盘操作
 | 按键 | 作用 |
