@@ -576,6 +576,12 @@ fn replay_package() {
             println!("timing: depth companion copies {} ({:.1} MB), stencil twin copies {} ({:.1} MB) over the replay",
                 COMPANION_COPIES.load(Relaxed), COMPANION_BYTES.load(Relaxed) as f64 / 1e6, TWIN_COPIES.load(Relaxed), TWIN_BYTES.load(Relaxed) as f64 / 1e6);
         }
+        {
+            use crate::backend::metal::pass_merge::{STATS, cap, recover_on};
+            let s: Vec<u64> = STATS.iter().map(|v| v.load(std::sync::atomic::Ordering::Relaxed)).collect();
+            println!("timing: pass merge runs {} draws {} clears {} cap halved {} grown {} cap now {} (recover {})",
+                s[0], s[1], s[2], s[6], s[7], cap(), if recover_on() { "on" } else { "off" });
+        }
         if timing == super::inspect::Timing::Buffers {
             println!("timing: GPU idle between command buffers of a step {:.3} ms", report.gpu_gap_ns as f64 / 1e6);
         }
