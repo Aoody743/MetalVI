@@ -1,5 +1,7 @@
 //! P1 of plan v3 (stage P): the independent binding layer for compute
-//! dispatches, behind `VICTORY_METAL_PREP=off|shadow|on` (default off).
+//! dispatches. On by default since 2026-11-29; off (the D3D12-era record
+//! step) while a frame package is recorded and in unit tests, which set
+//! their mode ([`set_mode`]), `shadow` included.
 //!
 //! What it owns, apart from the D3D12-era record step (`draw.rs`
 //! `metal_stage`: `sync_heap`, `refresh_slot`, `shadow::buffer_extent`):
@@ -49,7 +51,7 @@ mod tests;
 #[path = "metal_prep_draw.rs"]
 pub(crate) mod draws;
 
-/// What `VICTORY_METAL_PREP` asks for.
+/// Which binding path runs (see the module comment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Off = 0,
@@ -64,27 +66,13 @@ static EAGER: AtomicU8 = AtomicU8::new(UNSET);
 pub(crate) fn mode() -> Mode {
     let mut v = MODE.load(Relaxed);
     if v == UNSET {
-        let m = match std::env::var("VICTORY_METAL_PREP").as_deref() {
-            Ok("shadow") => Mode::Shadow,
-            Ok("on") => Mode::On,
-            Ok("off" | "0") => Mode::Off,
-            Ok(other) if !other.is_empty() => {
-                tracing::warn!(value = other, "VICTORY_METAL_PREP: unknown value, off");
-                Mode::Off
-            }
-            // Unset: on since 2026-11-29 (validated in game: shadow 5
-            // differences in 57,000 draws, same picture, no D3D12-era prep
-            // calls), except while a frame package is recorded (it snapshots
-            // the record step's heaps) and in unit tests (each sets its mode).
-            _ if cfg!(test) || crate::backend::metal::package::recording_requested() => Mode::Off,
-            _ => Mode::On,
-        };
+        // On since 2026-11-29 (validated in game: shadow 5 differences in
+        // 57,000 draws, same picture, no D3D12-era prep calls), except while
+        // a frame package is recorded (it snapshots the record step's heaps)
+        // and in unit tests (each sets its mode).
+        let m = if cfg!(test) || crate::backend::metal::package::recording_requested() { Mode::Off } else { Mode::On };
         if m != Mode::Off {
-            tracing::warn!(mode = ?m, "VICTORY_METAL_PREP: independent compute bindings (P1)");
-        }
-        if m == Mode::On && std::env::var_os("VICTORY_METAL_PACKAGE_FRAME").is_some() {
-            // The frame package (T3) snapshots the record step's heaps only.
-            tracing::warn!("VICTORY_METAL_PREP=on: a frame package does not record this layer's heaps; record with off or shadow");
+            tracing::warn!(mode = ?m, "Metal: independent compute bindings (P1)");
         }
         let _ = MODE.compare_exchange(UNSET, m as u8, Relaxed, Relaxed);
         v = MODE.load(Relaxed);

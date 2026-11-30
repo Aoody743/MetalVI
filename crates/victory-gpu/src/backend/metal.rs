@@ -2325,7 +2325,7 @@ impl MetalBackend {
         for h in self.heaps.lock().unwrap_or_else(|e| e.into_inner()).values() {
             h.texture_views(&mut out);
         }
-        // The independent binding layer's heaps (`VICTORY_METAL_PREP`, the default).
+        // The independent binding layer's heaps (`prep::mode`, on by default).
         prep::texture_views(&mut out);
         out
     }
@@ -3127,7 +3127,7 @@ pub(crate) mod pass_merge;
 #[path = "metal_completion.rs"]
 mod completion;
 
-/// Stage P1: the independent binding layer (`VICTORY_METAL_PREP`).
+/// Stage P1: the independent binding layer (`prep::mode`).
 #[path = "metal_prep.rs"]
 pub(crate) mod prep;
 

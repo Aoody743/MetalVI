@@ -428,7 +428,7 @@ fn target_snapshot() -> bool {
 }
 
 /// Draws go to Metal alone, with no D3D12 host recording (stage O, O1):
-/// by default (since 2026-11-29) when `VICTORY_METAL_PREP` is on and Metal
+/// by default (since 2026-11-29) when the prep mode is `on` and Metal
 /// draws are on; `VICTORY_METAL_HOST_DRAWS=1` keeps host recording. The
 /// independent binding layer builds them from the title's
 /// state; the host prepare (descriptor tables, host shadow copies of vertex
@@ -2484,7 +2484,7 @@ impl State {
         self.metal.push(crate::backend::metal_mirrors::attach(scope, op));
     }
 
-    /// A draw's Metal form by `VICTORY_METAL_PREP` (P3): `off` the record
+    /// A draw's Metal form by prep mode (P3): `off` the record
     /// step ([`State::metal_draw_old`]); `on` the independent binding layer
     /// (`backend::metal::prep::draws`), the record step only for what it
     /// does not support; `shadow` the record step's, with the layer's built
@@ -2554,7 +2554,7 @@ impl State {
         }
     }
 
-    /// The record step of a draw (D3D12 era, `VICTORY_METAL_PREP=off`): its
+    /// The record step of a draw (D3D12 era, prep mode `off`): its
     /// stages bound by [`State::metal_stage_of`], the rest from the title's
     /// state; the reason it cannot run if it cannot.
     #[cfg(windows)]
@@ -2910,7 +2910,7 @@ impl State {
         t
     }
 
-    /// A compute stage's Metal bindings by `VICTORY_METAL_PREP` (P1):
+    /// A compute stage's Metal bindings by prep mode (P1):
     /// `off` the record step above ([`State::metal_stage_of`]); `on` the
     /// independent binding layer (`backend::metal::prep`), the record step
     /// only for what it does not support; `shadow` the record step's, with
@@ -4473,7 +4473,7 @@ pub(crate) struct MetalStage {
 
 /// Tests of the P1 binding layer: a list's compute bindings recorded the
 /// way `State::metal_dispatch` records them (`prep`: through the
-/// `VICTORY_METAL_PREP` switch; else the record step alone), for a title
+/// prep mode; else the record step alone), for a title
 /// state of `heaps` and compute `roots`.
 #[cfg(all(windows, test))]
 #[allow(clippy::too_many_arguments)]
@@ -4515,7 +4515,7 @@ pub(crate) struct DrawTestState {
 }
 
 /// Tests of the P3 draw layer: a draw recorded the way `State::metal_draw`
-/// records it (`prep`: through the `VICTORY_METAL_PREP` switch; else the
+/// records it (`prep`: through the prep mode; else the
 /// record step alone), for pipeline `g` with host stages `stages`.
 #[cfg(all(windows, test))]
 pub(crate) fn metal_draw_for_test(

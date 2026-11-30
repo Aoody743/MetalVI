@@ -876,7 +876,7 @@ fn in_flight_budget_blocks_the_encoder_only() {
 }
 
 /// The `completed` hook sees every command buffer's GPU interval, on both
-/// queues (the frame split's GPU busy under `VICTORY_METAL_EXEC=1`).
+/// queues (the frame split's GPU busy on the execution timeline).
 #[test]
 #[ignore = "requires Metal"]
 fn completed_hook_sees_gpu_intervals() {

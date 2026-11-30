@@ -21,7 +21,7 @@
 //! translation turns the load into a view heap index
 //! (`emit/lower.rs` `heap_index`: `(word + 0x20) >> 5`). The GPU reads
 //! slot `index` of the Metal view heap the dispatch bound (`MetalCmd::heap`:
-//! the binding layer's own heap when `VICTORY_METAL_PREP=on`, else the
+//! the binding layer's own heap when the prep mode is `on`, else the
 //! record step's), an `IRDescriptorTableEntry` whose `gpu_va` is a no-copy
 //! wrapper of title memory ([`victory_metal::chunks`]: a chunk, a page, a
 //! span over title addresses or over a section's persistent view, or a

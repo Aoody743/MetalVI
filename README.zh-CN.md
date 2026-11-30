@@ -172,7 +172,6 @@ VICTORY_NO_HANG_WATCHDOG=1 \
 | 变量 | 作用 |
 | --- | --- |
 | `VICTORY_METAL=0` | 改走 D3D12 路径（D3DMetal），不用原生 Metal 后端。装了 victorymetal、能拿到 Metal 设备时，默认就是 Metal；`VICTORY_GPU_NULL`、`VICTORY_METAL_DRAW`、`VICTORY_METAL_PRESENT` 没设时跟着它走（各自 `=0` 可关） |
-| `VICTORY_METAL_PREP=off` / `shadow` | 旧准备路径 / 新路径和旧路径比对（默认 `on`） |
 | `VICTORY_METAL_ARCHIVE=1` | 把编译好的管线存进 Metal 二进制归档，下次直接用 |
 | `VICTORY_METAL_FUSE_MS=<毫秒>` | 命令缓冲超过这个时间就停止提交（安全） |
 | `VICTORY_DISPLAY_MODE=1920x1080` | 输出分辨率 |

@@ -1,5 +1,5 @@
 //! P3 of plan v3: draws through the independent binding layer, behind the
-//! same switch as compute (`VICTORY_METAL_PREP=off|shadow|on`).
+//! same switch as compute (the prep mode, `off|shadow|on`).
 //!
 //! [`build`] makes a draw's Metal form ([`MetalDraw`]) from a snapshot of
 //! the title's state ([`DrawInput`]: graphics root state, heaps, vertex and

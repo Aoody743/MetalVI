@@ -165,7 +165,6 @@ Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the con
 | Variable | Effect |
 | --- | --- |
 | `VICTORY_METAL=0` | Run on the D3D12 path (D3DMetal) instead of the native Metal backend. Metal is the default where victorymetal gives a Metal device; `VICTORY_GPU_NULL`, `VICTORY_METAL_DRAW` and `VICTORY_METAL_PRESENT` follow it unless set (`=0` turns each off) |
-| `VICTORY_METAL_PREP=off` / `shadow` | Old preparation path / compare the new one with it (`on` by default) |
 | `VICTORY_METAL_ARCHIVE=1` | Keep compiled pipelines in a Metal binary archive between runs |
 | `VICTORY_METAL_FUSE_MS=<ms>` | Stop GPU submission when a command buffer takes longer (safety) |
 | `VICTORY_METAL_AUTO_BUDGET=1` | Opt in to device-aware caps for title-memory wrappers |

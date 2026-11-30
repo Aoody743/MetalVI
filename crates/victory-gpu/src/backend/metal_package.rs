@@ -847,7 +847,7 @@ impl FromRun {
 }
 
 /// Whether a frame package recording is asked for (frame or seconds set):
-/// it needs the record step (`VICTORY_METAL_PREP` off) and the synchronous
+/// it needs the record step (prep mode `off`) and the synchronous
 /// path (not the execution timeline), which become the defaults then.
 pub(crate) fn recording_requested() -> bool {
     ["VICTORY_METAL_PACKAGE_FRAME", "VICTORY_METAL_PACKAGE_SECONDS"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
