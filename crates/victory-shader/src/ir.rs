@@ -127,16 +127,12 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
-    let mut list = gfx10::decode(code)?;
+    let (mut list, flows) = gfx10::decode_flows(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
-    let mut flows = Vec::with_capacity(list.len());
     let mut leaders = vec![0];
-    for (i, inst) in list.iter().enumerate() {
-        let flow = gfx10::control(inst, code.len(), |at| {
-            list[..list.partition_point(|i| i.offset < at)].last()
-        })?;
+    for (i, &flow) in flows.iter().enumerate() {
         if let Flow::Jump(t) | Flow::Branch(t) = flow {
             leaders.push(t);
         }
@@ -145,7 +141,6 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         {
             leaders.push(next.offset);
         }
-        flows.push(flow);
     }
     leaders.sort_unstable();
     leaders.dedup();
@@ -1642,6 +1637,60 @@ mod tests {
             let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let _ = build(&code, wave64, 256);
         }
+    }
+
+    /// A branch that enters a far jump after its `s_getpc_b64` reaches the `s_setpc_b64` with
+    /// other register values, so the folded target holds for one path only (#528, was #491).
+    /// Ported from BareMetalVI/BareMetalVI@a454324a (PR #582, GPL-3.0).
+    #[test]
+    fn far_jumps_entered_mid_sequence_stay_indirect() {
+        const SETPC: usize = 20;
+        let far_jump = |entry: u32| {
+            vec![
+                0xBF84_0000 | entry, // s_cbranch_scc0 -> 4 + 4 * entry
+                0xBE88_1F00, // 4: s_getpc_b64 s[8:9]
+                0x8008_FF08,
+                24, // 8: s_add_u32 s8, s8, 24 -> 8 + 24 = 32
+                0x8209_8009, // 16: s_addc_u32 s9, s9, 0
+                0xBE80_2008, // 20: s_setpc_b64 s[8:9]
+                0xFFFF_FFFF, // not code
+                0xFFFF_FFFF,
+                S_ENDPGM, // 32: the folded target
+            ]
+        };
+        let exit_at = |p: &Program, offset: usize| {
+            let b = p.blocks.iter().rposition(|b| b.offset <= offset).unwrap();
+            p.blocks[b].exit
+        };
+
+        // Into the s_add_u32, the s_addc_u32 and the s_setpc_b64.
+        for entry in [1, 3, 4] {
+            let p = build_words(&far_jump(entry), false);
+            assert_eq!(exit_at(&p, SETPC), Exit::Indirect, "entry {entry}");
+            assert!(
+                p.blocks.iter().all(|b| b.offset != 32),
+                "decoded the folded target for entry {entry}"
+            );
+        }
+        // A branch only the folded target reaches, back into the s_setpc_b64.
+        let mut back = far_jump(0);
+        back[0] = 0xBF80_0000; // s_nop 0
+        back[8] = 0xBF84_FFFC; // 32: s_cbranch_scc0 -> 36 - 16 = 20
+        back.push(S_ENDPGM);
+        let p = build_words(&back, false);
+        assert_eq!(exit_at(&p, SETPC), Exit::Indirect);
+        assert_eq!(p.blocks.len(), 1);
+
+        // A branch to the s_getpc_b64 runs the whole sequence: still folded.
+        let mut to_getpc = back;
+        to_getpc[8] = 0xBF84_FFF8; // 32: s_cbranch_scc0 -> 36 - 32 = 4
+        let p = build_words(&to_getpc, false);
+        let target = p
+            .blocks
+            .iter()
+            .position(|b| b.offset == 32)
+            .expect("folded target");
+        assert_eq!(exit_at(&p, SETPC), Exit::Jump(target));
     }
 
     fn input(p: &Program, reg: Reg) -> Value {
