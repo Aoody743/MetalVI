@@ -792,9 +792,14 @@ const FORMAT_TABLE: &[(i32, Option<MtlPixelFormat>, FormatProps, &str)] = &[
 
     // --- Packed 16-bit color ------------------------------------------------
     (dxgi_format::B5G6R5_UNORM, Some(MtlPixelFormat::B5G6R5Unorm), FormatProps::uncompressed(2), ""),
-    (dxgi_format::B5G5R5A1_UNORM, Some(MtlPixelFormat::A1BGR5Unorm), FormatProps::uncompressed(2), ""),
+    // Measured on M1 (`metal_packed16_tests`): A1BGR5Unorm holds alpha in
+    // bit 0 and red in bits 11-15, BGR5A1Unorm blue in bits 0-4 and alpha in
+    // bit 15 as D3D's B5G5R5A1 does. ABGR4Unorm holds alpha in bits 0-3 and
+    // red in 12-15, D3D's B4G4R4A4 blue in 0-3 and alpha in 12-15: views of
+    // it read through a swizzle (`metal_texture::make_texture_entry`).
+    (dxgi_format::B5G5R5A1_UNORM, Some(MtlPixelFormat::BGR5A1Unorm), FormatProps::uncompressed(2), ""),
     (dxgi_format::B4G4R4A4_UNORM, Some(MtlPixelFormat::ABGR4Unorm), FormatProps::uncompressed(2),
-     "channel order reinterpreted as ABGR4Unorm; see open questions"),
+     "channel order differs from ABGR4Unorm: views swizzle (metal_texture::abgr4_as_b4g4r4a4)"),
 
     // --- BGRA 32-bit ---------------------------------------------------------
     (dxgi_format::B8G8R8A8_UNORM, Some(MtlPixelFormat::BGRA8Unorm), FormatProps::uncompressed(4), ""),
