@@ -35,8 +35,6 @@
 //! effects guarded, its loops bounded by [`super::LOOP_LIMIT`]). The builder's programs read
 //! other lanes only from lower ones (scans) or under the saved EXEC (reductions); the
 //! counted lanes are always the lowest of the group.
-//!
-//! `VICTORY_TAIL_LANES=0`: no [`Counted::Keep`]; those programs have no tail, as before.
 
 use super::*;
 
@@ -49,22 +47,6 @@ pub(crate) enum Counted {
     Leave,
     /// The lanes past the count run on as lanes outside EXEC (see the module).
     Keep,
-}
-
-/// Whether programs whose lanes cannot leave keep them as lanes outside EXEC
-/// (`VICTORY_TAIL_LANES`, on unless `0`).
-pub(crate) fn tail_lanes_on() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_TAIL_LANES.get() {
-        return on;
-    }
-    std::env::var_os("VICTORY_TAIL_LANES").is_none_or(|v| v != "0")
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A test's choice for [`tail_lanes_on`], for its thread only.
-    pub(crate) static TEST_TAIL_LANES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the title dispatches the program by a count of threads whose last group may be
@@ -89,8 +71,7 @@ pub(crate) fn counted_mode(counted: bool, half_waves: bool, barrier: bool) -> Co
     match (counted, half_waves || barrier) {
         (false, _) => Counted::No,
         (true, false) => Counted::Leave,
-        (true, true) if tail_lanes_on() => Counted::Keep,
-        (true, true) => Counted::No,
+        (true, true) => Counted::Keep,
     }
 }
 

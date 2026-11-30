@@ -91,15 +91,10 @@ fn the_counted_program_decodes_as_written() {
 #[test]
 fn only_programs_whose_lanes_cannot_leave_keep_them() {
     use lower::Counted;
-    let was = lower::tail_lanes::TEST_TAIL_LANES.replace(None);
     assert_eq!(lower::tail_lanes::counted_mode(false, true, true), Counted::No);
     assert_eq!(lower::tail_lanes::counted_mode(true, false, false), Counted::Leave);
     assert_eq!(lower::tail_lanes::counted_mode(true, true, false), Counted::Keep);
     assert_eq!(lower::tail_lanes::counted_mode(true, false, true), Counted::Keep);
-    lower::tail_lanes::TEST_TAIL_LANES.set(Some(false));
-    assert_eq!(lower::tail_lanes::counted_mode(true, true, false), Counted::No);
-    assert_eq!(lower::tail_lanes::counted_mode(true, false, false), Counted::Leave);
-    lower::tail_lanes::TEST_TAIL_LANES.set(was);
 }
 
 /// A wave64 program of the builder's kind on 32-lane host waves: before `tail_lanes` it had
@@ -112,15 +107,10 @@ fn a_wave64_counted_program_on_32_lane_waves_asks_for_the_count() {
         s.user_data.iter().find(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X)).map(|u| (u.slot, u.dword))
     };
     let host = lower::TEST_HOST_WAVE.replace(Some(32));
-    let tail = lower::tail_lanes::TEST_TAIL_LANES.replace(Some(true));
     let kept = super::translate_native(&native);
-    lower::tail_lanes::TEST_TAIL_LANES.set(Some(false));
-    let before = super::translate_native(&native);
-    lower::tail_lanes::TEST_TAIL_LANES.set(tail);
     lower::TEST_HOST_WAVE.set(host);
     let kept = kept.expect("translate with the lanes kept");
     assert_eq!(count(&kept), Some((0, 64)));
-    assert_eq!(count(&before.expect("translate as before")), None);
     #[cfg(windows)]
     if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
         let mut copy = kept.dxil.clone();
