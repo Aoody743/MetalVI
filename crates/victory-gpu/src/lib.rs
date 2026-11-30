@@ -59,6 +59,7 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
+mod state;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]

@@ -24,33 +24,9 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
-/// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
-pub(crate) enum Root {
-    #[default]
-    None,
-    /// A descriptor table's first descriptor (an address in a heap).
-    Table(u64),
-    Constants(Vec<u32>),
-    /// A root view's GPU address.
-    View(u64),
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct VertexView {
-    pub(crate) address: u64,
-    pub(crate) size: u32,
-    pub(crate) stride: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct IndexView {
-    pub(crate) address: u64,
-    pub(crate) size: u32,
-    pub(crate) format: u32,
-}
+// Portable by-value records live in [`crate::state`]; re-exported here so the
+// existing `crate::draw::{Root, VertexView, IndexView}` paths keep working.
+pub(crate) use crate::state::{IndexView, Root, VertexView};
 
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
