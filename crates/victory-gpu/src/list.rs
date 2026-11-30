@@ -143,28 +143,19 @@ struct Part {
     metal_end: usize,
 }
 
-/// Whether a list's Metal ops run with the part of the list they were
-/// recorded in, behind that part's waits only. `VICTORY_METAL_PART_OPS=0`:
-/// a submission's Metal ops all run with its last part, after every one of
-/// its waits, as before. That moved work recorded before a wait behind it:
-/// `dispatch A, wait for X, dispatch B` ran as `wait for X, A, B`, so a
-/// queue whose A (or what A releases) writes X waited for itself, and the
-/// bottom-of-pipe writes of the parts before ran before their ops had.
-/// (With draws recorded for Metal alone the host list of a part stays
-/// untouched, so a wait after Metal work also joined the waits before the
-/// whole list.)
-#[cfg(windows)]
-pub(crate) fn part_ops() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_METAL_PART_OPS").is_none_or(|v| v != "0"))
-}
-
 /// [`cut`]'s choice: a wait joins the waits before the current part (cuts
 /// nothing) when the part has no work yet, on the host list nor for Metal
 /// (`metal_len` ops recorded, `mark` of them before the part).
+///
+/// A list's Metal ops run with the part of the list they were recorded in,
+/// behind that part's waits only (always, since 27eda7b). Running them all
+/// with the last part, after every wait, moved work recorded before a wait
+/// behind it: `dispatch A, wait for X, dispatch B` ran as `wait for X, A, B`,
+/// so a queue whose A (or what A releases) writes X waited for itself, and
+/// the bottom-of-pipe writes of the parts before ran before their ops had.
 #[cfg(any(windows, test))]
-fn wait_joins_gate(host_untouched: bool, metal_len: usize, mark: usize, part_ops: bool) -> bool {
-    host_untouched && (!part_ops || metal_len == mark)
+fn wait_joins_gate(host_untouched: bool, metal_len: usize, mark: usize) -> bool {
+    host_untouched && metal_len == mark
 }
 
 /// A list's ops `all` cut at its parts' `ends` (each where a part's ops
@@ -395,7 +386,7 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     let metal_len = list.state.lock().unwrap_or_else(|e| e.into_inner()).metal.len();
-    if wait_joins_gate(current.untouched(), metal_len, list.metal_mark, part_ops()) {
+    if wait_joins_gate(current.untouched(), metal_len, list.metal_mark) {
         list.gate.push(wait);
         return;
     }
@@ -557,21 +548,6 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _, _)| !taken.is_empty());
-    if !part_ops() && parts.len() > 1 {
-        // As before: every op with the last part, after every wait.
-        let mut all = crate::queue::MetalOps::default();
-        for (_, _, _, ops) in &mut parts {
-            all.commands.append(&mut ops.commands);
-            for t in ops.textures.drain(..) {
-                if !all.textures.iter().any(|seen| std::sync::Arc::ptr_eq(seen, &t)) {
-                    all.textures.push(t);
-                }
-            }
-        }
-        if let Some(last) = parts.last_mut() {
-            last.3 = all;
-        }
-    }
     parts
 }
 
@@ -2628,12 +2604,11 @@ mod tests {
     /// the waits before the part; switched off, only the host list counts.
     #[test]
     fn a_wait_after_metal_work_cuts_the_list() {
-        assert!(!wait_joins_gate(true, 3, 0, true), "Metal work before the wait: cut");
-        assert!(!wait_joins_gate(true, 5, 3, true), "Metal work since the last cut: cut");
-        assert!(wait_joins_gate(true, 3, 3, true), "nothing since the last cut: joins");
-        assert!(wait_joins_gate(true, 0, 0, true), "nothing at all: joins");
-        assert!(!wait_joins_gate(false, 0, 0, true), "host work: cut");
-        assert!(wait_joins_gate(true, 3, 0, false), "VICTORY_METAL_PART_OPS=0: as before");
+        assert!(!wait_joins_gate(true, 3, 0), "Metal work before the wait: cut");
+        assert!(!wait_joins_gate(true, 5, 3), "Metal work since the last cut: cut");
+        assert!(wait_joins_gate(true, 3, 3), "nothing since the last cut: joins");
+        assert!(wait_joins_gate(true, 0, 0), "nothing at all: joins");
+        assert!(!wait_joins_gate(false, 0, 0), "host work: cut");
     }
 
     #[test]
