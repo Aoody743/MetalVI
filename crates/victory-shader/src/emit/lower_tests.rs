@@ -622,6 +622,26 @@ fn mov_and_class_modifiers_move_the_sign_bit() {
 }
 
 #[test]
+fn a_signed_scalar_add_keeps_its_overflow_flag() {
+    // SOP2 s_add_i32 / s_sub_i32, then a branch on SCC. The flag used to be
+    // "the carry of a scalar operation" and the branch refused the program.
+    let sop2 = |op: u32, dst: u32, s0: u32, s1: u32| {
+        0x8000_0000 | op << 23 | dst << 16 | s1 << 8 | s0
+    };
+    let run = |op: u32| {
+        let words = [
+            sop2(op, 2, 128, 129),
+            0xBF85_0001,
+            0xBF80_0000,
+            S_ENDPGM,
+        ];
+        lowers(&words, 0x8000)
+    };
+    run(2).expect("s_add_i32");
+    run(3).expect("s_sub_i32");
+}
+
+#[test]
 fn a_clamped_unsigned_add_saturates() {
     // VOP3 v_add_nc_u32 v1, 1, 1 with the clamp bit. Opcode is the VOP2
     // opcode plus 0x100.
