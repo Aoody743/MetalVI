@@ -24,6 +24,10 @@ extern "system" fn create_device(
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
+    // What the GPU side's watch for frames that stop coming prints every
+    // thread's stack with (`VICTORY_HANG_WATCH`).
+    #[cfg(windows)]
+    victory_gpu::on_stall(victory_loader::dump_stacks);
     device::create(adapter, parameters, iid, out)
 }
 
