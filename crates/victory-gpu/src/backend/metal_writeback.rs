@@ -61,76 +61,8 @@ fn writeback_enabled() -> bool {
     *ENABLED.get_or_init(|| enabled(std::env::var_os("VICTORY_TEXTURE_BACK").as_deref()))
 }
 
-/// Whether [`MetalBackend::writeback_all`] encodes every texture into one
-/// blit and one compute encoder, through one private staging buffer it does
-/// not fill first. On by default since 2026-11-29 (`VICTORY_METAL_WRITEBACK_FAST=0`:
-/// each texture gets a shared staging buffer filled with zeros on the CPU and
-/// an encoder pair of its own; LAT-1 measured 8.4 ms (p50) of encoder thread
-/// time a writeback, 45 textures, about 28 writebacks a 3D frame). M3 A/B:
-/// 591 and 582 ms a frame against 787 and 781 (-25%), writeback encode
-/// 1.8 ms instead of 8.2 ms.
-fn fast() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_METAL_WRITEBACK_FAST").is_none_or(|v| v != "0"))
-}
-
 pub(crate) fn wants_writeback(desc: &ResourceDesc) -> bool {
     writeback_enabled() && writeback_layout(desc).is_some()
-}
-
-/// A resource kept alive by the submission, with the unique (slice, mip)
-/// pairs whose UAVs the submission may have written.
-pub(crate) struct WritebackResource<'a> {
-    pub(crate) texture: &'a MetalTexture,
-    pub(crate) va: u64,
-    pub(crate) subresources: &'a [(u32, u32)],
-}
-
-impl MetalBackend {
-    /// Encodes a writeback after the producing encoders have ended. `Ok(false)`
-    /// means disabled, outside the whitelist, or there is nothing to copy.
-    /// On error, discard the command buffer instead of signalling completion.
-    ///
-    /// # Safety
-    /// The caller must hold the resource and exclude overlapping CPU access,
-    /// frees, remaps and residency invalidation through command completion.
-    /// `va` must still be the writable backing of `texture`. The mapping
-    /// protocol must keep cached no-copy windows current and allow creation
-    /// of a window without wrapping pages from a stale resident buffer.
-    pub(crate) unsafe fn writeback(
-        &self,
-        cb: &CommandBuffer,
-        resource: &WritebackResource<'_>,
-    ) -> Result<bool> {
-        let tex = resource.texture;
-        if resource.subresources.is_empty() || !writeback_enabled() {
-            return Ok(false);
-        }
-        let Some((console, pixel, bytes)) = writeback_layout(&tex.desc) else {
-            return Ok(false);
-        };
-        if tex.pixel != pixel {
-            return Err(Error("Metal writeback: incompatible texture format".into()));
-        }
-        let layout = &console.planes[0].layout;
-        let plan = Plan::new(layout, tex.slices, tex.mips, resource.subresources)?;
-        let (dst, offset) = self
-            .chunks()
-            .window_buffer(resource.va, layout.size)
-            .ok_or_else(|| Error("Metal writeback: no title memory window".into()))?;
-
-        // The backend is a process singleton, with one Metal device.
-        static TILER: OnceLock<Result<Tiler>> = OnceLock::new();
-        let tiler = TILER
-            .get_or_init(|| Tiler::new(&self.device))
-            .as_ref()
-            .map_err(|e| Error(e.0.clone()))?;
-        tiler.encode(&self.device, cb, &tex.texture, &dst, offset, &plan, bytes)?;
-        // The command buffer writes the texture's title memory when it runs
-        // (P5 judge, live for a few frames; nothing unless it is on).
-        super::metal_texown::note(super::metal_texown::Kind::GpuWriteBack, resource.va as usize, layout.size as usize);
-        Ok(true)
-    }
 }
 
 // F25's tile kernel, restricted to the 4- and 8-byte ocean formats.
@@ -240,6 +172,7 @@ impl Tiler {
         })
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn encode(
         &self,
@@ -420,22 +353,7 @@ impl MetalBackend {
             .filter(|(_, t)| t.desc.flags & UNORDERED != 0 && wants_writeback(&t.desc))
             .collect();
         let n = candidates.len();
-        if fast() {
-            self.writeback_batch(cb, &candidates)?;
-        } else {
-            for (key, tex) in candidates {
-                let (memory, _) = crate::resource::texture_memory(key as crate::object::This)
-                    .ok_or_else(|| Error(format!("Metal writeback: missing backing for {key:#x}")))?;
-                let subresources = all_subresources(&tex);
-                let resource = WritebackResource { texture: &tex, va: memory as u64, subresources: &subresources };
-                // SAFETY: the texture is held (Arc) through the submission, which
-                // is waited for before the title's fences are signalled; remaps
-                // keep wrappers showing their old pages (re-wrapping is off).
-                if !unsafe { self.writeback(cb, &resource) }? {
-                    return Err(Error(format!("Metal writeback: requested texture {key:#x} was not encoded")));
-                }
-            }
-        }
+        self.writeback_batch(cb, &candidates)?;
         let us = started.elapsed().as_micros() as u64;
         let mut e = ENCODED.lock().unwrap_or_else(|e| e.into_inner());
         e.0 += 1;
@@ -447,14 +365,13 @@ impl MetalBackend {
                 textures = n,
                 encode_us = us,
                 mean_us = e.1 / e.0,
-                fast = fast(),
                 "Metal: writeback encoded"
             );
         }
         Ok(n)
     }
 
-    /// [`Self::writeback_all`]'s fast form: every texture's checks first,
+    /// [`Self::writeback_all`]'s encoding: every texture's checks first,
     /// then one batch ([`Tiler::encode_batch`], private staging).
     fn writeback_batch(&self, cb: &CommandBuffer, candidates: &[(usize, std::sync::Arc<MetalTexture>)]) -> Result<()> {
         struct Ready {
@@ -681,7 +598,7 @@ FILL(fill_u, uint)
         round_trip(true);
     }
 
-    /// `VICTORY_METAL_WRITEBACK_FAST`: every format and swizzle (8 textures,
+    /// The batch writeback: every format and swizzle (8 textures,
     /// 3 subresources each) in one batch, one command buffer, through one
     /// private staging buffer nobody filled: title memory matches the CPU
     /// tiling byte for byte, guard bytes around each destination included.
