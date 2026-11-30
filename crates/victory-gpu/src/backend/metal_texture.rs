@@ -503,13 +503,8 @@ impl MetalBackend {
     /// R9G9B9E5 textures placed at their addresses; read as zeros, all
     /// light on geometry near the camera at night was exactly 0 (frame
     /// 1115, `NEARLIGHT-C`). The D3D12 path copies on the host instead
-    /// (`crate::texture::alias`). `VICTORY_METAL_ALIAS_VIEW=0`: none, as
-    /// before.
+    /// (`crate::texture::alias`).
     fn alias_texture(&self, r: This, d: &ResourceDesc) -> Option<MetalTexture> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_METAL_ALIAS_VIEW").is_none_or(|v| v != "0")) {
-            return None;
-        }
         let source = crate::resource::alias_of(r)?;
         let pixel = pixel_format(d.format)?;
         // The writer's own Metal texture (it is no alias itself: it is not

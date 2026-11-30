@@ -27,9 +27,9 @@
 //!   the texture (all levels and slices) is set to the given bytes
 //!   (`ffffffff`: an R32 texel of all ones). Off by default.
 //! - `VICTORY_FRAMEPKG_ALIAS=<view>:<source>,..`: texture `<view>` is made
-//!   a view, in its own format, of texture `<source>` (what the game's
-//!   `VICTORY_METAL_ALIAS_VIEW` does for a texture placed over a
-//!   shader-written one; the package does not record which those are),
+//!   a view, in its own format, of texture `<source>` (what the game does
+//!   for a texture placed over a shader-written one, `alias_texture`; the
+//!   package does not record which those are),
 //!   and the package's contents of `<view>` are not uploaded.
 //! - `VICTORY_FRAMEPKG_REPEAT=<pipeline name part>:<n>`: every op whose
 //!   pipeline name contains the part runs on its own, and then `n` times
