@@ -883,6 +883,19 @@ impl State {
         }
     }
 
+    /// Replay the list's stage-A records back into the portable shadow
+    /// (REPORT §3.9). Coupled host resources (`targets`/`depth`/`depth_state`)
+    /// resolve on the host side, not here. When the area overflowed the mirror
+    /// is partial, so it is skipped rather than overwriting the live shadow.
+    pub(crate) fn decode_records(&mut self, area: &crate::record::RecordArea) {
+        if area.overflowed() {
+            return;
+        }
+        for (tag, payload) in area.records() {
+            let _ = crate::record::decode_into(&mut self.pure, tag, payload);
+        }
+    }
+
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {

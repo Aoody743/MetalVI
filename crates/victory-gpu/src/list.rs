@@ -203,6 +203,20 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     }
 }
 
+/// Append one stage-A setting-method record to this list's record area. The
+/// recording thread owns the put cursor, so there is no lock (REPORT §3.3).
+/// A record that outgrew the stack builder is dropped here, matching the
+/// area's overflow rule.
+#[cfg(windows)]
+fn record(this: This, tag: u16, w: &crate::record::Writer) {
+    if w.is_full() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.records.push(tag, w.as_slice());
+}
+
 /// The title ordered what comes next after what came before (a barrier, a
 /// copy, a wait, a bottom-of-pipe write, a reset): the next Metal dispatch
 /// does not overlap the ones before it.
@@ -743,8 +757,19 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     count_slot(9);
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
-        host.close();
+    {
+        if let Some(host) = host_list(this) {
+            host.close();
+        }
+        // Replay the stage-A records back into the portable shadow before the
+        // list submits (REPORT §3.9). Coupled host resources are not resolved
+        // here; a partial mirror after overflow is skipped by the decoder.
+        // SAFETY: the title passes one of our lists; Close runs after recording.
+        let list = unsafe { &*this.cast::<List>() };
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .decode_records(&list.records);
     }
     S_OK
 }
@@ -1769,7 +1794,12 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     count_slot(25);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    {
+        let mut w = crate::record::Writer::new();
+        w.u64(pipeline as u64);
+        record(this, crate::record::tag::SET_PIPELINE, &w);
+        with_state(this, |_, state| state.set_pipeline(pipeline));
+    }
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -1829,8 +1859,9 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_state};
+    use super::{This, record, with_state};
     use crate::draw::{IndexView, Rect, VertexView, Viewport};
+    use crate::record::{tag, Writer};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
@@ -1845,6 +1876,9 @@ mod state {
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
         super::count_slot(20);
+        let mut w = Writer::new();
+        w.u32(topology);
+        record(this, tag::TOPOLOGY, &w);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -1859,6 +1893,12 @@ mod state {
             .iter()
             .map(crate::draw::viewport_from_windows)
             .collect();
+        let mut w = Writer::new();
+        w.u32(ports.len() as u32);
+        for v in &ports {
+            w.viewport(v);
+        }
+        record(this, tag::VIEWPORTS, &w);
         with_state(this, |list, s| s.set_viewports(list, &ports));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
@@ -1867,33 +1907,68 @@ mod state {
             .iter()
             .map(crate::draw::rect_from_windows)
             .collect();
+        let mut w = Writer::new();
+        w.u32(owned.len() as u32);
+        for r in &owned {
+            w.rect(r);
+        }
+        record(this, tag::SCISSORS, &w);
         with_state(this, |list, s| s.set_scissors(list, &owned));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         super::count_slot(23);
-        with_state(this, |list, s| {
-            // SAFETY: the title passes four floats or null.
-            s.set_blend_factor(list, unsafe { factor.as_ref() })
-        });
+        // SAFETY: the title passes four floats or null.
+        let factor = unsafe { factor.as_ref() };
+        let mut w = Writer::new();
+        w.u32(factor.is_some() as u32);
+        if let Some(f) = factor {
+            for v in f {
+                w.f32(*v);
+            }
+        }
+        record(this, tag::BLEND_FACTOR, &w);
+        with_state(this, |list, s| s.set_blend_factor(list, factor));
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
         super::count_slot(24);
+        let mut w = Writer::new();
+        w.u32(reference);
+        record(this, tag::STENCIL_REF, &w);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         super::count_slot(68);
+        let mut w = Writer::new();
+        w.f32(min);
+        w.f32(max);
+        record(this, tag::DEPTH_BOUNDS, &w);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         super::count_slot(32);
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        let owned: Vec<This> = items(heaps, count).to_vec();
+        let mut w = Writer::new();
+        w.u32(owned.len() as u32);
+        for &h in &owned {
+            w.u64(h as u64);
+        }
+        record(this, tag::HEAPS, &w);
+        with_state(this, |_, s| s.set_heaps(&owned));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         super::count_slot(35);
+        let mut w = Writer::new();
+        w.u32(slot);
+        w.u64(handle);
+        record(this, tag::COMPUTE_TABLE, &w);
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         super::count_slot(36);
+        let mut w = Writer::new();
+        w.u32(slot);
+        w.u64(handle);
+        record(this, tag::GRAPHICS_TABLE, &w);
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
@@ -1929,9 +2004,14 @@ mod state {
         offset: u32,
     ) {
         super::count_slot(40);
-        with_state(this, |_, s| {
-            s.set_constants(false, slot, items(values, count), offset)
-        });
+        let words = items(values, count);
+        let mut w = Writer::new();
+        w.u32(slot);
+        w.u32(offset);
+        w.u32(words.len() as u32);
+        w.words(words);
+        record(this, tag::GRAPHICS_CONSTANTS, &w);
+        with_state(this, |_, s| s.set_constants(false, slot, words, offset));
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
@@ -1943,12 +2023,23 @@ mod state {
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         // Registered at slots 42/44/46 (CBV/SRV/UAV); bucket under 42.
         super::count_slot(42);
+        let mut w = Writer::new();
+        w.u32(slot);
+        w.u64(address);
+        record(this, tag::GRAPHICS_VIEW, &w);
         with_state(this, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         super::count_slot(47);
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        let view = unsafe { view.as_ref() };
+        let mut w = Writer::new();
+        w.u32(view.is_some() as u32);
+        if let Some(v) = view {
+            w.index(v);
+        }
+        record(this, tag::INDEX_BUFFER, &w);
+        with_state(this, |_, s| s.set_index_buffer(view));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -1957,11 +2048,25 @@ mod state {
         views: *const VertexView,
     ) {
         super::count_slot(48);
+        let clear = views.is_null();
+        let owned: Vec<VertexView> = if clear {
+            Vec::new()
+        } else {
+            items(views, count).to_vec()
+        };
+        let mut w = Writer::new();
+        w.u32(clear as u32);
+        w.u32(start);
+        w.u32(owned.len() as u32);
+        for v in &owned {
+            w.vertex(v);
+        }
+        record(this, tag::VERTEX_BUFFERS, &w);
         with_state(this, |_, s| {
-            if views.is_null() {
+            if clear {
                 s.clear_vertex_buffers(start, count);
             } else {
-                s.set_vertex_buffers(start, items(views, count));
+                s.set_vertex_buffers(start, &owned);
             }
         });
     }
@@ -1984,6 +2089,13 @@ mod state {
         super::count_slot(50);
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        let mut w = Writer::new();
+        w.u32(handles.len() as u32);
+        w.u64(depth);
+        for &h in &handles {
+            w.u64(h);
+        }
+        record(this, tag::TARGETS, &w);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
