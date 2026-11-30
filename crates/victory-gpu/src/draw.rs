@@ -26,7 +26,7 @@ use crate::pipeline::host::HostPipeline;
 
 // Portable by-value records live in [`crate::state`]; re-exported here so the
 // existing `crate::draw::{Root, VertexView, IndexView}` paths keep working.
-pub(crate) use crate::state::{IndexView, Root, VertexView};
+pub(crate) use crate::state::{alone_binding_key, IndexView, Root, VertexView};
 
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
@@ -180,21 +180,6 @@ pub(crate) static DRAW_ORDERINGS: [std::sync::atomic::AtomicU64; 2] = [const { s
 #[cfg(windows)]
 pub(crate) static ALONE_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// The key of a draw's binding for [`State::metal_alone_textures`]: its
-/// pipeline, kind and every descriptor table root (slot and handle); the
-/// tables' handles are absolute, so the heaps need no part of their own.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn alone_binding_key(pipeline: usize, compute: bool, roots: &[Root]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
-    (pipeline, compute).hash(&mut h);
-    for (slot, root) in roots.iter().enumerate() {
-        if let Root::Table(table) = root {
-            (slot, *table).hash(&mut h);
-        }
-    }
-    h.finish()
-}
 
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
