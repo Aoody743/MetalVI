@@ -693,18 +693,6 @@ impl Prep {
 
 /// The title wrote descriptor `index` of shader-visible heap `heap`
 /// (`metal::note_slot_dirty`, on the writing thread).
-/// The texture view ids this layer's heaps hold now
-/// (`metal_texture::recheck`).
-pub(crate) fn texture_views(out: &mut std::collections::HashSet<u64>) {
-    let g = PREP.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(p) = g.as_ref() else { return };
-    for h in p.heaps.values() {
-        if let Some(gpu) = h.gpu.as_ref() {
-            gpu.texture_views(out);
-        }
-    }
-}
-
 pub(crate) fn written(heap: usize, index: u32, handle: u64) {
     if mode() == Mode::Off || handle == 0 {
         return;

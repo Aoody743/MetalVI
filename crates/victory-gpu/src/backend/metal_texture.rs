@@ -969,7 +969,6 @@ pub(in crate::backend) fn make_texture_entry(t: &MetalTexture, words: Option<&[u
         return None;
     }
     let entry = DescriptorEntry::texture(id, min_lod, 0);
-    recheck::note_view(id, t.texture.handle() as usize);
     Some((view, entry))
 }
 
@@ -1399,10 +1398,6 @@ pub(crate) mod stale {
         }
         stale.sort_by_key(|(_, p, _)| std::cmp::Reverse(p.bytes));
         let stale_bytes: u64 = stale.iter().map(|(_, p, _)| p.bytes).sum();
-        let bound = super::recheck::bound_now(m);
-        let stale_bound = stale.iter().filter(|(k, ..)| bound.contains(k)).count();
-        let stale_bound_mb = stale.iter().filter(|(k, ..)| bound.contains(k)).map(|(_, p, _)| p.bytes).sum::<u64>() >> 20;
-        tracing::warn!(frame, stale_bound, stale_bound_mb, bound = bound.len(), "Metal stale texture copies a view heap names now");
         tracing::warn!(
             frame,
             same,
@@ -1470,10 +1465,9 @@ pub(crate) mod stale {
     use std::sync::Arc;
 }
 
-/// Texture recheck (on by default; `VICTORY_METAL_TEXTURE_RECHECK=0` off): title-filled
-/// textures that a view heap names now and whose title memory changed after
-/// their Metal copy was filled are found and filled again, a slice of them
-/// each present.
+/// Texture recheck (always on since the K runs of 2026-11-30): title-filled
+/// textures whose title memory changed after their Metal copy was filled
+/// are found and filled again, a slice of them each present.
 ///
 /// A title-filled texture's Metal copy is filled at first use and again
 /// only when the D3D12 path's submission check finds its memory changed
@@ -1493,12 +1487,12 @@ pub(crate) mod stale {
 /// of fingerprints, round robin, and fills again up to `_MB` (default 256)
 /// MB of the changed ones; the rest wait for the next present.
 ///
-/// Only copies a shader can bind are looked at: each round starts from the
-/// texture views the view heaps hold now ([`MetalBackend::heap_texture_views`],
-/// direct and picked by index alike). About half the copies are of
-/// textures whose memory the title has since given to another (run
-/// char3U2: some 23,500 stale copies with this on); refilling those
-/// helps nothing. Copies of textures the backend dropped are forgotten.
+/// Every filled copy is looked at, round robin (the form of runs
+/// char3U2/V). Limiting the rounds to the texture views the view heaps held
+/// (`bound`, an experiment) was removed: 3 of 3 runs that reached the arrest
+/// scene with it stopped on a runaway `CS_CollectTriangles_Meshlets`.
+/// Copies of textures the backend dropped are forgotten when a refill
+/// misses them.
 pub(crate) mod recheck {
     use super::{MetalBackend, MetalTexture};
     use std::collections::HashMap;
@@ -1571,58 +1565,10 @@ pub(crate) mod recheck {
         assert_eq!(e.pending, None);
     }
 
-    /// `VICTORY_METAL_TEXTURE_RECHECK`: unset / `0` off; `1` every filled
-    /// texture, round robin (the form of runs char3U2/V); `bound` only those
-    /// a view heap names (heaps scanned every `MIN_ROUND_FRAMES` presents;
-    /// the form that 3 of 3 runs that reached the arrest scene stopped with
-    /// a runaway `CS_CollectTriangles_Meshlets` command buffer: experiments
-    /// only).
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(crate) enum Mode {
-        Off,
-        All,
-        Bound,
-    }
-
-    pub(crate) fn mode() -> Mode {
-        static M: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-        *M.get_or_init(|| {
-            // On by default: the title streams textures into memory it reuses,
-            // and a Metal copy filled once went stale (faces with only eyes
-            // and mouth). `=0` turns it off; `bound` is the old experiment.
-            let m = match std::env::var("VICTORY_METAL_TEXTURE_RECHECK").as_deref().map(str::trim) {
-                Ok("0") => Mode::Off,
-                Ok("bound") => Mode::Bound,
-                _ => Mode::All,
-            };
-            if m != Mode::All {
-                tracing::warn!(?m, "Metal: texture recheck not in its default form (VICTORY_METAL_TEXTURE_RECHECK)");
-            }
-            m
-        })
-    }
-
     /// `VICTORY_METAL_TEXTURE_RECHECK_LOG=1`: one line per texture filled again.
     fn log_each() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("VICTORY_METAL_TEXTURE_RECHECK_LOG").is_ok_and(|v| v.trim() == "1"))
-    }
-
-    /// Texture view id -> the texture handle it views.
-    static VIEWS: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
-
-    /// A view of texture `handle` was made with id `id`.
-    pub(crate) fn note_view(id: u64, handle: usize) {
-        if mode() == Mode::Bound {
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, handle);
-        }
-    }
-
-    /// The texture handles some view heap slot names now.
-    pub(crate) fn bound_now(m: &MetalBackend) -> std::collections::HashSet<usize> {
-        let ids = m.heap_texture_views();
-        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-        views.as_ref().map_or_else(Default::default, |v| ids.iter().filter_map(|id| v.get(id).copied()).collect())
     }
 
     #[derive(Default)]
@@ -1640,10 +1586,6 @@ pub(crate) mod recheck {
     }
 
     static STATE: Mutex<Option<State>> = Mutex::new(None);
-
-    pub(crate) fn on() -> bool {
-        mode() != Mode::Off
-    }
 
     fn budgets() -> (u64, u64) {
         static B: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -1668,7 +1610,7 @@ pub(crate) mod recheck {
 
     /// `fill` read `tiled` (its snapshot of title memory at `memory`) into `t`.
     pub(crate) fn note_fill(t: &MetalTexture, memory: u64, tiled: &[u8]) {
-        if !on() || tiled.is_empty() {
+        if tiled.is_empty() {
             return;
         }
         let key = t.texture.handle() as usize;
@@ -1698,9 +1640,6 @@ pub(crate) mod recheck {
     /// Once a present.
     pub(crate) fn tick(m: &MetalBackend, frame: u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        if !on() {
-            return;
-        }
         let (ms, mb) = budgets();
         let began = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(ms);
@@ -1722,25 +1661,12 @@ pub(crate) mod recheck {
                 st.cursor >= st.order.len()
             };
             if rebuild {
-                // A new round. `bound`: what is bound now, and which textures
-                // still exist (scans of the heaps and of the backend's
-                // textures). `1`: every print, nothing scanned (textures the
+                // A new round: every print, nothing scanned (textures the
                 // backend dropped are forgotten when a refill misses them).
-                let (bound, alive) = if mode() == Mode::Bound {
-                    let alive: std::collections::HashSet<usize> =
-                        m.textures.lock().unwrap_or_else(|e| e.into_inner()).values().flatten().map(|t| t.texture.handle() as usize).collect();
-                    (Some(bound_now(m)), Some(alive))
-                } else {
-                    (None, None)
-                };
                 let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(st) = g.as_mut() else { return };
-                let before = st.prints.len();
-                if let Some(alive) = &alive {
-                    st.prints.retain(|k, _| alive.contains(k));
-                }
-                let forgotten = (before - st.prints.len()) as u64;
-                st.order = st.prints.keys().copied().filter(|k| bound.as_ref().is_none_or(|b| b.contains(k))).collect();
+                let forgotten = 0u64;
+                st.order = st.prints.keys().copied().collect();
                 st.cursor = 0;
                 st.rebuilt = frame;
                 st.round = [st.prints.len() as u64, st.order.len() as u64, forgotten];
