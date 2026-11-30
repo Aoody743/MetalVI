@@ -424,6 +424,15 @@
 | `VICTORY_TRACE_IMPORTS` | 诊断 | 未设置：关闭（变量存在且不为 0 则开启）（L3 手工补录） | Log every call of an import through the bridge (native host). | crates/victory-loader/src/native/bridge.rs:396 | direct |
 | `VICTORY_TRACE_FAILS` | 诊断 | 未设置：关闭（0）（L3 手工补录） | 1: log host methods returning a failing HRESULT, 2: every call (native host). | crates/victory-loader/src/native/bridge.rs:439 | direct |
 | `VICTORY_TRACE_CALLBACKS` | 诊断 | 未设置：关闭（变量存在则开启）（L3 手工补录） | Log host-to-title callbacks (native host). | crates/victory-loader/src/native/bridge.rs:812 | direct |
+| `VICTORY_TRACE_FILES` | 诊断 | 未设置：关闭（变量存在则开启）（L3 手工补录） | Log every `CreateFile` of the native macOS host (path, access). | crates/victory-hle/src/host_posix/files.rs:196 | direct |
+| `VICTORY_TRACE_HANDLES` | 诊断 | 未设置：关闭（变量存在则开启）（L3 手工补录） | Log handles made, waited on and released by the native macOS host. | crates/victory-hle/src/host_posix.rs:481 | direct |
+| `VICTORY_WATCH_HANDLE` | 诊断 | 未设置：功能不启用（L3 手工补录） | `VICTORY_WATCH_HANDLE=<hex>` (with `VICTORY_TRACE_HANDLES`): every wait and release on that handle. | crates/victory-hle/src/host_posix.rs:691 | direct |
+| `VICTORY_WASAPI_WAV` | 诊断 | 未设置：功能不启用（L3 手工补录） | `VICTORY_WASAPI_WAV=<file>`: what reaches the audio device on the native macOS host, as a float WAV. | crates/victory-hle/src/host_posix/wasapi.rs:284 | direct |
+| `VICTORY_UCRT_IMPORTS` | 诊断 | 未设置：测试跳过（仅测试）（L3 手工补录） | Test only: a `--list-imports` dry-run output whose UCRT imports must all resolve. | crates/victory-hle/src/host_posix/ucrt.rs:308 | direct |
+| `VICTORY_UCRT_MISSING` | 诊断 | 仅测试（L3 手工补录） | Test only: a name the CRT environment test expects unset. | crates/victory-hle/src/host_posix/ucrt/runtime.rs:1014 | direct |
+| `VICTORY_UCRT_T` | 诊断 | 仅测试（L3 手工补录） | Test only: set and read by the CRT environment test. | crates/victory-hle/src/host_posix/ucrt/runtime.rs:1004 | direct |
+| `VICTORY_CASE_TEST` | 诊断 | 仅测试（L3 手工补录） | Test only: set and read by the CRT environment test. | crates/victory-hle/src/host_posix/ucrt/runtime.rs:1072 | direct |
+| `VICTORY_TEST_ENV_5E2B` | 诊断 | 仅测试（L3 手工补录） | Test only: set and read by the environment API test. | crates/victory-hle/src/host_posix/system.rs:2738 | direct |
 | `VICTORY_INSN_PATCH` | 安全 | 未设置：开启（true） [map_or(true, ...)] | Padding runs taken (start, end). | crates/victory-loader/src/console_patch.rs:260 | direct |
 | `VICTORY_EXIT_CHILD` | 诊断 | 未设置：为真（变量存在则为假） [is_none()] | In a child process of the next test: ends the other threads but one kept thread, and checks that a busy thread stopped and the kept one did not. | crates/victory-loader/src/threads.rs:407 | direct |
 
