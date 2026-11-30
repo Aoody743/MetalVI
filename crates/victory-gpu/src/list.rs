@@ -851,6 +851,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    count_slot(26);
     #[cfg(windows)]
     metal_ordered(this);
     #[cfg(windows)]
@@ -1736,6 +1737,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    count_slot(25);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     with_state(this, |_, state| state.set_pipeline(pipeline));
@@ -1810,6 +1812,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        super::count_slot(20);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -1819,33 +1822,42 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
+        super::count_slot(21);
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        super::count_slot(22);
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        super::count_slot(23);
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        super::count_slot(24);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        super::count_slot(68);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        super::count_slot(32);
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        super::count_slot(35);
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        super::count_slot(36);
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        super::count_slot(37);
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -1854,6 +1866,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        super::count_slot(38);
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -1863,6 +1876,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        super::count_slot(39);
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -1874,18 +1888,25 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        super::count_slot(40);
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        // Registered at slots 41/43/45 (CBV/SRV/UAV); bucket under 41 until
+        // the vtable slot itself is observable from the body.
+        super::count_slot(41);
         with_state(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        // Registered at slots 42/44/46 (CBV/SRV/UAV); bucket under 42.
+        super::count_slot(42);
         with_state(this, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        super::count_slot(47);
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
@@ -1895,6 +1916,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        super::count_slot(48);
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -1919,6 +1941,7 @@ mod state {
         } else {
             items(handles, count).to_vec()
         };
+        super::count_slot(50);
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
@@ -2104,6 +2127,36 @@ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+}
+
+/// Per-vtable-slot list-method call counters, sampled on the frame line to
+/// confirm which setters are hot before any record-ification (REPORT §3.8).
+/// Indexed by list vtable slot (0..160); `take_slot_calls` swaps each back to
+/// zero. Diagnostic only: a single relaxed `fetch_add` on the call path, no
+/// behaviour change.
+static SLOT_CALLS: [std::sync::atomic::AtomicU64; 160] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 160];
+
+/// Count one call to the list method installed at vtable `slot`.
+pub(crate) fn count_slot(slot: usize) {
+    if let Some(cell) = SLOT_CALLS.get(slot) {
+        cell.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Non-zero `(slot, calls)` since the last call, each swapped back to zero.
+pub(crate) fn take_slot_calls() -> Vec<(usize, u64)> {
+    SLOT_CALLS
+        .iter()
+        .enumerate()
+        .map(|(slot, cell)| {
+            (
+                slot,
+                cell.swap(0, std::sync::atomic::Ordering::Relaxed),
+            )
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect()
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
