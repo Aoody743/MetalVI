@@ -3117,6 +3117,10 @@ mod group_base_tests;
 mod uav_size_tests;
 
 #[cfg(test)]
+#[path = "metal_mask_pair_tests.rs"]
+mod mask_pair_tests;
+
+#[cfg(test)]
 #[path = "metal_append_idiom_repro_tests.rs"]
 mod append_idiom_repro_tests;
 

@@ -103,6 +103,8 @@ pub mod validator;
 #[cfg(test)]
 mod lds_start_tests;
 #[cfg(test)]
+mod mask_pair_tests;
+#[cfg(test)]
 mod shader_gaps_tests;
 #[cfg(test)]
 mod tail_lanes_tests;

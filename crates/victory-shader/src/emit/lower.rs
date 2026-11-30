@@ -4512,7 +4512,12 @@ impl<'a> Lower<'a> {
             .iter()
             .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
         let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
+        // A pair written one dword at a time (two `s_mov_b32`) is the pair
+        // its uses read: without it every lane tested the low dword by its
+        // lane number modulo 32. After halfwave50/VIctory-macOS-halfwave50
+        // a3948c3 (GPL-3.0; there behind a switch, here always).
         inst.write(pick(reg)?)
+            .or_else(|| self.x.st.other_highs.get(&lo).copied())
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
