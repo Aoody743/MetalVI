@@ -40,6 +40,7 @@ pub(crate) mod tag {
     pub(crate) const COMPUTE_TABLE: u16 = 35;
     pub(crate) const GRAPHICS_TABLE: u16 = 36;
     pub(crate) const GRAPHICS_CONSTANTS: u16 = 40;
+    pub(crate) const GRAPHICS_VIEW: u16 = 42;
     pub(crate) const INDEX_BUFFER: u16 = 47;
     pub(crate) const VERTEX_BUFFERS: u16 = 48;
     pub(crate) const TARGETS: u16 = 50;
@@ -167,6 +168,8 @@ impl<'a> Iterator for Records<'a> {
 /// allocate (REPORT §3.6): the builder writes into this fixed buffer, not a
 /// heap `Vec`. A record past the capacity is marked [`Writer::is_full`] and
 /// dropped by [`RecordArea::push`], never partially written.
+use crate::state::{IndexView, PortableState, Rect, Root, VertexView, Viewport};
+
 const WRITER_CAP: usize = 1024;
 
 /// Builds one record's payload by appending plain values into a fixed stack
@@ -218,6 +221,38 @@ impl Writer {
         }
     }
 
+    pub(crate) fn i32(&mut self, value: i32) {
+        self.append(&value.to_le_bytes());
+    }
+
+    pub(crate) fn viewport(&mut self, v: &Viewport) {
+        self.f32(v.x);
+        self.f32(v.y);
+        self.f32(v.width);
+        self.f32(v.height);
+        self.f32(v.min_depth);
+        self.f32(v.max_depth);
+    }
+
+    pub(crate) fn rect(&mut self, r: &Rect) {
+        self.i32(r.left);
+        self.i32(r.top);
+        self.i32(r.right);
+        self.i32(r.bottom);
+    }
+
+    pub(crate) fn vertex(&mut self, v: &VertexView) {
+        self.u64(v.address);
+        self.u32(v.size);
+        self.u32(v.stride);
+    }
+
+    pub(crate) fn index(&mut self, v: &IndexView) {
+        self.u64(v.address);
+        self.u32(v.size);
+        self.u32(v.format);
+    }
+
     /// Whether the record outgrew the stack buffer; the caller drops it.
     pub(crate) fn is_full(&self) -> bool {
         self.full
@@ -264,11 +299,179 @@ impl<'a> Reader<'a> {
         Some(out)
     }
 
+    pub(crate) fn i32(&mut self) -> Option<i32> {
+        let raw = self.take(4)?;
+        Some(i32::from_le_bytes(raw.try_into().ok()?))
+    }
+
+    pub(crate) fn viewport(&mut self) -> Option<Viewport> {
+        Some(Viewport {
+            x: self.f32()?,
+            y: self.f32()?,
+            width: self.f32()?,
+            height: self.f32()?,
+            min_depth: self.f32()?,
+            max_depth: self.f32()?,
+        })
+    }
+
+    pub(crate) fn rect(&mut self) -> Option<Rect> {
+        Some(Rect {
+            left: self.i32()?,
+            top: self.i32()?,
+            right: self.i32()?,
+            bottom: self.i32()?,
+        })
+    }
+
+    pub(crate) fn vertex(&mut self) -> Option<VertexView> {
+        Some(VertexView {
+            address: self.u64()?,
+            size: self.u32()?,
+            stride: self.u32()?,
+        })
+    }
+
+    pub(crate) fn index(&mut self) -> Option<IndexView> {
+        Some(IndexView {
+            address: self.u64()?,
+            size: self.u32()?,
+            format: self.u32()?,
+        })
+    }
+
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let out = self.payload.get(self.at..self.at + n)?;
         self.at += n;
         Some(out)
     }
+}
+
+fn set_root(roots: &mut Vec<Root>, slot: usize, root: Root) {
+    if roots.len() <= slot {
+        roots.resize(slot + 1, Root::None);
+    }
+    roots[slot] = root;
+}
+
+/// Replay one record back into the portable shadow ([`PortableState`]), in
+/// the order records were appended. Only the host/Metal-independent values
+/// restore here; coupled resources (`targets`/`depth`/`depth_state`) are
+/// resolved on the host side at decode time (REPORT §3.9). Returns `None`
+/// when the payload is malformed or the tag is not in the stage-A set.
+pub(crate) fn decode_into(state: &mut PortableState, tag: u16, payload: &[u8]) -> Option<()> {
+    let mut r = Reader::new(payload);
+    match tag {
+        tag::SET_PIPELINE => {
+            state.pipeline = r.u64()? as usize;
+        }
+        tag::HEAPS => {
+            let view = r.u64()?;
+            let sampler = r.u64()?;
+            state.heaps = [view as usize, sampler as usize];
+        }
+        tag::TOPOLOGY => {
+            state.topology = r.u32()?;
+            state.topology_set = true;
+        }
+        tag::STENCIL_REF => {
+            state.stencil = Some(r.u32()?);
+        }
+        tag::DEPTH_BOUNDS => {
+            let min = r.f32()?;
+            let max = r.f32()?;
+            state.depth_bounds = Some([min, max]);
+        }
+        tag::BLEND_FACTOR => {
+            let present = r.u32()?;
+            state.blend = if present != 0 {
+                Some([r.f32()?, r.f32()?, r.f32()?, r.f32()?])
+            } else {
+                None
+            };
+        }
+        tag::VIEWPORTS => {
+            let n = r.u32()? as usize;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(r.viewport()?);
+            }
+            state.viewports = v;
+        }
+        tag::SCISSORS => {
+            let n = r.u32()? as usize;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(r.rect()?);
+            }
+            state.scissors = v;
+        }
+        tag::INDEX_BUFFER => {
+            let present = r.u32()?;
+            state.index = if present != 0 { r.index()? } else { IndexView::default() };
+        }
+        tag::VERTEX_BUFFERS => {
+            let clear = r.u32()?;
+            let start = r.u32()? as usize;
+            let count = r.u32()? as usize;
+            if clear != 0 {
+                for slot in state.vertex.iter_mut().skip(start).take(count) {
+                    *slot = VertexView::default();
+                }
+            } else {
+                for i in 0..count {
+                    if let Some(slot) = state.vertex.get_mut(start + i) {
+                        *slot = r.vertex()?;
+                    }
+                }
+            }
+        }
+        tag::COMPUTE_TABLE | tag::GRAPHICS_TABLE => {
+            let slot = r.u32()? as usize;
+            let handle = r.u64()?;
+            let roots = if tag == tag::COMPUTE_TABLE {
+                &mut state.compute
+            } else {
+                &mut state.graphics
+            };
+            set_root(roots, slot, Root::Table(handle));
+        }
+        tag::GRAPHICS_VIEW => {
+            let slot = r.u32()? as usize;
+            let address = r.u64()?;
+            set_root(&mut state.graphics, slot, Root::View(address));
+        }
+        tag::GRAPHICS_CONSTANTS => {
+            let slot = r.u32()? as usize;
+            let offset = r.u32()? as usize;
+            let count = r.u32()? as usize;
+            let values = r.words(count)?;
+            let roots = &mut state.graphics;
+            if !matches!(roots.get(slot), Some(Root::Constants(_))) {
+                set_root(roots, slot, Root::Constants(Vec::new()));
+            }
+            if let Root::Constants(c) = &mut roots[slot] {
+                let end = offset + values.len();
+                if c.len() < end {
+                    c.resize(end, 0);
+                }
+                c[offset..end].copy_from_slice(&values);
+            }
+        }
+        tag::TARGETS => {
+            let count = r.u32()? as usize;
+            let depth = r.u64()?;
+            let mut handles = Vec::with_capacity(count);
+            for _ in 0..count {
+                handles.push(r.u64()?);
+            }
+            state.target_handles = handles;
+            state.depth_handle = depth;
+            state.targets_set = true;
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -354,5 +557,141 @@ mod tests {
             area.push(tag::SET_PIPELINE, w.as_slice());
         }
         assert_eq!(area.records().count(), 0);
+    }
+
+    #[test]
+    fn decode_restores_portable_shadow() {
+        let mut area = RecordArea::new();
+        let mut put = |tag: u16, w: Writer| {
+            if !w.is_full() {
+                area.push(tag, w.as_slice());
+            }
+        };
+
+        let mut w = Writer::new();
+        w.u64(0x1111);
+        put(tag::SET_PIPELINE, w);
+
+        let mut w = Writer::new();
+        w.u32(4);
+        put(tag::TOPOLOGY, w);
+
+        let mut w = Writer::new();
+        w.u32(7);
+        put(tag::STENCIL_REF, w);
+
+        let mut w = Writer::new();
+        w.f32(0.1);
+        w.f32(0.9);
+        put(tag::DEPTH_BOUNDS, w);
+
+        let mut w = Writer::new();
+        w.u32(1);
+        w.f32(1.0);
+        w.f32(2.0);
+        w.f32(3.0);
+        w.f32(4.0);
+        put(tag::BLEND_FACTOR, w);
+
+        let mut w = Writer::new();
+        w.u64(0x22);
+        w.u64(0x33);
+        put(tag::HEAPS, w);
+
+        let mut w = Writer::new();
+        w.u32(2);
+        w.u64(0xAB);
+        put(tag::COMPUTE_TABLE, w);
+
+        let mut w = Writer::new();
+        w.u32(3);
+        w.u64(0xCD);
+        put(tag::GRAPHICS_VIEW, w);
+
+        let mut w = Writer::new();
+        w.u32(1);
+        w.u32(0);
+        w.u32(2);
+        w.words(&[5, 6]);
+        put(tag::GRAPHICS_CONSTANTS, w);
+
+        let vp = Viewport {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let mut w = Writer::new();
+        w.u32(1);
+        w.viewport(&vp);
+        put(tag::VIEWPORTS, w);
+
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        };
+        let mut w = Writer::new();
+        w.u32(1);
+        w.rect(&rect);
+        put(tag::SCISSORS, w);
+
+        let iv = IndexView {
+            address: 0x50,
+            size: 16,
+            format: 1,
+        };
+        let mut w = Writer::new();
+        w.u32(1);
+        w.index(&iv);
+        put(tag::INDEX_BUFFER, w);
+
+        let vv = VertexView {
+            address: 0x60,
+            size: 32,
+            stride: 4,
+        };
+        let mut w = Writer::new();
+        w.u32(0);
+        w.u32(0);
+        w.u32(1);
+        w.vertex(&vv);
+        put(tag::VERTEX_BUFFERS, w);
+
+        let mut w = Writer::new();
+        w.u32(2);
+        w.u64(0x9);
+        w.u64(0x1);
+        w.u64(0x2);
+        put(tag::TARGETS, w);
+
+        let mut state = PortableState::default();
+        for (tag, payload) in area.records() {
+            assert!(decode_into(&mut state, tag, payload).is_some(), "tag {tag}");
+        }
+
+        assert_eq!(state.pipeline, 0x1111);
+        assert_eq!(state.topology, 4);
+        assert!(state.topology_set);
+        assert_eq!(state.stencil, Some(7));
+        assert_eq!(state.depth_bounds, Some([0.1, 0.9]));
+        assert_eq!(state.blend, Some([1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(state.heaps, [0x22, 0x33]);
+        assert!(matches!(state.compute.get(2), Some(Root::Table(0xAB))));
+        assert!(matches!(state.graphics.get(3), Some(Root::View(0xCD))));
+        assert!(matches!(
+            state.graphics.get(1),
+            Some(Root::Constants(c)) if c == &[5, 6]
+        ));
+        assert_eq!(state.viewports, vec![vp]);
+        assert_eq!(state.scissors, vec![rect]);
+        assert_eq!(state.index, iv);
+        assert_eq!(state.vertex[0], vv);
+        assert_eq!(state.target_handles, vec![0x1, 0x2]);
+        assert_eq!(state.depth_handle, 0x9);
+        assert!(state.targets_set);
     }
 }
