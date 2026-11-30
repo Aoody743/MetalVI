@@ -44,7 +44,7 @@ Measured on an M1 Max (64 GB, macOS 15.7.9), Series X profile.
 | Mesh pipelines over Metal's 32 KiB output limit | ✅ 24 / 24 fit (output reordering, unread components trimmed, clip distances done in the pixel shader for the last one) |
 | Execution timeline (async queues, events, completion threads) | ✅ on by default since 2026-11-29 |
 | Independent preparation path (compute + draws) | ✅ validated in game, on by default since 2026-11-29: shadow mode finds 5 differences in 57,000 draws (timing races), the picture matches, the old preparation calls drop to zero |
-| Turning off the old D3D12-era machinery | ✅ default since 2026-11-29: draws go to Metal alone, skipping the D3D12 host prepare, host copies, descriptor mirroring and write watch; the 2D screens before 3D are right and frame time matches host recording (`VICTORY_METAL_HOST_DRAWS=1` brings it back). Per-frame texture hashing stays (macOS gives no CPU-write source to replace it) |
+| Turning off the old D3D12-era machinery | ✅ default since 2026-11-29: draws go to Metal alone, skipping the D3D12 host prepare, host copies, descriptor mirroring and write watch; the 2D screens before 3D are right and frame time matches host recording. Per-frame texture hashing stays (macOS gives no CPU-write source to replace it) |
 | Playable | ❌ not yet |
 
 ## Architecture

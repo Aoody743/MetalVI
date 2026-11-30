@@ -429,7 +429,7 @@ fn target_snapshot() -> bool {
 
 /// Draws go to Metal alone, with no D3D12 host recording (stage O, O1):
 /// by default (since 2026-11-29) when the prep mode is `on` and Metal
-/// draws are on; `VICTORY_METAL_HOST_DRAWS=1` keeps host recording. The
+/// draws are on (not in unit tests). The
 /// independent binding layer builds them from the title's
 /// state; the host prepare (descriptor tables, host shadow copies of vertex
 /// and index buffers, resource states) and the host draw are skipped. Off
@@ -443,16 +443,10 @@ pub(crate) fn metal_draws_alone() -> bool {
         // draws now queue that check themselves (34f3606, cached per
         // binding in ed00efc). In game (atex1/atex2): 2D screens right,
         // 1161/1144 ms a frame vs 1165-1257 with host draws, no safety
-        // stops. `VICTORY_METAL_HOST_DRAWS=1` (any value but `0`) keeps the
-        // D3D12 host recording; unit tests keep it too.
-        let wanted = match std::env::var("VICTORY_METAL_HOST_DRAWS").as_deref() {
-            Ok("0") => true,
-            Ok(v) if !v.trim().is_empty() => false,
-            _ => !cfg!(test),
-        };
-        let on = wanted && crate::backend::metal::prep::mode() == crate::backend::metal::prep::Mode::On;
+        // stops. Unit tests keep the D3D12 host recording.
+        let on = !cfg!(test) && crate::backend::metal::prep::mode() == crate::backend::metal::prep::Mode::On;
         if on {
-            tracing::warn!("Metal-alone draws: no D3D12 host recording (VICTORY_METAL_HOST_DRAWS=1 brings it back)");
+            tracing::warn!("Metal-alone draws: no D3D12 host recording");
         }
         on
     }) && crate::backend::metal_draw::draws_on()
@@ -3356,28 +3350,19 @@ impl State {
     /// [`readable`] queues (without its copy): the only thing that fills a
     /// title-filled texture's Metal copy again when the title rewrites it
     /// (the 2D screens before 3D, movies among them, stayed green without
-    /// it). `VICTORY_METAL_ALONE_TEXTURES=0` turns it off.
+    /// it).
     ///
     /// Once per list: a draw whose pipeline and descriptor tables an earlier
     /// draw of this list already had is passed over before any lookup, and a
     /// texture is queued once (the check runs at each submission of the list
     /// either way). Walking every draw's views cost about 0.3 s a frame
     /// (o2A 2.74 s against 2.42 s without the walk).
-    /// `VICTORY_METAL_ALONE_TEXTURES_CACHE=0`: every draw walks, as before.
     #[cfg(windows)]
     fn metal_alone_textures(&mut self, list: &HostList, compute: bool) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("VICTORY_METAL_ALONE_TEXTURES").as_deref() != Ok("0")) {
+        let key = alone_binding_key(self.pipeline, compute, self.roots_ref(compute));
+        if !self.alone_bindings.insert(key) {
+            ALONE_CHECKS[1].fetch_add(1, Ordering::Relaxed);
             return;
-        }
-        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let cache = *CACHE.get_or_init(|| std::env::var("VICTORY_METAL_ALONE_TEXTURES_CACHE").as_deref() != Ok("0"));
-        if cache {
-            let key = alone_binding_key(self.pipeline, compute, self.roots_ref(compute));
-            if !self.alone_bindings.insert(key) {
-                ALONE_CHECKS[1].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
         }
         let walked = ALONE_CHECKS[0].fetch_add(1, Ordering::Relaxed) + 1;
         if walked.is_power_of_two() && walked >= 1024 {
@@ -3424,7 +3409,7 @@ impl State {
             }
         }
         for (resource, texture, first) in found {
-            if cache && !self.alone_textures.insert((resource, first)) {
+            if !self.alone_textures.insert((resource, first)) {
                 continue;
             }
             ALONE_CHECKS[2].fetch_add(1, Ordering::Relaxed);
