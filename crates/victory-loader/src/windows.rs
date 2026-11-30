@@ -34,20 +34,7 @@ unsafe impl Send for LoadedImage {}
 // SAFETY: as above; `LoadedImage` has no interior mutability.
 unsafe impl Sync for LoadedImage {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingImport {
-    pub dll: String,
-    pub symbol: String,
-}
-
-/// Outcome of [`LoadedImage::bind_imports`].
-#[derive(Debug, Default, Clone)]
-pub struct BindReport {
-    pub hle: usize,
-    pub host: usize,
-    pub title: usize,
-    pub missing: Vec<MissingImport>,
-}
+use crate::resolve::{BindReport, MissingImport};
 
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
 ///

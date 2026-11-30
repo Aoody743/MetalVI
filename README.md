@@ -262,6 +262,7 @@ Built on the work of:
 - **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)**: the original loader, HLE runtime, D3D12 translator and RDNA2 shader recompiler.
 - **[3Shain/dxmt](https://github.com/3Shain/dxmt)**: the `winemetal` layer that `victorymetal` is forked from.
 - **[pragyaangaur/VIctory-macOS](https://github.com/pragyaangaur/VIctory-macOS)**: the masked-store patch, the hang-watchdog patch, and the Wine metadata and remap fixes (GPL-3.0).
+- **[LakshanSivakumar/Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS)** (commit 2681728): the native macOS host layer: `crates/victory-platform`, `crates/victory-loader/src/native`, `victory-pe` `implib.rs`/`layout.rs` tests and the native probe (`tests/fixtures/native-probe`, `tools/macos/build-native-probe.sh`) (GPL-3.0).
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, **[JoshuuDev/victory-amd](https://github.com/JoshuuDev/victory-amd)**, **[Zettrox/ztrx](https://github.com/Zettrox/ztrx)**: shader, descriptor, texture, DirectStorage and pipeline work.
 - Contributors to this repository, including RawCannedSushi (hang-watch phase publication).
 - Design references (ideas only): xcl, TomBox, five-star-recomp, KosmicKrisp, MoltenVK, Mullion.

@@ -20,14 +20,20 @@
 //! 5. initialise the title's DLLs, then run TLS callbacks and the entry
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
+//!
+//! On macOS there is no Windows loader: [`native`] maps, relocates and binds
+//! the image itself and runs it under Rosetta, with no Wine.
 
 #[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
 mod crash;
 pub mod prepare;
 pub mod resolve;
 pub mod writelog;
 pub mod masked;
+#[cfg(target_os = "macos")]
+pub mod native;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
@@ -46,19 +52,23 @@ pub use crash::{
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
-pub use resolve::{ImportResolver, Provenance, Resolution};
+pub use resolve::{
+    BindReport, ImportResolver, MissingImport, Provenance, Resolution, UnimplementedPolicy,
+};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule, watch_present_stalls};
 #[cfg(windows)]
 pub use threads::disable_thread_calls;
 #[cfg(windows)]
-pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
+pub use thunks::unimplemented_call_count;
 #[cfg(windows)]
-pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
-};
+pub use windows::{LoadedImage, WithTitleDlls, load, load_title_dll, load_title_dlls};
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+/// `DLL_THREAD_ATTACH`.
+pub const DLL_THREAD_ATTACH: u32 = 2;
+/// `DLL_THREAD_DETACH`.
+pub const DLL_THREAD_DETACH: u32 = 3;

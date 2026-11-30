@@ -726,6 +726,7 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-pe",
+ "victory-platform",
  "windows-sys",
 ]
 
@@ -754,6 +755,13 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-core",
+]
+
+[[package]]
+name = "victory-platform"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]
