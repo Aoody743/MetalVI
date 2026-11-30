@@ -92,7 +92,8 @@ pub(crate) enum Bin {
 pub(crate) enum Rmw {
     Xchg = 0,
     Add = 1,
-    Sub = 2,
+    // No Sub = 2: DXIL has no atomic subtraction. LDS subtraction is a
+    // compare-exchange loop (`Lower::lds_sub`).
     And = 3,
     Or = 5,
     Xor = 6,

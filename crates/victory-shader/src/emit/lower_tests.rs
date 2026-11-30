@@ -672,6 +672,27 @@ fn a_buffer_load_through_the_code_table_lowers() {
 }
 
 #[test]
+fn ds_sub_and_its_returning_form_lower() {
+    // 512 bytes of LDS (rsrc2 bit 15). v0 = 0, v1 = 1.
+    let head = [0x7E00_0080u32, 0x7E02_0281];
+    let sub = [0xD800_0000 | 1 << 18, 1 << 8, S_ENDPGM];
+    let mut words = head.to_vec();
+    words.extend_from_slice(&sub);
+    lowers(&words, 0x8000).expect("ds_sub_u32");
+    // The returning form's old value feeds a compare.
+    let mut rtn = head.to_vec();
+    rtn.extend_from_slice(&[
+        0xD800_0000 | 0x21 << 18,
+        2 << 24 | 1 << 8,
+        0x7D8A_0480,
+        0xBF87_0001,
+        0xBF80_0000,
+        S_ENDPGM,
+    ]);
+    lowers(&rtn, 0x8000).expect("ds_sub_rtn_u32");
+}
+
+#[test]
 fn ds_nop_and_ds_permute_lower() {
     let nop = [0xD800_0000 | 0x14 << 18, 0, S_ENDPGM];
     lowers(&nop, 0x8000).expect("ds_nop");

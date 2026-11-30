@@ -5640,7 +5640,9 @@ impl<'a> Lower<'a> {
         use super::bitcode::Rmw;
         let rmw = match op.as_str() {
             "add_u32" => Some(Rmw::Add),
-            "sub_u32" => Some(Rmw::Sub),
+            // A compare-exchange loop: DXIL has no atomic subtraction, and an
+            // addition of the negated data is refused on groupshared memory.
+            "sub_u32" => None,
             "and_b32" => Some(Rmw::And),
             "or_b32" => Some(Rmw::Or),
             "xor_b32" => Some(Rmw::Xor),
@@ -5678,6 +5680,16 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if op == "sub_u32" {
+            let at = self.begin_guarded(guard);
+            let r = self.lds_sub(p, v0);
+            let r = self.end_guarded(at, &[(r, outside)])[0];
+            let r = self.lds_outside_zero(lane_guard, inside, r);
+            if let Some(reg) = dst_reg {
+                self.write(inst, Reg::V(reg), r, None);
+            }
+            return Ok(());
+        }
         let at = self.begin_guarded(guard);
         let r = match rmw {
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
@@ -5693,6 +5705,26 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// `ds_sub_u32` on the LDS dword at `p`: `data` taken off, the old value
+    /// returned. A compare-exchange loop, as [`Lower::lds_float_min_max`] is.
+    /// Ported from pragyaangaur/VIctory-macOS@382470e3.
+    fn lds_sub(&mut self, p: V, data: V) -> V {
+        let pre = self.cur;
+        let init = self.s.m.load(pre, p);
+        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(lp));
+        let i32t = self.s.t.i32;
+        let old = self.s.m.phi(lp, i32t);
+        self.cur = lp;
+        let new = self.s.m.bin(lp, Bin::Sub, old, data);
+        let prev = self.s.m.cmpxchg(lp, p, old, new);
+        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.cur = exit;
+        old
     }
 
     /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with
