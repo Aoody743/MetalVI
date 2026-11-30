@@ -2,8 +2,8 @@
 //! (`victory_metal::exec`), instead of [`super::MetalBackend::run`].
 //!
 //! * Direct dispatches: runs of them become [`Work::Compute`] segments, cut
-//!   where the old path cuts command buffers (`VICTORY_METAL_PASS_DISPATCHES`,
-//!   default 4, and the estimate window: `work::prefix`). Inside a segment the
+//!   at the estimate window (`work::prefix`); the timeline batches segments
+//!   into command buffers (`exec::Encoder::gather`). Inside a segment the
 //!   dispatches share one concurrent encoder, with a barrier only before a
 //!   dispatch recorded after a title barrier (or anything that orders like
 //!   one: [`super::MetalCmd::after_barrier`]). `VICTORY_METAL_SERIAL=1` puts
@@ -34,7 +34,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use victory_metal::exec::{ComputeItem, Dispatch, Encoding, Segment, Work};
+use victory_metal::exec::{ComputeItem, Dispatch, Encoding, Observe, Segment, Work};
 use victory_metal::indirect::{ClampCounter, DispatchSegments, IndirectKind, IndirectSource, IndirectTranslator};
 use victory_metal::ir::DescriptorEntry;
 use victory_metal::{Compute, Error, msc};
@@ -63,16 +63,6 @@ pub(crate) fn compute_only(ops: &[Arc<MetalOp>]) -> bool {
             MetalOp::DispatchIndirect(c) => !work::trace_indirect(&c.pso.name),
             _ => false,
         })
-}
-
-fn pass_cap() -> usize {
-    static CAP: OnceLock<usize> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        match std::env::var("VICTORY_METAL_PASS_DISPATCHES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4) {
-            0 => usize::MAX,
-            n => n,
-        }
-    })
 }
 
 fn entry_bytes(e: &DescriptorEntry) -> Vec<u8> {
@@ -162,11 +152,11 @@ pub(crate) fn describe_ops(ops: &[Arc<MetalOp>]) -> String {
     format!("{} ops: {}{more}", ops.len(), parts.join(", "))
 }
 
-fn observer(ops: Vec<Arc<MetalOp>>) -> Box<dyn FnOnce(u64) + Send> {
+fn observer(ops: Vec<Arc<MetalOp>>) -> Observe {
     let ops = Sendable(ops);
-    Box::new(move |ns| {
+    Box::new(move |seen| {
         let ops = ops;
-        work::observe(&ops.0, ns);
+        work::observe(&ops.0, seen);
         // What its shaders counted (half-wave sync timeouts, loop budget
         // cuts with the loop's header), named by its ops: before, only the
         // old path's command buffers read the counters, so a timeline
@@ -186,7 +176,7 @@ pub(crate) fn segments(ops: &[Arc<MetalOp>]) -> Vec<Segment> {
         match &*ops[i] {
             MetalOp::Dispatch(_) => {
                 let run = ops[i..].iter().take_while(|o| matches!(&***o, MetalOp::Dispatch(_))).count();
-                let k = work::prefix(&ops[i..i + run], pass_cap()).max(1);
+                let k = work::prefix(&ops[i..i + run], usize::MAX).max(1);
                 let chunk = &ops[i..i + k];
                 let mut items = Vec::with_capacity(2 * k);
                 for (j, op) in chunk.iter().enumerate() {
@@ -198,6 +188,7 @@ pub(crate) fn segments(ops: &[Arc<MetalOp>]) -> Vec<Segment> {
                 }
                 ENCODED[0].fetch_add(k as u64, Ordering::Relaxed);
                 let mut seg = Segment::new("title compute", Work::Compute(items)).estimate(work::reservation(chunk));
+                seg.cap_ns = work::pack_cap(chunk);
                 seg.observe = Some(observer(chunk.to_vec()));
                 seg.describe = Some(describe(chunk, String::new()));
                 out.push(seg);
@@ -323,6 +314,7 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
         _ => (String::new(), false),
     };
     let mut seg = Segment::new("title indirect compute", Work::Encode { ring_bytes: tables * 24, groups, encode });
+    seg.cap_ns = work::pack_cap(std::slice::from_ref(&op));
     seg.observe = Some(observer(vec![op.clone()]));
     seg.describe = Some(describe(std::slice::from_ref(&op), format!(", records {first}..{}", first + max)));
     seg.estimate(estimate)
@@ -375,12 +367,10 @@ pub(crate) enum Route {
     Host,
 }
 
-/// `direct_compute`: dispatches go straight to the timeline
-/// (`VICTORY_METAL_EXEC_COMPUTE`, else with `run_batch`'s encoding);
-/// `encode`: draws and the like go through `run_batch`'s encoding
-/// (`VICTORY_METAL_EXEC_DRAW`, else the old path).
-pub(crate) fn route(op: &MetalOp, direct_compute: bool, encode: bool) -> Route {
-    let r = match op {
+/// Dispatches go straight to the timeline; draws and the like through
+/// `run_batch`'s encoding; what the CPU must see finished on the old path.
+pub(crate) fn route(op: &MetalOp) -> Route {
+    match op {
         MetalOp::Dispatch(c) if c.loop_counts.is_none() && !work::trace_indirect_writer(&c.pso.name) => Route::Compute,
         MetalOp::DispatchIndirect(c) if !work::trace_indirect(&c.pso.name) => Route::Compute,
         MetalOp::Draw(_) | MetalOp::Clear(_) | MetalOp::Copy(_) | MetalOp::Resolve(_) => Route::Encode,
@@ -388,24 +378,19 @@ pub(crate) fn route(op: &MetalOp, direct_compute: bool, encode: bool) -> Route {
         // read-backs, the ambient stand-in (its own command buffer, in
         // "ambient order"), traced dispatches (snapshots).
         _ => Route::Host,
-    };
-    match r {
-        Route::Compute if !direct_compute => if encode { Route::Encode } else { Route::Host },
-        Route::Encode if !encode => Route::Host,
-        r => r,
     }
 }
 
 /// `ops` cut into maximal runs of one [`Route`], in order. While a frame
 /// is traced (`VICTORY_METAL_TRACE_FRAMES`) everything runs on the old
 /// path, which takes the snapshots.
-pub(crate) fn pieces(ops: &[Arc<MetalOp>], direct_compute: bool, encode: bool) -> Vec<(Route, std::ops::Range<usize>)> {
+pub(crate) fn pieces(ops: &[Arc<MetalOp>]) -> Vec<(Route, std::ops::Range<usize>)> {
     if super::super::metal_draw::trace_scene() {
         return if ops.is_empty() { Vec::new() } else { vec![(Route::Host, 0..ops.len())] };
     }
     let mut out: Vec<(Route, std::ops::Range<usize>)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
-        let r = route(op, direct_compute, encode);
+        let r = route(op);
         match out.last_mut() {
             Some((last, range)) if *last == r => range.end = i + 1,
             _ => out.push((r, i..i + 1)),
@@ -415,8 +400,8 @@ pub(crate) fn pieces(ops: &[Arc<MetalOp>], direct_compute: bool, encode: bool) -
 }
 
 /// Whether some op of `ops` runs straight on the timeline ([`Route::Compute`]).
-pub(crate) fn has_direct(ops: &[Arc<MetalOp>], direct_compute: bool, encode: bool) -> bool {
-    !super::super::metal_draw::trace_scene() && ops.iter().any(|op| route(op, direct_compute, encode) == Route::Compute)
+pub(crate) fn has_direct(ops: &[Arc<MetalOp>]) -> bool {
+    !super::super::metal_draw::trace_scene() && ops.iter().any(|op| route(op) == Route::Compute)
 }
 
 /// Ops planned by [`plan`], by route: direct compute, `run_batch` encoding,
@@ -434,15 +419,13 @@ pub(crate) static ROUTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) fn plan(
     m: &'static super::MetalBackend,
     ops: &[Arc<MetalOp>],
-    direct_compute: bool,
-    encode: bool,
     writeback: bool,
     before: Option<Box<dyn FnOnce() + Send>>,
     mut host: impl FnMut(Vec<Arc<MetalOp>>) -> Segment,
 ) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::new();
     let mut direct = false;
-    for (r, range) in pieces(ops, direct_compute, encode) {
+    for (r, range) in pieces(ops) {
         let run = &ops[range];
         let k = match r {
             Route::Compute => 0,
@@ -509,18 +492,11 @@ fn note_writeback(textures: usize, took: std::time::Duration) {
     }
 }
 
-/// Ops per command buffer through [`general_segments`]
-/// (`VICTORY_METAL_EXEC_CHUNK_OPS`, default 256; 0: no count limit). V0 R3
-/// encoded one batch of 4,772 ops for 2.8 s as one unit: no GPU work could
-/// start before the whole batch was encoded. At the measured 70–100 µs of
-/// encoding per op, 256 ops is about 20–25 ms of encoder time.
-fn chunk_ops() -> usize {
-    static CAP: OnceLock<usize> = OnceLock::new();
-    *CAP.get_or_init(|| match std::env::var("VICTORY_METAL_EXEC_CHUNK_OPS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) {
-        0 => usize::MAX,
-        n => n,
-    })
-}
+/// Ops per segment through [`general_segments`]. V0 R3 encoded one batch
+/// of 4,772 ops for 2.8 s as one unit: no GPU work could start before the
+/// whole batch was encoded. At the measured 70–100 µs of encoding per op,
+/// 256 ops is about 20–25 ms of encoder time.
+const CHUNK_OPS: usize = 256;
 
 /// Parts of indirect draws over `RECORD_LIMIT` records translated one
 /// after the other by `run_batch` on the timeline (instead of rejected).
@@ -534,20 +510,18 @@ pub(crate) fn note_draw_parts(n: u32) {
 pub(crate) static GENERAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The segments that run `ops` ([`encodable`]) through `run_batch`'s
-/// encoding, one command buffer per chunk, cut where the old path cuts: the
-/// estimate window (`work::prefix`) and `VICTORY_METAL_PASS_DISPATCHES`
-/// dispatches per command buffer (1: every op alone); and at most
-/// [`chunk_ops`] ops per chunk, so encoding and GPU work overlap.
+/// encoding, a segment per chunk, cut at the estimate window
+/// (`work::prefix`) and at most [`CHUNK_OPS`] ops per chunk; the timeline
+/// batches them into command buffers.
 /// `before` runs on the encoder thread right before the first chunk is
 /// encoded (the part's deferred texture checks).
 pub(crate) fn general_segments(m: &'static super::MetalBackend, ops: &[Arc<MetalOp>], before: Option<Box<dyn FnOnce() + Send>>) -> Vec<Segment> {
-    general_segments_capped(m, ops, before, chunk_ops())
+    general_segments_capped(m, ops, before, CHUNK_OPS)
 }
 
 /// How many of `ops` (at least one) the next chunk of
 /// [`general_segments_capped`] takes: the estimate budget (`work::prefix`,
-/// the packing guard's included), at most `max_ops` ops and
-/// `VICTORY_METAL_PASS_DISPATCHES` dispatches.
+/// the packing guard's included) and at most `max_ops` ops.
 pub(crate) fn chunk_len(ops: &[Arc<MetalOp>], max_ops: usize) -> usize {
     chunk_plan(ops, max_ops).0
 }
@@ -557,7 +531,7 @@ pub(crate) fn chunk_len(ops: &[Arc<MetalOp>], max_ops: usize) -> usize {
 /// `max_ops`, in one command buffer and one render pass; see `pass_merge`).
 pub(crate) fn chunk_plan(ops: &[Arc<MetalOp>], max_ops: usize) -> (usize, bool) {
     let end = chunk_len_unmerged(ops, max_ops);
-    if pass_cap() != 1 && super::pass_merge::on() {
+    if super::pass_merge::on() {
         let g = super::pass_merge::group(ops);
         let len = g.len.min(max_ops.max(1));
         if len > end {
@@ -569,19 +543,7 @@ pub(crate) fn chunk_plan(ops: &[Arc<MetalOp>], max_ops: usize) -> (usize, bool) 
 }
 
 fn chunk_len_unmerged(ops: &[Arc<MetalOp>], max_ops: usize) -> usize {
-    let cap = pass_cap();
-    let fit = work::prefix(ops, if cap == 1 { 1 } else { max_ops.max(1) }).max(1).min(ops.len());
-    let mut end = 0;
-    let mut dispatches = 0usize;
-    while end < fit {
-        let dispatch = matches!(&*ops[end], MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_));
-        if dispatch && dispatches >= cap && end > 0 {
-            break;
-        }
-        dispatches += usize::from(dispatch);
-        end += 1;
-    }
-    end
+    work::prefix(ops, max_ops.max(1)).max(1).min(ops.len())
 }
 
 /// [`general_segments`] with `max_ops` ops per chunk at most.
@@ -614,10 +576,9 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
                 f();
             }
             let ops = &encoded_ops.0;
-            if work::encoder_fence() {
-                e.cb.serialize_encoders(victory_metal::events::Fence::new(e.device)?);
-                work::FENCED_BUFFERS.fetch_add(1, Ordering::Relaxed);
-            }
+            // The timeline orders every encoder of the command buffer by its
+            // queue's fence (`serialize_encoders`): draws, clears, copies and
+            // dispatches packed together run in order over untracked memory.
             let (cpu, offset) = e.ring.reserve(ring_bytes).ok_or_else(|| Error("ring slice too small for a chunk".into()))?;
             let mut ext = super::External {
                 cb: e.cb.clone(),
@@ -636,6 +597,7 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
             Ok(())
         });
         let report_ops = Sendable(chunk.clone());
+        let cap_ns = work::pack_cap(&chunk);
         let mut seg = Segment::new("title ops", Work::Encode { ring_bytes, groups, encode })
             .estimate(estimate)
             .write(None, move || {
@@ -644,6 +606,7 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
                     d.report(&cb, &report_ops.0);
                 }
             });
+        seg.cap_ns = cap_ns;
         seg.describe = Some(describe(&chunk, String::new()));
         seg.observe = Some(observer(chunk));
         out.push(seg);

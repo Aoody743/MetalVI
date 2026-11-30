@@ -28,12 +28,15 @@
 //!   lock, no wait per command buffer, concurrent dispatch between title
 //!   barriers, overlap between the queues); draws, clears, copies and
 //!   resolves go through `run_batch`'s encoding into timeline command
-//!   buffers, at most `VICTORY_METAL_EXEC_CHUNK_OPS` (256) ops each; only
-//!   buffer copies, read-backs, the ambient stand-in and traced dispatches
-//!   run through `MetalBackend::run` on the encoder thread.
-//!   `VICTORY_METAL_EXEC_COMPUTE=0` sends dispatches through `run_batch`'s
-//!   encoding too, `VICTORY_METAL_EXEC_DRAW=0` sends what would go there
-//!   through `MetalBackend::run`.
+//!   buffers, at most 256 ops a segment; only buffer copies, read-backs,
+//!   the ambient stand-in and traced dispatches run through
+//!   `MetalBackend::run` on the encoder thread.
+//! * The timeline batches consecutive ready segments into one command
+//!   buffer (every encoder ordered by the queue's fence) and cuts only
+//!   where the CPU must see a result (a fence signal, a value others wait
+//!   for, host work), before a GPU wait or a wait held on the CPU, or at
+//!   the estimated GPU time budget (`exec::Cut`; counted in the frame
+//!   split).
 //!
 //! Real title submissions have run on this module in the V0 runs only,
 //! when every dispatch still went through `run_batch` (fixed since).
@@ -118,7 +121,6 @@ fn timeline() -> Option<&'static Timeline> {
                     }
                 }),
             };
-            cfg.max_segments_per_cb = segments_per_cb();
             match Timeline::new(m.device.clone(), cfg, hooks) {
                 Ok(t) => {
                     for q in 0..2 {
@@ -199,21 +201,6 @@ pub(crate) fn gpu_idle_for_wiring() -> Option<victory_metal::exec::GpuIdle<'stat
     Some(idle)
 }
 
-/// Whether compute-only parts go straight into timeline command buffers
-/// (`VICTORY_METAL_EXEC_COMPUTE=0`: through `MetalBackend::run` as well).
-fn timeline_compute() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_EXEC_COMPUTE").as_deref() != Ok("0"))
-}
-
-/// Whether other encodable parts (draws, clears, copies) go into timeline
-/// command buffers too (`VICTORY_METAL_EXEC_DRAW=0`: through
-/// `MetalBackend::run`).
-fn timeline_draw() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_EXEC_DRAW").as_deref() != Ok("0"))
-}
-
 /// The timeline queue for a title queue type (D3D12_COMMAND_LIST_TYPE):
 /// compute (2) runs on the asynchronous compute queue, everything else on
 /// the graphics queue.
@@ -228,27 +215,6 @@ pub(crate) fn queue_of(kind: u32) -> QueueId {
 struct Owned<T>(T);
 // SAFETY: see above; each value is touched by one thread at a time.
 unsafe impl<T> Send for Owned<T> {}
-
-/// Segments a timeline command buffer may take (`VICTORY_METAL_EXEC_SEGMENTS`,
-/// default 1: segments are cut where the old path cuts command buffers).
-/// More: compute segments in a row on one queue share a command buffer,
-/// each its own encoder ordered by the queue's fence (~25 µs on the GPU)
-/// instead of a command buffer each (~300 µs of commit, event wait and
-/// completion, LAT-1: 1,400–3,500 command buffers a 3D frame). A segment
-/// with signals or bottom-of-pipe writes still ends its command buffer
-/// (they are due at its completion), closures (`Work::Encode`, draws) and
-/// host work keep their own, a later segment joins only if its waits are
-/// met, and the GPU-time estimate and group budgets still cut.
-fn segments_per_cb() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_METAL_EXEC_SEGMENTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .map_or(1, |n| n.min(256))
-    })
-}
 
 /// The timeline tag of a memory value at `address`: a 64-bit one (`wide`)
 /// is a tag apart from a 32-bit one at the same address (bit 63 set; title
@@ -273,7 +239,7 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
     // The one part that writes back (F44): the last with direct dispatches.
     let writes_back = parts
         .iter()
-        .rposition(|p| super::metal::exec_compute::has_direct(&p.3.commands, timeline_compute(), timeline_draw()));
+        .rposition(|p| super::metal::exec_compute::has_direct(&p.3.commands));
     let mut segments = Vec::with_capacity(n);
     for (k, (waits, taken, order, ops)) in parts.into_iter().enumerate() {
         // The part's ops cut by how each can run (`exec_compute::plan`):
@@ -299,7 +265,7 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
                         crate::queue::run_metal_checked(&mine.0)
                     })))
                 };
-                super::metal::exec_compute::plan(m, &ops.commands, timeline_compute(), timeline_draw(), writes_back == Some(k), before, host)
+                super::metal::exec_compute::plan(m, &ops.commands, writes_back == Some(k), before, host)
             }
             // Nothing for Metal (or no backend): only its waits and writes.
             // (An empty part used to be host work: it held its queue until
@@ -512,6 +478,8 @@ fn log_stats(t: &Timeline) {
         gpu_tag_waits = s.gpu_tag_waits,
         gpu_fence_waits = s.gpu_fence_waits,
         stale_label_holds = s.stale_label_holds,
+        segments = s.segments,
+        cuts = %exec::Cut::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.cuts[c as usize])).collect::<Vec<_>>().join(","),
         budget_stalls = s.budget_stalls,
         blocked_ms = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.ns[c as usize] / 1_000_000)).collect::<Vec<_>>().join(","),
         blocked_n = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.stretches[c as usize])).collect::<Vec<_>>().join(","),
@@ -551,6 +519,9 @@ pub(crate) fn split_counters() -> Option<super::metal_split::Timeline> {
         blocked_n: s.blocked.stretches,
         budget_stalls: s.budget_stalls,
         committed: [at(&s.committed, 0), at(&s.committed, 1)],
+        segments: s.segments,
+        cuts: s.cuts,
+        gpu_waits: s.gpu_fence_waits + s.gpu_tag_waits,
         cpu_held: s.cpu_held,
         fronts_held: s.fronts_held_at_present,
         carried_over: s.carried_over,
@@ -565,6 +536,7 @@ mod tests {
     #[test]
     fn split_causes_match_the_timeline() {
         assert_eq!(exec::Blocked::ALL.map(exec::Blocked::name), crate::backend::metal_split::CAUSES);
+        assert_eq!(exec::Cut::ALL.map(exec::Cut::name), crate::backend::metal_split::CUTS);
     }
 
     #[test]

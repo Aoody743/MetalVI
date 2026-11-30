@@ -46,6 +46,15 @@
 //! * Bottom-of-pipe writes run on the completion thread after the command
 //!   buffer completed, in submission order per queue (the same order the
 //!   synchronous path produces).
+//! * Consecutive ready segments share a command buffer
+//!   ([`Encoder::gather`]): every encoder in it is ordered by the queue's
+//!   `MTLFence`, and a command buffer after one whose last encoder updated
+//!   it waits for the fence. A command buffer is cut only where the CPU
+//!   must see a result (a fence signal, a value others wait for, host
+//!   work), before a GPU wait or a wait held on the CPU, or at the work
+//!   budgets (estimated GPU time well under the fuse, groups, ring);
+//!   [`Cut`] counts why. Several are in flight per queue, bounded by their
+//!   estimated GPU time ([`Config::in_flight_ns`]).
 //! * Each timeline queue holds one FIFO per logical (title) queue
 //!   ([`Segment::source_queue`]): segments of one title queue run in the
 //!   order given, FIFOs pass each other, and order between title queues
@@ -144,7 +153,8 @@ pub struct Config {
     pub queues: usize,
     /// The synchronous reference path (`VICTORY_METAL_SYNC=1`).
     pub sync: bool,
-    /// Command buffers in flight per queue.
+    /// Command buffers in flight per queue (8; the estimated GPU time in
+    /// flight, [`Config::in_flight_ns`], is the real bound).
     pub max_in_flight: u32,
     /// Estimated GPU time in flight per queue; a command buffer estimated
     /// over it runs alone.
@@ -168,30 +178,19 @@ pub struct Config {
     /// that cannot deadlock: the encoder is moving). While one is held,
     /// submissions are only bounded by [`Config::max_pending_total`].
     pub max_pending: usize,
-    /// Segments per command buffer.
+    /// Segments per command buffer (each segment's encoding is done before
+    /// the command buffer is committed: this bounds how long the GPU may
+    /// wait for the first of a batch).
     pub max_segments_per_cb: usize,
     /// Thread groups per command buffer (a segment over it runs alone).
     pub max_groups_per_cb: u64,
     /// Estimated GPU time one command buffer may gather (segments join
-    /// while their estimates fit). Separate from [`Config::in_flight_ns`]
-    /// since that went to 200 ms (11-29): it must not make one command
-    /// buffer gather 200 ms of work (`VICTORY_METAL_CB_MAX_MS`, 50).
+    /// while their estimates fit; a segment estimated over it runs alone).
+    /// Well under the fuse ([`Config::fuse_ns`], 250 ms in runs), so a
+    /// command buffer that ran ten times its estimate still completes
+    /// under it (`VICTORY_METAL_CB_MAX_MS`, 25).
     pub max_cb_ns: u64,
     pub barriers: BarrierPolicy,
-    /// Order consecutive all-compute command buffers of a queue by the
-    /// queue's `MTLFence` (GPU-only) instead of a wait on the chain event
-    /// (`VICTORY_METAL_EVENT_CHAIN=1`: always the event).
-    pub fence_chain: bool,
-    /// LAT-1 (`VICTORY_METAL_FENCE_CHAIN=all`, off by default; needs
-    /// [`Config::fence_chain`]): every command buffer's encoders (render,
-    /// blit and closure-encoded ones too, not only compute passes) are
-    /// ordered by the queue's fence ([`CommandBuffer::serialize_encoders`]),
-    /// and a command buffer after one whose last encoder updated it waits
-    /// for that fence instead of the chain event. In game a chain event wait
-    /// left the GPU idle 200–300 µs (p50) between two command buffers of a
-    /// queue that were both committed already; the fence, 25 µs. One with no
-    /// encoder still waits for the chain event (before its signals).
-    pub fence_chain_all: bool,
     pub faults: Faults,
     /// The unproducible-wait watchdog: a front held at a wait on the CPU,
     /// nothing in flight, nothing runnable, and no submission, CPU signal,
@@ -206,18 +205,12 @@ pub struct Config {
     pub max_pending_total: usize,
 }
 
-/// `VICTORY_METAL_FENCE_CHAIN`: `all` (or `1`) turns
-/// [`Config::fence_chain_all`] on; anything else, or unset, leaves it off.
-pub fn fence_chain_all_from(value: Option<&str>) -> bool {
-    matches!(value, Some("all" | "1"))
-}
-
 impl Default for Config {
     fn default() -> Self {
         Self {
             queues: 2,
             sync: false,
-            max_in_flight: 2,
+            max_in_flight: 8,
             // 50 ms held the 3D frames at ~2.9 s (the queue blocked on it
             // 53% of the wall clock, GPU 37% busy); 200 ms: ~2.4 s (11-29
             // runs E1, G2). The fuse still bounds each command buffer.
@@ -229,10 +222,8 @@ impl Default for Config {
             max_pending: 4096,
             max_segments_per_cb: 64,
             max_groups_per_cb: 1 << 16,
-            max_cb_ns: 50_000_000,
+            max_cb_ns: 25_000_000,
             barriers: BarrierPolicy::Title,
-            fence_chain: true,
-            fence_chain_all: false,
             faults: Faults::default(),
             watchdog_ms: 10_000,
             max_pending_total: 1 << 17,
@@ -242,35 +233,21 @@ impl Default for Config {
 
 impl Config {
     /// `VICTORY_METAL_SYNC`, `VICTORY_METAL_SERIAL`, `VICTORY_METAL_FUSE_MS`
-    /// (default 250), `VICTORY_METAL_INFLIGHT` (2), `VICTORY_METAL_INFLIGHT_MS`
-    /// (200), `VICTORY_METAL_HANG_MS` (2000), `VICTORY_METAL_ENCODER_STALL_MS`
-    /// (60000), `VICTORY_METAL_PASS_DISPATCHES` (segments per command buffer;
-    /// 0 = no count limit), `VICTORY_METAL_FENCE_CHAIN` (`all`: see
-    /// [`Config::fence_chain_all`]).
+    /// (default 250), `VICTORY_METAL_INFLIGHT_MS` (200),
+    /// `VICTORY_METAL_CB_MAX_MS` (25), `VICTORY_METAL_HANG_MS` (2000),
+    /// `VICTORY_METAL_ENCODER_STALL_MS` (60000).
     pub fn from_env() -> Self {
         let d = Self::default();
-        let per_cb = env_u64("VICTORY_METAL_PASS_DISPATCHES", d.max_segments_per_cb as u64);
         Self {
             sync: std::env::var("VICTORY_METAL_SYNC").as_deref() == Ok("1"),
             barriers: BarrierPolicy::from_env(),
-            fence_chain: std::env::var("VICTORY_METAL_EVENT_CHAIN").as_deref() != Ok("1"),
-            fence_chain_all: fence_chain_all_from(std::env::var("VICTORY_METAL_FENCE_CHAIN").ok().as_deref()),
             fuse_ns: env_u64("VICTORY_METAL_FUSE_MS", 250).max(1) * 1_000_000,
-            max_in_flight: env_u64("VICTORY_METAL_INFLIGHT", 2).clamp(1, 16) as u32,
             in_flight_ns: env_u64("VICTORY_METAL_INFLIGHT_MS", 200).max(1) * 1_000_000,
-            max_cb_ns: env_u64("VICTORY_METAL_CB_MAX_MS", 50).max(1) * 1_000_000,
+            max_cb_ns: env_u64("VICTORY_METAL_CB_MAX_MS", 25).max(1) * 1_000_000,
             hang_ms: env_u64("VICTORY_METAL_HANG_MS", 2000).max(1),
             encoder_stall_ms: env_u64("VICTORY_METAL_ENCODER_STALL_MS", 60_000).max(1),
-            max_segments_per_cb: if per_cb == 0 { usize::MAX } else { per_cb as usize },
             ..d
         }
-    }
-
-    /// This configuration with [`Config::fence_chain_all`] from
-    /// `VICTORY_METAL_FENCE_CHAIN` (tests that build their own
-    /// configuration run under either chain this way).
-    pub fn chain_from_env(self) -> Self {
-        Self { fence_chain_all: fence_chain_all_from(std::env::var("VICTORY_METAL_FENCE_CHAIN").ok().as_deref()), ..self }
     }
 }
 
@@ -411,10 +388,16 @@ pub struct Segment {
     pub writes: Vec<Write>,
     /// Estimated GPU time (budgeting only; never a reason to refuse).
     pub estimate_ns: u64,
+    /// At most this much estimated GPU time in the command buffer that
+    /// holds this segment (0: [`Config::max_cb_ns`] only): learned indirect
+    /// operations, whose cost depends on GPU-written arguments, keep the
+    /// packing guard's smaller budget when batched with others.
+    pub cap_ns: u64,
     /// Told the measured GPU time of the segment's command buffer once it
-    /// completed (the whole buffer's: exact when it holds one segment);
+    /// completed (the whole buffer's, with its estimate and how many
+    /// segments shared it: exact for this segment when it held one);
     /// also after a stop when the time was measured (a fused buffer).
-    pub observe: Option<Box<dyn FnOnce(u64) + Send>>,
+    pub observe: Option<Observe>,
     /// What the work is, for the report of a safety stop while its command
     /// buffer is in flight (which ops and programs a hung buffer holds).
     pub describe: Option<Describe>,
@@ -444,6 +427,7 @@ impl Segment {
             signals: Vec::new(),
             writes: Vec::new(),
             estimate_ns: 0,
+            cap_ns: 0,
             observe: None,
             describe: None,
             before: None,
@@ -493,16 +477,63 @@ impl Segment {
             Work::None | Work::Host(_) => 0,
         }
     }
-    /// Whether the command buffer ends after this segment: writes are due
-    /// when it completes. Without serialized encoders (`serial`, the
-    /// queue's fence orders every encoder, [`Config::fence_chain_all`])
-    /// signals and closures also end it; with them a signal is encoded
-    /// where the segment ends and a closure's encoders are ordered like the
-    /// rest, so both share the command buffer with what follows (P1: about
-    /// 1,200 command buffers a 3D frame did 50-100 µs of GPU work each and
-    /// waited about 0.5 ms each, 2026-11-29 M4 trace).
-    fn ends_cb(&self, serial: bool) -> bool {
-        !self.writes.is_empty() || (!serial && (!self.signals.is_empty() || matches!(self.work, Work::Encode { .. })))
+    /// Whether the command buffer ends after this segment because the CPU
+    /// must see what it did: a fence signal (title threads wait for it on
+    /// the CPU, and while the queue has writes out it is given by the
+    /// completion thread) or a bottom-of-pipe write of a value others wait
+    /// for. Writes of no such value (recycling, reports) are done when the
+    /// command buffer completes, a little later: nothing waits for them.
+    /// Every encoder of a command buffer is ordered by the queue's fence, so
+    /// closures and compute passes share command buffers in order (P1:
+    /// about 1,200 command buffers a 3D frame did 50-100 µs of GPU work each
+    /// and waited about 0.5 ms each, 2026-11-29 M4 trace).
+    fn ends_cb(&self) -> bool {
+        !self.signals.is_empty() || self.writes.iter().any(|w| w.tag.is_some())
+    }
+}
+
+/// [`Segment::observe`]: told what its command buffer measured.
+pub type Observe = Box<dyn FnOnce(Observed) + Send>;
+
+/// What a segment's command buffer measured ([`Segment::observe`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Observed {
+    /// GPU time of the whole command buffer (0: failed or not measured).
+    pub gpu_ns: u64,
+    /// The estimates of all its segments, summed.
+    pub estimate_ns: u64,
+    /// Segments in it with an observer (1: this segment's time alone).
+    pub shared: usize,
+}
+
+/// Why a command buffer was cut after its last segment ([`Stats::cuts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// The CPU must see what the last segment did ([`Segment::ends_cb`]).
+    Observe = 0,
+    /// The next segment is host work (run on the CPU, queue idle).
+    Host = 1,
+    /// The next segment needs a GPU wait (put at a command buffer's start).
+    GpuWait = 2,
+    /// The next segment is held at a wait on the CPU.
+    Held = 3,
+    /// The estimated GPU time budget ([`Config::max_cb_ns`], a segment's
+    /// [`Segment::cap_ns`]).
+    Time = 4,
+    /// The thread-group budget ([`Config::max_groups_per_cb`]).
+    Groups = 5,
+    /// [`Config::max_segments_per_cb`].
+    Segments = 6,
+    /// Nothing more was ready on the queue.
+    Drained = 7,
+    /// A quarter of the queue's ring ([`Config::ring_bytes`]).
+    Ring = 8,
+}
+
+impl Cut {
+    pub const ALL: [Cut; 9] = [Cut::Observe, Cut::Host, Cut::GpuWait, Cut::Held, Cut::Time, Cut::Groups, Cut::Segments, Cut::Drained, Cut::Ring];
+    pub fn name(self) -> &'static str {
+        ["observe", "host", "gpu_wait", "held", "time", "groups", "segments", "drained", "ring"][self as usize]
     }
 }
 
@@ -587,6 +618,10 @@ pub struct Interval {
 pub struct Stats {
     /// Command buffers committed, per queue.
     pub committed: Vec<u64>,
+    /// Segments in them (over all queues): segments per command buffer.
+    pub segments: u64,
+    /// Command buffers cut, by why ([`Cut`]).
+    pub cuts: [u64; 9],
     /// Highest number in flight seen, per queue.
     pub max_in_flight: Vec<u32>,
     /// Fence waits put on the GPU.
@@ -897,9 +932,9 @@ type Encoded = (
     CommandBuffer,
     bool,
     Vec<(Vec<(FenceId, u64)>, bool, Vec<Write>)>,
-    Vec<(FenceId, u64)>,
-    Vec<(TagId, u64)>,
-    Vec<Box<dyn FnOnce(u64) + Send>>,
+    Vec<(FenceId, u64, Writer)>,
+    Vec<(TagId, u64, Writer)>,
+    Vec<Observe>,
     Vec<Describe>,
 );
 
@@ -914,7 +949,9 @@ struct Flight {
     /// Per segment: its signals, whether the CPU signals them (after the
     /// writes), and its bottom-of-pipe writes.
     done: Vec<(Vec<(FenceId, u64)>, bool, Vec<Write>)>,
-    observers: Vec<Box<dyn FnOnce(u64) + Send>>,
+    observers: Vec<Observe>,
+    /// The estimates of its segments, summed (not capped).
+    cb_estimate_ns: u64,
     has_writes: bool,
     ring: ring::Token,
     /// When it was committed (`VICTORY_METAL_CB_TRACE`).
@@ -1211,8 +1248,9 @@ impl Inner {
         // so a fused command buffer and those beside it are named; and the
         // command buffer that failed itself (a GPU fault: no time, 0).
         if measured != 0 || !self.is_stopped() || failed {
+            let seen = Observed { gpu_ns: measured, estimate_ns: flight.cb_estimate_ns, shared: flight.observers.len() };
             for observe in flight.observers {
-                observe(measured);
+                observe(seen);
             }
         }
         if !self.is_stopped() {
@@ -2413,37 +2451,15 @@ impl Encoder {
             self.unblock(q);
             return self.host(q, i);
         }
-        // Gather segments of the same FIFO for one command buffer.
-        let writer = Writer::Queue(q, self.lanes[q][i].key);
-        let mut segs = vec![self.lanes[q][i].fifo.pop_front().expect("front exists")];
         let gpu_at: Vec<usize> = gpu_waits.iter().map(|w| w.3).collect();
-        let mut groups = segs[0].groups();
-        let mut estimate = segs[0].estimate_ns;
-        let mut ring_bytes = segs[0].ring_bytes();
-        let serial = cfg.fence_chain && cfg.fence_chain_all;
-        while !segs.last().expect("one").ends_cb(serial) && segs.len() < cfg.max_segments_per_cb {
-            let Some(next) = self.lanes[q][i].fifo.front() else { break };
-            if matches!(next.work, Work::Host(_)) || (!serial && matches!(next.work, Work::Encode { .. })) {
-                break;
-            }
-            // Later segments join only if their waits are met on the CPU.
-            if !next.waits.is_empty() && !matches!(self.ready(next), Ready::Now(ref w) if w.is_empty()) {
-                break;
-            }
-            let g = next.groups();
-            if groups.saturating_add(g) > cfg.max_groups_per_cb || estimate + next.estimate_ns > cfg.in_flight_ns.min(cfg.max_cb_ns) {
-                break;
-            }
-            groups += g;
-            estimate += next.estimate_ns;
-            ring_bytes += next.ring_bytes();
-            segs.push(self.lanes[q][i].fifo.pop_front().expect("front exists"));
-        }
+        let (mut segs, lanes_of, cut) = self.gather(q, i);
         let n = segs.len();
+        let estimate: u64 = segs.iter().map(|s| s.estimate_ns).fold(0, u64::saturating_add);
+        let ring_bytes: usize = segs.iter().map(Segment::ring_bytes).sum();
         let label = segs[0].label;
         let put_back = |this: &mut Self, segs: Vec<Segment>| {
-            for s in segs.into_iter().rev() {
-                this.lanes[q][i].fifo.push_front(s);
+            for (s, &l) in segs.into_iter().zip(&lanes_of).rev() {
+                this.lanes[q][l].fifo.push_front(s);
             }
         };
         // Ring space.
@@ -2467,9 +2483,15 @@ impl Encoder {
             }
         };
         self.unblock(q);
-        for (k, s) in segs.iter().enumerate() {
-            self.note_passed(q, i, s, if k == 0 { &gpu_at } else { &[] });
+        for (k, (s, &l)) in segs.iter().zip(&lanes_of).enumerate() {
+            self.note_passed(q, l, s, if k == 0 { &gpu_at } else { &[] });
         }
+        {
+            let mut st = lock(&inner.stats);
+            st.cuts[cut as usize] += 1;
+            st.segments += n as u64;
+        }
+        let writers: Vec<Writer> = lanes_of.iter().map(|&l| Writer::Queue(q, self.lanes[q][l].key)).collect();
         let callbacks = Instant::now();
         for s in &mut segs {
             if let Some(f) = s.before.take() {
@@ -2493,20 +2515,18 @@ impl Encoder {
             .collect();
         let mut slice = if ring_bytes == 0 { RingSlice::empty(lock(&qs.ring).buffer.clone()) } else { lock(&qs.ring).slice(&token) };
         let _pool = Pool::new();
-        let compute = |s: &Segment| matches!(&s.work, Work::Compute(items) if !items.is_empty());
-        // `fence_chain_all`: every encoder of every command buffer is ordered
-        // by the queue's fence; the command buffer before updated it last if
-        // it had any encoder (`fenced`). Otherwise only all-compute command
-        // buffers chain by the fence.
-        let all = cfg.fence_chain && cfg.fence_chain_all;
-        let mut this_fenced = segs.iter().all(compute);
-        let fence_first = cfg.fence_chain && self.fenced[q] && (all || compute(&segs[0]));
+        // Every encoder of every command buffer is ordered by the queue's
+        // fence (Metal orders none of them over memory reached by address);
+        // a command buffer after one whose last encoder updated it
+        // (`fenced`) waits for the fence, not the chain event (LAT-1: an
+        // event wait left the GPU idle 200-300 us between two command
+        // buffers of a queue that were both committed; the fence, 25 us).
+        let mut this_fenced = false;
+        let fence_first = self.fenced[q];
         let mut chain_kind = "first";
         let encoded = (|| -> Result<Encoded> {
             let cb = qs.queue.command_buffer()?;
-            if all {
-                cb.serialize_encoders(qs.fence.clone());
-            }
+            cb.serialize_encoders(qs.fence.clone());
             let seq = self.seq[q] + 1;
             if seq > 1 && !fence_first {
                 cb.encode_wait(&qs.chain, seq - 1);
@@ -2519,7 +2539,7 @@ impl Encoder {
             // ordered after the one before it: it waits for the chain event
             // before its first signal (and before its own chain and done
             // signals, which say everything before them finished).
-            let mut chain_waited = !(all && fence_first && seq > 1);
+            let mut chain_waited = !(fence_first && seq > 1);
             let mut wait_if_unfenced = |cb: &CommandBuffer| {
                 if !chain_waited && cb.serialized_encoders() == 0 {
                     cb.encode_wait(&qs.chain, seq - 1);
@@ -2542,24 +2562,25 @@ impl Encoder {
             let mut encoders = 0usize;
             let mut observers = Vec::new();
             let mut describes = Vec::new();
-            for mut s in segs {
+            // A bottom-of-pipe write of an earlier segment of this command
+            // buffer runs when it completes: a later signal is then given
+            // by the completion thread too, after it.
+            let mut writes_before = false;
+            for (mut s, writer) in segs.into_iter().zip(writers) {
                 observers.extend(s.observe.take());
                 describes.extend(s.describe.take());
                 match s.work {
                     Work::None | Work::Host(_) => {}
                     Work::Compute(items) => {
                         has_work |= !items.is_empty();
-                        // Encoders of one command buffer are ordered by the
-                        // queue's fence (untracked memory); under
-                        // `fence_chain_all` the serial fence (the same one)
-                        // does the wait and update.
-                        let (wait, update) = if all { (None, None) } else { ((encoders > 0 || fence_first).then_some(&qs.fence), Some(&qs.fence)) };
-                        let plan = barrier::encode(&cb, &items, cfg.barriers, &mut slice, wait, update)?;
+                        // The serial fence (the queue's) does the wait and
+                        // update.
+                        let plan = barrier::encode(&cb, &items, cfg.barriers, &mut slice, None, None)?;
                         let mut st = lock(&inner.stats);
                         st.barriers += plan.barriers;
                         st.barriers_elided += plan.elided;
                         st.barriers_from_ranges += plan.from_ranges;
-                        st.encoder_fences += u64::from(wait.is_some() || (all && (encoders > 0 || fence_first)));
+                        st.encoder_fences += u64::from(encoders > 0 || fence_first);
                         encoders += 1;
                     }
                     Work::Encode { encode, .. } => {
@@ -2571,7 +2592,8 @@ impl Encoder {
                         encoders += 1;
                     }
                 }
-                let cpu = !s.writes.is_empty() || qs.writes_out.load(Ordering::Acquire) > 0;
+                writes_before |= !s.writes.is_empty();
+                let cpu = writes_before || qs.writes_out.load(Ordering::Acquire) > 0;
                 for &(fence, value) in &s.signals {
                     let (event, _) = inner.fence(fence)?;
                     if cpu {
@@ -2580,17 +2602,15 @@ impl Encoder {
                         wait_if_unfenced(&cb);
                         cb.encode_signal(&event, value);
                     }
-                    signalled.push((fence, value));
+                    signalled.push((fence, value, writer));
                 }
-                tagged.extend(s.writes.iter().filter_map(|w| w.tag));
+                tagged.extend(s.writes.iter().filter_map(|w| w.tag).map(|(t, v)| (t, v, writer)));
                 done.push((s.signals, cpu, s.writes));
             }
             wait_if_unfenced(&cb);
-            if all {
-                // Its last encoder updated the queue's fence: the next
-                // command buffer can wait for that instead of the event.
-                this_fenced = cb.serialized_encoders() > 0;
-            }
+            // Its last encoder updated the queue's fence: the next command
+            // buffer can wait for that instead of the event.
+            this_fenced = cb.serialized_encoders() > 0;
             cb.encode_signal(&qs.chain, seq);
             cb.encode_signal(&qs.done, seq);
             Ok((cb, has_work, done, signalled, tagged, observers, describes))
@@ -2645,11 +2665,11 @@ impl Encoder {
             qs.writes_out.fetch_add(1, Ordering::AcqRel);
         }
         lock(&inner.flying).push((q, seq, label, describes));
-        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() }, keeps: keeps.clone(), chain: chain_kind };
+        let flight = Flight { seq, cb: cb.clone(), label, estimate_ns: estimate.min(cfg.in_flight_ns), cb_estimate_ns: estimate, has_work, done, observers, has_writes, ring: token, committed: { if cb_trace() { trace_epoch(); } Instant::now() }, keeps: keeps.clone(), chain: chain_kind };
         if cfg.sync {
             cb.commit();
             drop(commits);
-            self.enqueued(writer, &signalled, &tagged);
+            self.enqueued(&signalled, &tagged);
             inner.complete(q, flight);
         } else {
             // Hand over before commit: a command buffer nobody finishes is
@@ -2679,7 +2699,7 @@ impl Encoder {
             if let Some(f) = lock(&inner.after_commit).as_ref() {
                 f(&inner, q);
             }
-            self.enqueued(writer, &signalled, &tagged);
+            self.enqueued(&signalled, &tagged);
         }
         {
             let mut st = lock(&inner.stats);
@@ -2693,12 +2713,91 @@ impl Encoder {
         true
     }
 
+    /// The segments of the queue's next command buffer, from the front of
+    /// FIFO `i` (its waits met or put on the GPU), with the FIFO each came
+    /// from and why the command buffer ends after them ([`Cut`]). In order
+    /// within each FIFO; once FIFO `i` has nothing more, the fronts of the
+    /// queue's other FIFOs join while they can (order between title queues
+    /// comes only from their waits and signals, so one after the other in a
+    /// command buffer is one of the orders allowed). A later segment joins
+    /// only with every wait met on the CPU: a GPU wait goes at a command
+    /// buffer's start. Never host work. Within the estimated GPU time
+    /// ([`Config::max_cb_ns`], [`Segment::cap_ns`]), group and ring (a
+    /// quarter of it) budgets: a segment over them runs alone.
+    fn gather(&mut self, q: QueueId, i: usize) -> (Vec<Segment>, Vec<usize>, Cut) {
+        let inner = self.inner.clone();
+        let cfg = &inner.cfg;
+        let cap = |s: &Segment| if s.cap_ns == 0 { cfg.max_cb_ns } else { s.cap_ns.min(cfg.max_cb_ns) };
+        let first = self.lanes[q][i].fifo.pop_front().expect("front exists");
+        let mut groups = first.groups();
+        let mut estimate = first.estimate_ns;
+        let mut ring = first.ring_bytes();
+        let mut budget = cap(&first).min(cfg.in_flight_ns);
+        let mut segs = vec![first];
+        let mut lanes_of = vec![i];
+        let mut lane = i;
+        let cut = loop {
+            if segs.last().expect("one").ends_cb() {
+                break Cut::Observe;
+            }
+            if segs.len() >= cfg.max_segments_per_cb {
+                break Cut::Segments;
+            }
+            // The next segment: FIFO `lane`'s front, or once it has none,
+            // another FIFO's (round robin after `i`) whose front could join.
+            if self.lanes[q][lane].fifo.is_empty() {
+                let n = self.lanes[q].len();
+                let other = (1..n).map(|k| (i + k) % n).find(|&l| {
+                    self.lanes[q][l].fifo.front().is_some_and(|s| {
+                        !matches!(s.work, Work::Host(_)) && (s.waits.is_empty() || matches!(self.ready(s), Ready::Now(ref w) if w.is_empty()))
+                    })
+                });
+                match other {
+                    Some(l) => lane = l,
+                    None => break Cut::Drained,
+                }
+            }
+            let next = self.lanes[q][lane].fifo.front().expect("checked");
+            if matches!(next.work, Work::Host(_)) {
+                break Cut::Host;
+            }
+            if !next.waits.is_empty() {
+                match self.ready(next) {
+                    Ready::Now(w) if w.is_empty() => {}
+                    Ready::Now(_) => break Cut::GpuWait,
+                    Ready::Held => break Cut::Held,
+                }
+            }
+            let g = next.groups();
+            if groups.saturating_add(g) > cfg.max_groups_per_cb {
+                break Cut::Groups;
+            }
+            let r = next.ring_bytes();
+            if ring + r > cfg.ring_bytes / 4 {
+                break Cut::Ring;
+            }
+            let joined = budget.min(cap(next));
+            if estimate.saturating_add(next.estimate_ns) > joined {
+                break Cut::Time;
+            }
+            budget = joined;
+            ring += r;
+            groups += g;
+            estimate += next.estimate_ns;
+            // A held front of another FIFO that can run now: its hold ends.
+            self.note_unheld(q, lane);
+            segs.push(self.lanes[q][lane].fifo.pop_front().expect("front exists"));
+            lanes_of.push(lane);
+        };
+        (segs, lanes_of, cut)
+    }
+
     /// Signals and tag writes of a command buffer just committed may now be
     /// waited for on the GPU.
-    /// `writer`: who committed them (the wait graph's last writer).
-    fn enqueued(&self, writer: Writer, signalled: &[(FenceId, u64)], tagged: &[(TagId, u64)]) {
+    /// With each, who committed it (the wait graph's last writer).
+    fn enqueued(&self, signalled: &[(FenceId, u64, Writer)], tagged: &[(TagId, u64, Writer)]) {
         let mut fences = lock(&self.inner.fences);
-        for &(fence, value) in signalled {
+        for &(fence, value, writer) in signalled {
             if let Some(f) = fences.get_mut(&fence) {
                 f.enqueued = f.enqueued.max(value);
                 f.writer = writer;
@@ -2706,7 +2805,7 @@ impl Encoder {
         }
         drop(fences);
         let mut tags = lock(&self.inner.tags);
-        for &(tag, value) in tagged {
+        for &(tag, value, writer) in tagged {
             if let Some(t) = tags.get_mut(&tag) {
                 if value < t.enqueued {
                     t.rising = false;
@@ -2749,7 +2848,7 @@ impl Encoder {
         for w in s.writes {
             (w.action)();
             if let Some((tag, value)) = w.tag {
-                self.enqueued(writer, &[], &[(tag, value)]);
+                self.enqueued(&[], &[(tag, value, writer)]);
                 if let Some(t) = lock(&inner.tags).get(&tag)
                     && t.event.signaled_value() < value
                 {
@@ -2763,7 +2862,7 @@ impl Encoder {
                     if event.signaled_value() < value {
                         event.signal(value);
                     }
-                    self.enqueued(writer, &[(fence, value)], &[]);
+                    self.enqueued(&[(fence, value, writer)], &[]);
                     (inner.hooks.fence_reached)(fence, value);
                 }
                 Err(e) => inner.fault(format!("fence event: {e}")),

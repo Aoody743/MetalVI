@@ -24,7 +24,10 @@
 //!   (`gpu_union_ms`; approximate when completions arrive out of order).
 //! * **Timeline** (EXEC=1): its own encoding (`e_core_ms`: encoder time not
 //!   in the owner's closures nor at the commit gate), blocked stretches by
-//!   cause (`b_<cause>_ms`, `b_<cause>_n`), command buffers committed.
+//!   cause (`b_<cause>_ms`, `b_<cause>_n`), command buffers committed
+//!   (`committed`, `cbs_per_frame`), segments per command buffer
+//!   (`segs_per_cb`), waits put on the GPU (`gpu_waits`) and held on the CPU
+//!   (`cpu_held`), command buffer cuts by why (`cut_<why>`).
 //! * **Residency commits**: the three waits and the commit (`res_*`).
 //!
 //! The line formats are in `docs/switches.md` and parsed by
@@ -62,6 +65,10 @@ const TIMELINE: usize = 1;
 
 /// Timeline blocked causes (`victory_metal::exec::Blocked`, same order).
 pub(crate) const CAUSES: [&str; 6] = ["inflight_cbs", "inflight_ns", "ring", "host_idle", "held", "commit_gate"];
+
+/// Why timeline command buffers were cut (`victory_metal::exec::Cut`, same
+/// order).
+pub(crate) const CUTS: [&str; 9] = ["observe", "host", "gpu_wait", "held", "time", "groups", "segments", "drained", "ring"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -313,6 +320,12 @@ pub(crate) struct Timeline {
     pub(crate) blocked_n: [u64; 6],
     pub(crate) budget_stalls: u64,
     pub(crate) committed: [u64; 2],
+    /// Segments in those command buffers.
+    pub(crate) segments: u64,
+    /// Command buffers cut, by why ([`CUTS`]).
+    pub(crate) cuts: [u64; 9],
+    /// Waits put on the GPU (fence and memory).
+    pub(crate) gpu_waits: u64,
     /// Segments held at a wait on the CPU (S3a: per frame in the line).
     pub(crate) cpu_held: u64,
     /// FIFO fronts held at waits at presents.
@@ -336,6 +349,9 @@ impl Timeline {
             blocked_n: std::array::from_fn(|i| d(self.blocked_n[i], before.blocked_n[i])),
             budget_stalls: d(self.budget_stalls, before.budget_stalls),
             committed: std::array::from_fn(|i| d(self.committed[i], before.committed[i])),
+            segments: d(self.segments, before.segments),
+            cuts: std::array::from_fn(|i| d(self.cuts[i], before.cuts[i])),
+            gpu_waits: d(self.gpu_waits, before.gpu_waits),
             cpu_held: d(self.cpu_held, before.cpu_held),
             fronts_held: d(self.fronts_held, before.fronts_held),
             carried_over: d(self.carried_over, before.carried_over),
@@ -354,6 +370,11 @@ impl Timeline {
         self.budget_stalls += o.budget_stalls;
         self.committed[0] += o.committed[0];
         self.committed[1] += o.committed[1];
+        self.segments += o.segments;
+        for i in 0..9 {
+            self.cuts[i] += o.cuts[i];
+        }
+        self.gpu_waits += o.gpu_waits;
         self.cpu_held += o.cpu_held;
         self.fronts_held += o.fronts_held;
         self.carried_over += o.carried_over;
@@ -474,11 +495,14 @@ impl Frame {
         let tl = &self.tl;
         let _ = write!(
             s,
-            " e_core_ms={:.1} e_host_ms={:.1} committed=[{},{}] budget_stalls={} cpu_held={} fronts_held_at_present={} carried_over={} silent_passes={}",
+            " e_core_ms={:.1} e_host_ms={:.1} committed=[{},{}] cbs_per_frame={:.1} segs_per_cb={:.2} gpu_waits={} budget_stalls={} cpu_held={} fronts_held_at_present={} carried_over={} silent_passes={}",
             ms(tl.core_ns()),
             ms(tl.host_ns),
             tl.committed[0],
             tl.committed[1],
+            (tl.committed[0] + tl.committed[1]) as f64 / self.frames.max(1) as f64,
+            tl.segments as f64 / (tl.committed[0] + tl.committed[1]).max(1) as f64,
+            tl.gpu_waits,
             tl.budget_stalls,
             tl.cpu_held,
             tl.fronts_held,
@@ -487,6 +511,9 @@ impl Frame {
         );
         for (c, name) in CAUSES.iter().enumerate() {
             let _ = write!(s, " b_{name}_ms={:.1} b_{name}_n={}", ms(tl.blocked_ns[c]), tl.blocked_n[c]);
+        }
+        for (c, name) in CUTS.iter().enumerate() {
+            let _ = write!(s, " cut_{name}={}", tl.cuts[c]);
         }
         let r = &self.t.res;
         let _ = write!(
@@ -766,6 +793,9 @@ mod tests {
             "e_present_ms=0.0 ",
             "stalls=1 ",
             "b_commit_gate_ms=0.0 b_commit_gate_n=0 ",
+            "cbs_per_frame=0.0 segs_per_cb=0.00 gpu_waits=0 ",
+            "cut_observe=0 ",
+            "cut_drained=0 ",
             "res_n=0",
         ] {
             assert!(line.contains(want), "{want} not in {line}");

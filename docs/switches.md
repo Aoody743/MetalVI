@@ -4,7 +4,7 @@
 > 本表只做静态源码扫描：未设置时的默认值依据代码模式推断，推断不出的条目标记为“未判定”，需人工核对。注释/语义取自开关所在位置上方的源码注释。
 > 其中 44 行的默认值和说明由 `metal-backend/tools/switches_manual.py` 手工核对过（标“手工核对”或“手工补录”）。
 
-开关总数：**312**；按分组统计见下。脚本自身变量见文末单独一节。
+开关总数：**302**；按分组统计见下。脚本自身变量见文末单独一节。
 
 ## 类别（S0，2026-11-30）
 
@@ -20,14 +20,14 @@
 | 诊断 | 120 |
 | 安全 | 37 |
 | 配置 | 16 |
-| 行为 | 139 |
-| 　行为（metal） | 45 |
+| 行为 | 129 |
+| 　行为（metal） | 35 |
 | 　行为（translator） | 15 |
 | 　行为（runtime） | 14 |
 | 　行为（d3d12） | 58 |
 | 　行为（debug） | 7 |
 
-默认路径上真正起作用的行为开关（metal + translator + runtime）：**74** 个，见下表。`d3d12` 的 58 个只在 D3D12 主机路径上起作用，那条路径整体退役时一起删除。
+默认路径上真正起作用的行为开关（metal + translator + runtime）：**64** 个，见下表。`d3d12` 的 58 个只在 D3D12 主机路径上起作用，那条路径整体退役时一起删除。
 
 | 开关 | 路径 | S3 之后能不能删 |
 |---|---|---|
@@ -38,26 +38,17 @@
 | `VICTORY_METAL_ARCHIVE_SAVE_SECS` | metal | 调参；可固定。 |
 | `VICTORY_METAL_BATCH_WIRING` | metal | 默认关的实验；S3 后删除。 |
 | `VICTORY_METAL_CPU_CUTS` | metal | 跟随 Metal 默认；D3D12 路径删除时一起删。 |
-| `VICTORY_METAL_CUT_EVERY_PASS` | metal | S3b 后删除。 |
 | `VICTORY_METAL_DISPATCH_SEGMENTS` | metal | S3 后看 6b82 是否还需要分段；需要就固定。 |
-| `VICTORY_METAL_ENCODER_FENCE` | metal | S3b：按语义排序后删除。 |
-| `VICTORY_METAL_EVENT_CHAIN` | metal | S3b：按语义排序后删除。 |
-| `VICTORY_METAL_EXEC_CHUNK_OPS` | metal | S3b 后删除（粒度由新结构决定）。 |
-| `VICTORY_METAL_EXEC_COMPUTE` | metal | S3 后删除（时间线只有一种形式）。 |
-| `VICTORY_METAL_EXEC_DRAW` | metal | S3 后删除。 |
-| `VICTORY_METAL_EXEC_SEGMENTS` | metal | S3b 粒度重做后由新结构取代，删除。 |
-| `VICTORY_METAL_FENCE_CHAIN` | metal | S3b：按语义排序后删除。 |
 | `VICTORY_METAL_GPU_DETILE_MIN_KB` | metal | 调参；可固定。 |
-| `VICTORY_METAL_INDIRECT_LEARN` | metal | S6 前定默认，之后删除开关。 |
+| `VICTORY_METAL_INDIRECT_LEARN` | metal | 默认已改为学习间接 dispatch（S3b 批量提交，打包守卫下；间接 draw 仍不学）；S6 前删除开关。 |
 | `VICTORY_METAL_INDIRECT_RECTS` | metal | 默认关的实验；可删除。 |
 | `VICTORY_METAL_INDIRECT_UNCUT` | metal | 风险配置；S3 后决定转默认或删除。 |
-| `VICTORY_METAL_INFLIGHT` | metal | S3 后保留为调参或固定，倾向固定。 |
 | `VICTORY_METAL_MEMORY_VIEWS` | metal | 调参（视图数）；S4 后固定。 |
 | `VICTORY_METAL_MIRROR_EVICT` | metal | 默认关；S4 前定。 |
 | `VICTORY_METAL_MIRROR_IDLE_FRAMES` | metal | 调参；S4 后固定。 |
 | `VICTORY_METAL_PACK_HEAVY_US` | metal | S6 调参；S3 后可固定。 |
 | `VICTORY_METAL_PACK_MS` | metal | S6 调参；S3 后可固定。 |
-| `VICTORY_METAL_PASS_DISPATCHES` | metal | S3b 后删除（命令缓冲粒度重做）。 |
+| `VICTORY_METAL_PASS_DISPATCHES` | metal | 执行时间线已不读（S3b 批量提交，2026-11-30）；只剩旧的同步路径（宿主工作和测试）在读，旧路径退役时删除。 |
 | `VICTORY_METAL_PASS_MERGE_DRAWS` | metal | 调参；S3b 后固定。 |
 | `VICTORY_METAL_PASS_MERGE_SLOW_MS` | metal | 调参；S3b 后固定。 |
 | `VICTORY_METAL_PREBUILD_THREADS` | metal | 调参；可保留为性能参数。 |
@@ -65,7 +56,6 @@
 | `VICTORY_METAL_PREP_EAGER` | metal | 默认关的旧实验；现在就可以删除。 |
 | `VICTORY_METAL_PREWIRE_SECTIONS` | metal | 默认开；验证过可删（S0 未删：和驻留/卡死排查相关，留待 S3）。 |
 | `VICTORY_METAL_RECTS` | metal | 实验（矩形画成三角形）；可删除。 |
-| `VICTORY_METAL_SLOT_CACHE` | metal | 跟随时间线默认；S3 后删除。 |
 | `VICTORY_METAL_TARGET_SNAPSHOT` | metal | 默认关；S1 判据可以验证后定。 |
 | `VICTORY_METAL_TEXTURE_RECHECK_MB` | metal | 调参；S4 纹理版本模型后删除。 |
 | `VICTORY_METAL_TEXTURE_RECHECK_MS` | metal | 调参；S4 纹理版本模型后删除。 |
@@ -153,10 +143,6 @@
 | `VICTORY_ENTRY_LIBS` | 诊断 | 未设置：不等于该值（默认非该分支） [== Ok("...")] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_entry_compile_tests.rs:70 | direct |
 | `VICTORY_ENTRY_ARCHIVE` | 诊断 | 未设置：分支跳过（可选路径，不启用） [if let Ok/Some] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_entry_compile_tests.rs:73 | direct |
 | `VICTORY_ENTRY_SHADERS` | 诊断 | 未设置：走 else 分支（提前返回，功能不启用） [tuple else] | The pixel shaders of the package's rectangle pipelines, translated as `Shader::rect_translated` translates them (with `set_rect_primitive_varying`), from console containers in `VICTORY_ENTRY_SHADERS` (`<hash>.pixel.cdxil`, the names in t… | crates/victory-gpu/src/backend/metal_entry_compile_tests.rs:149 | direct |
-| `VICTORY_METAL_EXEC_COMPUTE` | 行为（metal） | 未设置：None / 空（可选） [bare read] | Whether compute-only parts go straight into timeline command buffers (`VICTORY_METAL_EXEC_COMPUTE=0`: through `MetalBackend::run` as well). | crates/victory-gpu/src/backend/metal_exec.rs:209 | direct |
-| `VICTORY_METAL_EXEC_DRAW` | 行为（metal） | 未设置：走 else 分支（提前返回，功能不启用） [tuple else] | Whether other encodable parts (draws, clears, copies) go into timeline command buffers too (`VICTORY_METAL_EXEC_DRAW=0`: through `MetalBackend::run`). | crates/victory-gpu/src/backend/metal_exec.rs:217 | direct |
-| `VICTORY_METAL_EXEC_SEGMENTS` | 行为（metal） | 未设置：1；数字：上限（最大 256） | 一个时间线命令缓冲最多装几段。大于 1 时，同一队列上连续的 compute 段共用一个命令缓冲（每段一个编码器，用队列 fence 排序，约 25 µs），不再每段付一次约 300 µs 的提交/事件等待/完成往返。带信号或底端写入的段仍结束命令缓冲；draw 闭包和 host 工作仍各自独占；后面的段只有等待已满足才并入；GPU 时间估计和组数预算照旧切分。（E2 第一步，手工补录） | crates/victory-gpu/src/backend/metal_exec.rs:248 | direct |
-| `VICTORY_METAL_EXEC_CHUNK_OPS` | 行为（metal） | 未设置：256 [unwrap_or] | Ops per command buffer through [`general_segments`] (`VICTORY_METAL_EXEC_CHUNK_OPS`, default 256; 0: no count limit). V0 R3 encoded one batch of 4,772 ops for 2.8 s as one unit: no GPU work could start before the whole batch was encoded.… | crates/victory-gpu/src/backend/metal_exec_compute.rs:519 | direct |
 | `VICTORY_METAL_MEMORY_VIEWS` | 行为（metal） | 未设置：1024（1024..=16384，启动时读一次） | 按地址访问游戏内存时可编号的视图数（每个视图堆都按它分配槽位）。RT 构建在 1024 个时很快用完并被关掉；2048 时一局用了 1314 个。（手工核对） | crates/victory-gpu/src/backend/metal_memory.rs:41 | direct |
 | `VICTORY_METAL_MIRROR_EVICT` | 行为（metal） | 未设置：不等于该值（默认非该分支） [== Ok("...")] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_mirrors.rs:37 | direct |
 | `VICTORY_METAL_BATCH_WIRING` | 行为（metal） | 未设置：不等于该值（默认非该分支） [== Ok("...")] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_mirrors.rs:42 | direct |
@@ -193,7 +179,6 @@
 | `VICTORY_METAL_INDIRECT_RECTS` | 行为（metal） | 未设置：不等于该值（默认非该分支） [== Ok("...")] | SAFETY: inside the title's index buffer view (checked above). | crates/victory-gpu/src/backend/metal_prep_draw.rs:250 | direct |
 | `VICTORY_METAL_PRESENT` | 配置 | 未设置：None（可选） [.ok()] | Whether presents go through Metal: `VICTORY_METAL_PRESENT=1`, or unset where Metal is the default path ([`super::metal_defaults`]); only with Metal draws. | crates/victory-gpu/src/backend/metal_present.rs:25 | direct |
 | `VICTORY_RT_PREFIX_SUM` | 诊断 | 未设置：走 else 分支（提前返回，功能不启用） [let Ok/Some else] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_rt_builder_tests.rs:122 | direct |
-| `VICTORY_METAL_SLOT_CACHE` | 行为（metal） | 未设置：跟随执行时间线的默认（开；录帧包时和单元测试里关）；`1`：强制开；`0`：强制关 | 描述符槽已经解析、且标题没有改写它时，不再每个 dispatch 重新解析。（手工核对） | crates/victory-gpu/src/backend/metal_slot_cache.rs:43 | direct |
 | `VICTORY_METAL_FRAME_SPLIT` | 诊断 | 未设置：关闭（`1`：超过阈值的帧各一行 + 每 64 帧汇总；`all`：每帧一行） [match/as_deref] | 帧时间拆分（plan v3 S3 "D"）：present 到 present 的墙钟拆成游戏 CPU、后端各桶（标题线程 `t_*`、时间线线程 `e_*`）、GPU 忙（含 EXEC=1 的时间线命令缓冲）、时间线阻塞原因（`b_*`）、residency commit 各步（`res_*`），以及按标题队列的提交计数。格式见文末“帧时间拆分日志格式”。（d-split 手工补录） | crates/victory-gpu/src/backend/metal_split.rs:75 | direct |
 | `VICTORY_METAL_FRAME_SPLIT_MS` | 诊断 | 未设置：1000 [unwrap_or] | 帧时间拆分里算“停顿帧”的阈值（毫秒），超过就打 `frame split stall` 行。（d-split 手工补录） | crates/victory-gpu/src/backend/metal_split.rs:89 | direct |
 | `VICTORY_METAL_TEXOWN` | 诊断 | 未设置：None / 空（可选） [bare read] | `VICTORY_METAL_TEXOWN=shadow`: the judge runs beside `refresh()`. | crates/victory-gpu/src/backend/metal_texown.rs:421 | direct |
@@ -202,13 +187,11 @@
 | `VICTORY_METAL_STALE_REFILL` | 诊断 | 未设置：关（diagnostics） | `1`：`VICTORY_METAL_STALE_CHECK` 找到的过期副本立刻重新填充（实验：看画面是否跟着变）；触发文件内容以 `refill` 开头也会重填（同一局先看后填）。会改变画面，不是默认配置。（手工补录，char-3） | crates/victory-gpu/src/backend/metal_texture.rs:1349 | direct |
 | `VICTORY_METAL_TEXTURE_RECHECK_MB` | 行为（metal） | 未设置：256（闭包形参默认值） [closure-default] | Found changed, not yet filled again. | crates/victory-gpu/src/backend/metal_texture.rs:1574 | closure |
 | `VICTORY_METAL_TEXTURE_RECHECK_MS` | 行为（metal） | 未设置：4（闭包形参默认值） [closure-default] | Found changed, not yet filled again. | crates/victory-gpu/src/backend/metal_texture.rs:1574 | closure |
-| `VICTORY_METAL_INDIRECT_LEARN` | 行为（metal） | 未设置：只学固定代价的类型（aeba568 起）；`1`：全部；`0`：不学 | 按实测的单独运行时间估计 op 的代价，用来决定打包。学全部时间接 op 也会被打包，并自动开编码器栅栏。（手工核对） | crates/victory-gpu/src/backend/metal_work.rs:134 | direct |
+| `VICTORY_METAL_INDIRECT_LEARN` | 行为（metal） | 未设置：固定代价的类型和间接 dispatch（2026-11-30 起，执行时间线批量提交后）；`1`：再加上间接 draw；`fixed`：只学固定代价的类型；`0`：不学 | 按实测的单独运行时间估计 op 的代价，用来决定打包。间接 op 只在打包守卫下打包：没见过两次的、单独超过 2 ms 的、打包后超时的都单独一个命令缓冲；含已学习间接 op 的命令缓冲整体按守卫的打包预算（默认 8 ms）切。（手工核对） | crates/victory-gpu/src/backend/metal_work.rs:134 | direct |
 | `VICTORY_METAL_PACK_GUARD` | 安全 | 未设置：开；`0`：关 | 学到的间接 op 打包护栏：重 op 单独跑，打包的命令缓冲有预算，超出会降级。（手工核对） | crates/victory-gpu/src/backend/metal_work.rs:189 | helper |
 | `VICTORY_METAL_PACK_MS` | 行为（metal） | 未设置：8（1..=50） | 打包命令缓冲的预算（毫秒）。（手工核对） | crates/victory-gpu/src/backend/metal_work.rs:190 | helper |
 | `VICTORY_METAL_PACK_HEAVY_US` | 行为（metal） | 未设置：2000（100..=50000） | 单独运行时间达到这么多微秒的 op 不打包。（手工核对） | crates/victory-gpu/src/backend/metal_work.rs:191 | helper |
-| `VICTORY_METAL_ENCODER_FENCE` | 行为（metal） | 未设置：跟随 `VICTORY_METAL_INDIRECT_LEARN=1`（学习全部时开，否则关）；`1`：开；`0`：关 | 打包的命令缓冲里各编码器之间加栅栏：Metal 在未跟踪内存上不保证同一命令缓冲里渲染、计算、拷贝编码器的顺序。（手工核对） | crates/victory-gpu/src/backend/metal_work.rs:229 | direct |
 | `VICTORY_METAL_DISPATCH_SEGMENTS` | 行为（metal） | 未设置：None / 空（可选） [bare read] | Indirect dispatches of programs with a group base are cut in segments (`victory_metal::indirect::DispatchSegments`); `VICTORY_METAL_DISPATCH_SEGMENTS=0` clamps them to the group budget as before. | crates/victory-gpu/src/backend/metal_work.rs:459 | direct |
-| `VICTORY_METAL_CUT_EVERY_PASS` | 行为（metal） | 未设置：None / 空（可选） [bare read] | Cut a bounded command buffer after every compute pass (as before 0056e07): the default again since 2026-11-28, for the reason given at `SOLO_MAX_NS`. `VICTORY_METAL_CUT_EVERY_PASS=0` cuts by dispatch count. | crates/victory-gpu/src/backend/metal_work.rs:467 | direct |
 | `VICTORY_METAL_TRACE_INDIRECT` | 诊断 | 未设置：None（可选路径，留空等同未设置） [filter/map optional path] | packed operation is among them. | crates/victory-gpu/src/backend/metal_work.rs:544 | direct |
 | `VICTORY_METAL_TRACE_INDIRECT_WRITER` | 诊断 | 未设置：None（可选） [.ok()] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_work.rs:551 | direct |
 | `VICTORY_TEXTURE_BACK` | 行为（metal） | 未设置：关闭（存在即开启） [is_some()] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_writeback.rs:61 | direct |
@@ -283,11 +266,8 @@
 | `VICTORY_VIEW_GUARD` | 安全 | 未判定：走 match 默认分支，需人工核对 [match/as_deref] | Whether all the views of a guarded page are guarded together (`VICTORY_VIEW_GUARD`; off by default when page-fault tracking is disabled). | crates/victory-gpu/src/watch.rs:716 | direct |
 | `VICTORY_METAL_ARCHIVE_READONLY` | 配置 | 未设置：关；`1`：归档只查不加不存，`VICTORY_METAL_ARCHIVE` 可用 `;` 分隔多个文件 | 用于离线由帧包重放（单线程）建好的归档；`VICTORY_METAL_ARCHIVE_TRACE=1` 打印每次加入，并让 `replay_package` 在结束时保存归档。（手工补录） | crates/victory-metal/src/archive.rs:319 | direct |
 | `VICTORY_METAL_SERIAL` | 行为（debug） | 未设置：走 else 分支（提前返回，功能不启用） [tuple else] | Before every dispatch but the first (`VICTORY_METAL_SERIAL=1`). | crates/victory-metal/src/exec/barrier.rs:49 | direct |
-| `VICTORY_METAL_EVENT_CHAIN` | 行为（metal） | 未设置：None（可选） [.ok()] | `VICTORY_METAL_SYNC`, `VICTORY_METAL_SERIAL`, `VICTORY_METAL_FUSE_MS` (default 250), `VICTORY_METAL_INFLIGHT` (2), `VICTORY_METAL_INFLIGHT_MS` (200), `VICTORY_METAL_HANG_MS` (2000), `VICTORY_METAL_ENCODER_STALL_MS` (60000), `VICTORY_META… | crates/victory-metal/src/exec/mod.rs:231 | direct |
-| `VICTORY_METAL_FENCE_CHAIN` | 行为（metal） | 未设置：关（只有全是直接分发的命令缓冲用队列 fence 排序）；`all`（或 `1`）：开 | LAT-1：时间线每个有编码器的命令缓冲（render、blit、闭包编码的也算）都用队列的 `MTLFence` 串起来（`serialize_encoders`），下一个命令缓冲等这个 fence，不再等 chain 事件；没有编码器的（只有 signal/wait）仍等 chain 事件，放在它的 signal 之前。游戏里 chain 事件让同队列两个已提交的命令缓冲之间 GPU 空闲 p50 200–300 µs，fence 约 25 µs。`VICTORY_METAL_EVENT_CHAIN=1` 优先（全部用事件）。建议配 `VICTORY_METAL_INFLIGHT=4` 做 A/B。（手工补录） | crates/victory-metal/src/exec/mod.rs:232 | direct |
-| `VICTORY_METAL_INFLIGHT` | 行为（metal） | 未设置：2（1..=16） | 执行时间线每个队列在途的命令缓冲数。（手工核对） | crates/victory-metal/src/exec/mod.rs:234 | helper |
-| `VICTORY_METAL_INFLIGHT_MS` | 安全 | 未设置：200（2026-11-29 前为 50） | 时间线每个队列在途的估计 GPU 时间上限（ms）；`VICTORY_METAL_INFLIGHT`（默认 2）是在途命令缓冲数。熔断仍按实测时间限制每个命令缓冲。（手工补录） | crates/victory-metal/src/exec/mod.rs:235 | helper |
-| `VICTORY_METAL_CB_MAX_MS` | 安全 | 未设置：50 | 执行时间线收集一个命令缓冲时的估计时间上限（毫秒）。（手工核对） | crates/victory-metal/src/exec/mod.rs:236 | helper |
+| `VICTORY_METAL_INFLIGHT_MS` | 安全 | 未设置：200（2026-11-29 前为 50） | 时间线每个队列在途的估计 GPU 时间上限（ms）；在途命令缓冲数固定为 8（2026-11-30 起不再可调）。熔断仍按实测时间限制每个命令缓冲。（手工补录） | crates/victory-metal/src/exec/mod.rs:235 | helper |
+| `VICTORY_METAL_CB_MAX_MS` | 安全 | 未设置：25（2026-11-30 前为 50） | 执行时间线把相邻的就绪段合进一个命令缓冲时的估计 GPU 时间上限（毫秒）；估计超过它的段单独一个命令缓冲。远低于熔断（250 ms），实际跑到估计的 10 倍也不会触发熔断。（手工核对） | crates/victory-metal/src/exec/mod.rs:236 | helper |
 | `VICTORY_METAL_HANG_MS` | 安全 | 未设置：2000 | 执行时间线判定挂起的时间（毫秒）。（手工核对） | crates/victory-metal/src/exec/mod.rs:237 | helper |
 | `VICTORY_METAL_ENCODER_STALL_MS` | 安全 | 未设置：60000 | 编码器停滞判定时间（毫秒）。（手工核对） | crates/victory-metal/src/exec/mod.rs:238 | helper |
 | `VICTORY_METAL_CB_TRACE` | 诊断 | 未设置：不等于该值（默认非该分支） [== Ok("...")] | `VICTORY_METAL_CB_TRACE=1`: one stderr line per completed command buffer (queue, sequence, label, GPU start/end, host commit and completion times), to see where the GPU sits idle between them. | crates/victory-metal/src/exec/mod.rs:750 | direct |

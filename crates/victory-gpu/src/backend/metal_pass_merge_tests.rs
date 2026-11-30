@@ -231,7 +231,7 @@ fn same_target_draws_merge_into_one_pass() {
     // And runs it as one command buffer (the clear folded on the encoder
     // thread too), drawing the same.
     ON_FOR_TEST.store(1, Ordering::Relaxed);
-    let t = victory_metal::exec::Timeline::new(f.backend.device.clone(), victory_metal::exec::Config { max_segments_per_cb: 1, ..Default::default() }.chain_from_env(), victory_metal::exec::Hooks::default()).unwrap();
+    let t = victory_metal::exec::Timeline::new(f.backend.device.clone(), victory_metal::exec::Config { max_segments_per_cb: 1, ..Default::default() }, victory_metal::exec::Hooks::default()).unwrap();
     for q in 0..2 {
         t.queue(q).add_residency_set(f.backend.chunks().residency());
     }
