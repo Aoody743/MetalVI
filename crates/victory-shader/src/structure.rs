@@ -426,6 +426,13 @@ pub struct Structured {
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: HashMap<Value, Value>,
+    /// Wave64 pairs read as masks: the high dword's value by the low
+    /// dword's, as their uses read the pair (none where two uses pair one
+    /// low dword with different high ones). The two dwords may be written
+    /// by different instructions (`s_mov_b32` each), so the write of the low
+    /// one need not name the high one (`Lower::pair_high`). After
+    /// halfwave50/VIctory-macOS-halfwave50 a3948c3 (GPL-3.0).
+    pub other_highs: HashMap<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
     /// they are written: every such lane reaches the writing block, so a
     /// ballot there gives the mask as data. No split low dword, as in
@@ -827,8 +834,9 @@ impl<'a> Lanes<'a> {
         // Exports go by low dword. A low dword read with two high dwords
         // (one rewritten alone) names no one mask: it is left out, so
         // lowering refuses what reads it instead of taking the other
-        // pair's lanes 32-63. Not where the low dword holds a number: see
-        // the shortcut in `mask`.
+        // pair's lanes 32-63. Not where the low dword holds a number:
+        // lowering then takes the high dword written beside it, and no
+        // other (`other_highs` leaves such a low dword out).
         let (mut high, mut split) = (Map::default(), HashSet::new());
         let keys = self.masks.keys().chain(self.other.keys());
         for &(lo, hi) in keys.chain(&self.seen) {
@@ -838,7 +846,13 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        let other_highs = high
+            .iter()
+            .filter(|&(lo, hi)| lo != hi && !split.contains(lo))
+            .map(|(&lo, &hi)| (lo, hi))
+            .collect();
         Ok(Structured {
+            other_highs,
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
                 .masks
@@ -939,12 +953,10 @@ impl<'a> Lanes<'a> {
                     })
                 };
                 let derived = exec_write(lo, k.0) || exec_write(hi, k.1);
-                // shortcut: the atom names the pair by its low dword, and
-                // lowering takes the high dword written beside it. For halves
-                // written apart (two `s_mov_b32`) lanes 32-63 are wrong unless
-                // lowering has no value for the low dword (EXEC, compares)
-                // and refuses. Give the atom both dwords when such code
-                // turns up.
+                // The atom names the pair by its low dword; lowering takes
+                // the high dword written beside it, or for halves written
+                // apart (two `s_mov_b32`) the one the pair's uses read
+                // (`Structured::other_highs`).
                 let m = m.unwrap_or_else(|| {
                     let born = self.born(k.0);
                     self.b.atom(Atom::Opaque(k.0), born)
