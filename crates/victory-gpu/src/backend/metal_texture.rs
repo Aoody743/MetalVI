@@ -931,6 +931,7 @@ pub(in crate::backend) fn make_texture_entry(t: &MetalTexture, words: Option<&[u
     // No swizzle on depth formats (not something to risk an assertion on),
     // except stencil in green on stencil views (allowed; checked on M1).
     let swizzle = if is_depth_pixel(format.0) && !green_stencil { identity() } else { swizzle };
+    let swizzle = if format == WMTPixelFormat::WMTPixelFormatABGR4Unorm { abgr4_as_b4g4r4a4(swizzle) } else { swizzle };
     let mut id = 0u64;
     let _pool = victory_metal::Pool::new();
     // SAFETY: a live texture; the view is kept below.
@@ -1163,6 +1164,24 @@ pub(crate) fn identity() -> WMTTextureSwizzleChannels {
         b: WMTTextureSwizzle(4),
         a: WMTTextureSwizzle(5),
     }
+}
+
+/// `s` (channels of a D3D B4G4R4A4 texel) over an ABGR4Unorm texture, which
+/// keeps the texel's bits but names them the other way round: Metal's alpha
+/// is D3D's blue, its blue D3D's green, its green D3D's red, its red D3D's
+/// alpha (`metal_packed16_tests`). Before, every read of a title-filled
+/// B4G4R4A4 texture came out channel-reversed.
+pub(crate) fn abgr4_as_b4g4r4a4(s: WMTTextureSwizzleChannels) -> WMTTextureSwizzleChannels {
+    let c = |x: WMTTextureSwizzle| {
+        WMTTextureSwizzle(match x.0 {
+            2 => 3,
+            3 => 4,
+            4 => 5,
+            5 => 2,
+            other => other,
+        })
+    };
+    WMTTextureSwizzleChannels { r: c(s.r), g: c(s.g), b: c(s.b), a: c(s.a) }
 }
 
 /// D3D12's 4-component mapping word (3 bits per channel: 0–3 a source
