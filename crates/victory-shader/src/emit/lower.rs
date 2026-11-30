@@ -1185,13 +1185,6 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
-/// ([`super::own_bits`]).
-fn own_bits_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
-}
-
 /// `VICTORY_WAVE_HALF_SYNC=0`: disables per-console-wave bounded LDS atomic half-sync
 /// barriers (falling back to threadgroup-wide barriers in 64-thread groups only).
 pub(super) fn half_sync_on() -> bool {
@@ -1771,7 +1764,7 @@ impl<'a> Lower<'a> {
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {
-                Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
+                Some((_, false, _)) if !LOCAL_WAVES.get() => {
                     super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
                 }
                 _ => Default::default(),

@@ -429,14 +429,11 @@ pub fn emit(
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // Each host wave as a wave of its own (`lower::with_local_waves`),
-        // for programs still stopped where not every lane runs.
-        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
-        // Where the wave operations are the allocation idiom
-        // ([`lower::wave_local`]) that is exact. Other programs are taken
-        // the same way last of all, each half-wave giving its own results
-        // (approximate: a tile-wide result becomes two half-tile ones);
-        // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        // for programs still stopped where not every lane runs. Where the
+        // wave operations are the allocation idiom ([`lower::wave_local`])
+        // that is exact. Other programs are taken the same way last of all,
+        // each half-wave giving its own results (approximate: a tile-wide
+        // result becomes two half-tile ones).
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -486,9 +483,8 @@ pub fn emit(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
+                // (`VICTORY_WAVE_WIDE=0` turns the second off.)
+                let deep = form(ir::without_skips(p, true));
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
@@ -514,11 +510,8 @@ pub fn emit(
                         }
                     }
                 }
-                if strict {
-                    break;
-                }
             }
-            if !local_on || exact_only {
+            if exact_only {
                 continue;
             }
             for (name, f) in &forms {
@@ -540,23 +533,21 @@ pub fn emit(
                 }
             }
         }
-        if local_on && !exact_only {
+        if !exact_only {
             // Last: every mask and lane read per host wave.
-            if !strict {
-                for (name, f) in &forms {
-                    if let Some((p, st, io, res)) = f {
-                        let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                        report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
-                        if done(&local) {
-                            return local.map(|(shader, _)| shader);
-                        }
+            for (name, f) in &forms {
+                if let Some((p, st, io, res)) = f {
+                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
+                    if done(&local) {
+                        return local.map(|(shader, _)| shader);
                     }
                 }
-                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                report("local waves (APPROXIMATE, any mask)", &local);
-                if done(&local) {
-                    return local.map(|(shader, _)| shader);
-                }
+            }
+            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+            report("local waves (APPROXIMATE, any mask)", &local);
+            if done(&local) {
+                return local.map(|(shader, _)| shader);
             }
         }
     }
