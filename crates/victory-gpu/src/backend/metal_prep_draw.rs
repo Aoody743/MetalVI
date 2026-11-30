@@ -20,8 +20,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use victory_metal::msc::{VERTEX_TABLE_SLOTS, VertexBufferEntry, vertex_table_bytes};
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 use super::{Bound, Cat, Input, Key, MetalBackend, Refusal, Stat, bump, compare_bound, lock, mismatch, same_memory};
 use crate::backend::metal::Drop;
@@ -30,6 +28,7 @@ use crate::backend::metal_draw::{
 };
 use crate::draw::{IndexView, LINE_LOOP, MetalStage, QUAD_STRIP, QUADS, RECTANGLES, Root, TRIANGLE_FAN, VertexView};
 use crate::pipeline::Translated;
+use crate::state::{Rect, Viewport};
 
 /// The title's state a draw reads.
 pub(crate) struct DrawInput<'a> {
@@ -46,8 +45,8 @@ pub(crate) struct DrawInput<'a> {
     pub(crate) index: IndexView,
     pub(crate) target_handles: &'a [u64],
     pub(crate) depth_handle: u64,
-    pub(crate) viewports: &'a [D3D12_VIEWPORT],
-    pub(crate) scissors: &'a [RECT],
+    pub(crate) viewports: &'a [Viewport],
+    pub(crate) scissors: &'a [Rect],
     pub(crate) blend: Option<[f32; 4]>,
     pub(crate) stencil: Option<u32>,
     /// `VICTORY_METAL_RECTS=triangles`.

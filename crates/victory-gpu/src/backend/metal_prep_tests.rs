@@ -910,8 +910,8 @@ impl DrawFixture {
             index: crate::draw::IndexView { address: region(f, OTHER) + INDICES, size: 16, format: 42 },
             targets: vec![self.rtv.as_ptr() as u64],
             depth: if depth { self.rtv.as_ptr() as u64 + 128 } else { 0 },
-            viewports: vec![windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 }],
-            scissors: vec![windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 3 }],
+            viewports: vec![crate::state::Viewport { x: 0.0, y: 0.0, width: 4.0, height: 4.0, min_depth: 0.0, max_depth: 1.0 }],
+            scissors: vec![crate::state::Rect { left: 0, top: 0, right: 4, bottom: 3 }],
             blend: Some([0.25, 0.5, 0.75, 1.0]),
             stencil: Some(7),
         }
