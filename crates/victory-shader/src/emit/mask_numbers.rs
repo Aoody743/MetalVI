@@ -10,7 +10,7 @@
 //! as a ballot of lanes, which it refused ("a lane mask holding lanes elsewhere read as
 //! data"). An operation that reads no mask, no EXEC, no VCC and no SCC computes a number:
 //! it gets that number (where the result is used as a mask, its lanes come from the
-//! structure as before). `VICTORY_MASK_NUMBERS=0`: refused as before.
+//! structure as before).
 
 use super::*;
 
@@ -18,9 +18,6 @@ impl Lower<'_> {
     /// Whether scalar operation `inst` computes a number: every value it reads is one
     /// ([`Self::number`]).
     pub(super) fn of_numbers(&self, inst: &Inst) -> bool {
-        if std::env::var_os("VICTORY_MASK_NUMBERS").is_some_and(|v| v == "0") {
-            return false;
-        }
         let mut seen = Vec::new();
         !inst.reads.is_empty() && inst.reads.iter().all(|&(r, v)| self.number(r, v, &mut seen, 0))
     }

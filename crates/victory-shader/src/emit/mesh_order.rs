@@ -14,7 +14,7 @@
 //! The list is reordered before the lowering takes element ids from it; exports find
 //! their element by the console row and column, so the rows stay the console's until
 //! the shader is finished, when [`renumber`] numbers them in the new order (the pixel
-//! shader links by semantic). `VICTORY_MESH_OUTPUT_ORDER=0` keeps the signature order.
+//! shader links by semantic).
 
 use crate::emit::container::SigElement;
 
@@ -41,9 +41,6 @@ pub(super) fn vertex_bytes(els: &[SigElement]) -> u32 {
 /// the signature order. Returns the bytes a vertex takes before and after.
 pub(super) fn tighten(els: &mut Vec<SigElement>) -> (u32, u32) {
     let before = vertex_bytes(els);
-    if std::env::var_os("VICTORY_MESH_OUTPUT_ORDER").is_some_and(|v| v == "0") {
-        return (before, before);
-    }
     let original = els.clone();
     let (first, rest): (Vec<SigElement>, Vec<SigElement>) = std::mem::take(els).into_iter().partition(|e| e.kind != 0);
     let mut classes: Vec<u8> = rest.iter().map(|e| e.cols).collect();

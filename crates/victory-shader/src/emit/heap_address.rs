@@ -10,7 +10,6 @@
 //! host keeps those addresses beside the strides ([`crate::emit::shader::STRIDES_VIEW_ADDRESSES`]),
 //! as it gives a table's view address ([`crate::emit::shader::USER_VIEW_ADDRESS`]); the rest is the
 //! title memory by address the ray-tracing programs already read.
-//! `VICTORY_HEAP_VIEW_ADDRESS=0`: refused as before.
 
 use super::*;
 
@@ -18,9 +17,6 @@ impl Lower<'_> {
     /// The title address (low, high dword) of the buffer view the heap descriptor load `site`
     /// names, from the host's table: `None` when the load is not from the view heap.
     pub(super) fn heap_view_address(&mut self, site: Site) -> Option<(V, V)> {
-        if std::env::var_os("VICTORY_HEAP_VIEW_ADDRESS").is_some_and(|v| v == "0") {
-            return None;
-        }
         let a = self.scalar.get(&site).copied()?;
         if self.x.native.layout.get(a.param)?.root != RootType::ResourceHeap {
             return None;
