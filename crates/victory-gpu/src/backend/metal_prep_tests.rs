@@ -13,6 +13,16 @@ use victory_shader::{HwStage, ResourceType, UsedResource};
 
 static TEST_BACKEND: OnceLock<&'static MetalBackend> = OnceLock::new();
 
+/// The layer's state is process-wide (`PREP`, the remap queue, `SYNC_DIRTY`)
+/// and the test harness runs tests in parallel: a test's `sync_with(None, ..)`
+/// drained the stale slots of another test's heap (its resolver resolves none
+/// of them, so they were dropped), and the other found nothing to resolve.
+/// The tests of this module take turns.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(super) fn backend() -> Option<&'static MetalBackend> {
     TEST_BACKEND.get().copied()
 }
@@ -67,6 +77,7 @@ fn bound_slot(key: Key, entry: DescriptorEntry, dep: Dep) {
 /// is left for a later sync, which finds it.
 #[test]
 fn a_slot_written_after_recording_is_resolved_before_commit() {
+    let _serial = serial();
     set_mode(Mode::Shadow);
     let (heap, other) = (0x5107_0000usize, 0x5108_0000usize);
     let (gpu, other_gpu) = (0xabc0_0000u64, 0xabd0_0000u64);
@@ -109,6 +120,7 @@ fn a_slot_written_after_recording_is_resolved_before_commit() {
 /// released buffer (the title writes them again before use) are not.
 #[test]
 fn a_slot_a_remap_made_stale_is_resolved_before_commit() {
+    let _serial = serial();
     set_mode(Mode::Shadow);
     let heap = 0x5109_0000usize;
     let gpu = 0xabe0_0000u64;
@@ -155,6 +167,7 @@ fn state(p: &Prep, key: Key) -> State {
 
 #[test]
 fn remaps_and_releases_make_only_their_slots_stale() {
+    let _serial = serial();
     let mut p = Prep::default();
     let (h, other) = (0x1000usize, 0x2000usize);
     p.heaps.insert(h, bare_heap(8));
@@ -199,6 +212,7 @@ fn remaps_and_releases_make_only_their_slots_stale() {
 
 #[test]
 fn title_buffers_by_address() {
+    let _serial = serial();
     set_mode(Mode::Shadow);
     let start = 0x7b51_0000_0000u64;
     assert_eq!(buffer_extent(start + 8), None);
@@ -447,6 +461,7 @@ fn mismatch_list() -> Vec<(&'static str, u64)> {
 #[test]
 #[ignore = "requires Metal"]
 fn shadow_matches_the_record_step() {
+    let _serial = serial();
     let _pool = victory_metal::Pool::new();
     set_mode(Mode::Shadow);
     set_eager(true);
@@ -487,6 +502,7 @@ fn shadow_matches_the_record_step() {
 #[test]
 #[ignore = "requires Metal"]
 fn shadow_catches_mutations() {
+    let _serial = serial();
     let _pool = victory_metal::Pool::new();
     set_mode(Mode::Shadow);
     let f = Fixture::new();
@@ -523,6 +539,7 @@ fn shadow_catches_mutations() {
 #[test]
 #[ignore = "requires Metal"]
 fn on_mode_output_matches_the_record_step() {
+    let _serial = serial();
     let _pool = victory_metal::Pool::new();
     // On from the start: the title's writes reach the layer (resolved at
     // its first bind); the first binding below is the record step's alone.
@@ -621,6 +638,7 @@ fn memory_shader() -> (Translated, TopLevel) {
 #[test]
 #[ignore = "requires Metal"]
 fn memory_directory_matches_the_record_step() {
+    let _serial = serial();
     let _pool = victory_metal::Pool::new();
     set_mode(Mode::Shadow);
     let f = Fixture::new();
@@ -684,6 +702,7 @@ kernel void k(constant Top &t [[buffer(2)]], const device Entry *heap [[buffer(0
 #[test]
 #[ignore = "requires Metal"]
 fn indirect_dispatch_matches_the_record_step() {
+    let _serial = serial();
     use crate::backend::metal::MetalDispatchIndirect;
     let _pool = victory_metal::Pool::new();
     set_mode(Mode::Shadow);
@@ -942,6 +961,7 @@ fn indirect(f: &Fixture) -> DrawKindIn {
 #[test]
 #[ignore = "requires Metal"]
 fn draw_shadow_matches_the_record_step() {
+    let _serial = serial();
     let _pool = victory_metal::Pool::new();
     set_mode(Mode::Shadow);
     let d = DrawFixture::new(true);
@@ -975,6 +995,7 @@ fn draw_shadow_matches_the_record_step() {
 #[test]
 #[ignore = "requires Metal"]
 fn draw_shadow_catches_mutations() {
+    let _serial = serial();
     let _pool = victory_metal::Pool::new();
     set_mode(Mode::Shadow);
     let d = DrawFixture::new(false);
@@ -1005,6 +1026,7 @@ fn draw_shadow_catches_mutations() {
 #[test]
 #[ignore = "requires Metal"]
 fn draw_on_mode_pixels_match_the_record_step() {
+    let _serial = serial();
     let _pool = victory_metal::Pool::new();
     set_mode(Mode::On);
     let d = DrawFixture::new(false);
