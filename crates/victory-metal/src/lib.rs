@@ -17,6 +17,8 @@ pub mod blit;
 pub mod chunks;
 pub mod clear_resolve;
 pub mod msc;
+#[cfg(target_os = "macos")]
+pub mod native;
 pub mod events;
 pub mod exec;
 pub mod indirect;
