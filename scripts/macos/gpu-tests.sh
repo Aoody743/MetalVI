@@ -79,7 +79,9 @@ run() {
 
 pass=0 fail=0 skip=0
 failed=()
-for exe in $exes; do
+# One executable per line: the repository path may hold spaces.
+while IFS= read -r exe <&3; do
+  [[ -n "$exe" ]] || continue
   list_args=(--list --format terse)
   if (( ignored )); then list_args+=(--include-ignored); fi
   names=$(run "$exe" "${list_args[@]}" 2>/dev/null | sed -n 's/: test$//p' | grep -F -- "$filter" || true)
@@ -104,7 +106,7 @@ for exe in $exes; do
       printf 'FAIL %s  (%s)\n' "$t" "${why:-exit $rc}"
     fi
   done
-done
+done 3<<<"$exes"
 
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
 if (( fail )); then
