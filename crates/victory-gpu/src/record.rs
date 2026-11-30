@@ -366,9 +366,12 @@ pub(crate) fn decode_into(state: &mut PortableState, tag: u16, payload: &[u8]) -
             state.pipeline = r.u64()? as usize;
         }
         tag::HEAPS => {
-            let view = r.u64()?;
-            let sampler = r.u64()?;
-            state.heaps = [view as usize, sampler as usize];
+            let n = r.u32()? as usize;
+            let mut heaps = [0usize; 2];
+            for slot in heaps.iter_mut().take(n) {
+                *slot = r.u64()? as usize;
+            }
+            state.heaps = heaps;
         }
         tag::TOPOLOGY => {
             state.topology = r.u32()?;
@@ -594,6 +597,7 @@ mod tests {
         put(tag::BLEND_FACTOR, w);
 
         let mut w = Writer::new();
+        w.u32(2);
         w.u64(0x22);
         w.u64(0x33);
         put(tag::HEAPS, w);
