@@ -98,16 +98,6 @@ pub(super) fn submit(cb: &CommandBuffer, ops: &[Arc<MetalOp>], work: bool, label
     enqueue(cb, ops, work, label)?.recv().map_err(|_| stopped("completion worker lost result"))?
 }
 
-/// As [`submit`], without waiting for the command buffer: its completion is
-/// still checked on the completion thread (fuse, errors), but the caller
-/// goes on (an asynchronous present). `VICTORY_METAL_SYNC=1` waits anyway.
-pub(super) fn submit_unwaited(cb: &CommandBuffer, ops: &[Arc<MetalOp>], work: bool, label: &'static str) -> Result<()> {
-    if std::env::var("VICTORY_METAL_SYNC").as_deref() == Ok("1") {
-        return submit(cb, ops, work, label);
-    }
-    enqueue(cb, ops, work, label).map(drop)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

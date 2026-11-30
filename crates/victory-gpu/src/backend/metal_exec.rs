@@ -19,6 +19,8 @@
 //! * Page-mapping changes and presents first wait for every queue to drain:
 //!   nothing in flight may read memory being remapped, and the present reads
 //!   what the frame drew (the present itself is not on the timeline yet).
+//!   What stands at a wait not met is carried over to the next frame, never
+//!   forced (S3a); each title queue has its own FIFO on its timeline queue.
 //!
 //! * Stage 4: each part's ops are cut by how they can run
 //!   (`metal::exec_compute::plan`): runs of dispatches are encoded straight
@@ -73,7 +75,10 @@ fn timeline() -> Option<&'static Timeline> {
                 stop: Box::new(|reason| {
                     // Stop first (it raises the GPU stop word), log after:
                     // check-intro ends the process as soon as it reads the
-                    // safety stop in the log.
+                    // safety stop in the log. The held-wait ledger first
+                    // (it is cheap), so it is in the log before the stop.
+                    let ledger = TIMELINE.get().and_then(Option::as_ref).map(Timeline::ledger).unwrap_or_default();
+                    tracing::warn!(frame = crate::frame::current(), %ledger, "Metal: held-wait ledger at the stop");
                     super::metal::stop_submissions("execution timeline");
                     tracing::error!(%reason, "Metal safety stop: execution timeline");
                 }),
@@ -99,16 +104,9 @@ fn timeline() -> Option<&'static Timeline> {
                     super::metal_split::gpu(start, end);
                     super::metal::timeline_gpu_busy(end.saturating_sub(start));
                 }),
-                // A wait held on the CPU past `VICTORY_METAL_HELD_FORCE_MS`
-                // ran unmet: what it was (the first ones, then every 64th).
-                held_forced: Box::new(|what| {
-                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n <= 16 || n.is_multiple_of(64) {
-                        tracing::warn!(n, frame = crate::frame::current(), builder = crate::pipeline::builder_on(), timeline = %what,
-                            "Metal: a segment held at a wait on the CPU too long ran with the wait not met (VICTORY_METAL_HELD_FORCE_MS)");
-                    }
-                }),
+                // The watchdog's question: which fences title threads wait
+                // for on the CPU (`SetEventOnCompletion`).
+                cpu_fence_waits: Box::new(|| crate::fence::pending_waits().into_iter().map(|(f, v)| (f as FenceId, v)).collect()),
                 // A command buffer completed past the fuse (under the stop):
                 // a long frame, not a hang; the run goes on.
                 over_fuse: Box::new(|what, gpu_ns| {
@@ -130,7 +128,6 @@ fn timeline() -> Option<&'static Timeline> {
                     let rings: Vec<_> = t.ring_buffers().iter().map(|b| b.handle()).collect();
                     m.add_resident(&rings);
                     m.commit_residency();
-                    #[cfg(feature = "diagnostics")]
                     stall_watch();
                     Some(t)
                 }
@@ -143,12 +140,12 @@ fn timeline() -> Option<&'static Timeline> {
         .as_ref()
 }
 
-/// Diagnostics build: a thread that names what the timeline waits for once
-/// it has made no progress for 5 s while it holds work, again every 15 s
-/// while that lasts (the builder runs rtK1/rtK2 of 11-29 went silent: no
-/// fuse, no hang stop, no host phase). With it, the title fences the CPU
-/// waits for ([`crate::fence::cpu_waits`]).
-#[cfg(feature = "diagnostics")]
+/// A thread that names what the timeline waits for once it has made no
+/// progress for 5 s while it holds work, again every 15 s while that lasts
+/// (the builder runs rtK1/rtK2 of 11-29 went silent: no fuse, no hang stop,
+/// no host phase). With it, the title fences the CPU waits for
+/// ([`crate::fence::cpu_waits`]). Log-only (all builds since S3a; the
+/// timeline's own watchdog stops an unproducible wait).
 fn stall_watch() {
     let _ = std::thread::Builder::new().name("metal-timeline-stall-watch".into()).spawn(|| {
         let mut told: Option<std::time::Instant> = None;
@@ -304,7 +301,14 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
             let first = segs.first_mut().unwrap_or(&mut seg);
             for w in waits {
                 let (address, value, ge) = w.as_tag();
-                first.waits.push(exec::Wait::Tag { tag: address, value, ge, met: std::sync::Arc::new(move || w.timeline_met()) });
+                let info = exec::TagInfo { cmp: w.cmp_name(), wide: w.wide(), read: Box::new(move || w.current()) };
+                first.waits.push(exec::Wait::Tag {
+                    tag: address,
+                    value,
+                    ge,
+                    met: std::sync::Arc::new(move || w.timeline_met()),
+                    info: Some(std::sync::Arc::new(info)),
+                });
             }
         }
         for &i in &order {
@@ -337,22 +341,28 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
     }
 }
 
-/// A queue's `Signal`. The segment keeps a reference to the fence until it
-/// retires: its completion sets the fence after the title's call returned,
-/// and no other fence may be given its address meanwhile.
-pub(crate) fn signal(kind: u32, fence: This, value: u64) {
+/// A queue's `Signal` on title queue `queue` (its address: the segment goes
+/// to that queue's FIFO, behind its submissions). The segment keeps a
+/// reference to the fence until it retires: its completion sets the fence
+/// after the title's call returned, and no other fence may be given its
+/// address meanwhile.
+pub(crate) fn signal(queue: usize, kind: u32, fence: This, value: u64) {
     let Some(t) = timeline() else { return };
     // SAFETY: the title's fence argument, which it holds during this call.
     let kept = unsafe { crate::fence::FenceRef::new(fence) };
     let id = kept.address() as FenceId;
-    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("signal", Work::None).signal(id, value).keep(kept)]) {
+    let mut segment = Segment::new("signal", Work::None).signal(id, value).keep(kept);
+    segment.source_queue = Some(queue);
+    if let Err(e) = t.submit(queue_of(kind), vec![segment]) {
         tracing::warn!(error = %e, "Metal: signal refused by the execution timeline");
     }
 }
 
-/// A queue's `Wait`. The segment keeps a reference to the fence until it
-/// retires, so its address names this fence for as long as it waits.
-pub(crate) fn wait(kind: u32, fence: This, value: u64) {
+/// A queue's `Wait` on title queue `queue` (its address: what the queue is
+/// given later waits behind it in its FIFO). The segment keeps a reference
+/// to the fence until it retires, so its address names this fence for as
+/// long as it waits.
+pub(crate) fn wait(queue: usize, kind: u32, fence: This, value: u64) {
     let Some(t) = timeline() else { return };
     if crate::fence::completed(fence) >= value {
         return;
@@ -360,7 +370,9 @@ pub(crate) fn wait(kind: u32, fence: This, value: u64) {
     // SAFETY: the title's fence argument, which it holds during this call.
     let kept = unsafe { crate::fence::FenceRef::new(fence) };
     let id = kept.address() as FenceId;
-    if let Err(e) = t.submit(queue_of(kind), vec![Segment::new("wait", Work::None).wait_fence(id, value).keep(kept)]) {
+    let mut segment = Segment::new("wait", Work::None).wait_fence(id, value).keep(kept);
+    segment.source_queue = Some(queue);
+    if let Err(e) = t.submit(queue_of(kind), vec![segment]) {
         tracing::warn!(error = %e, "Metal: wait refused by the execution timeline");
     }
 }
@@ -387,78 +399,73 @@ pub(crate) fn cpu_signal(fence: This, value: u64) {
     }
 }
 
-/// `VICTORY_METAL_PRESENT_ASYNC=1` (default off; needs the timeline): a
-/// present waits on the CPU only until everything given to the queues is
-/// committed ([`settle_for_present`]), and its command buffer waits on the
-/// GPU for each queue's last command buffer; the title's thread goes on
-/// recording the next frame while the GPU finishes this one. Off: the
-/// present drains every queue on the CPU first ([`drain`]), and waits for
-/// its own command buffer. M3 (DEV-PLAN-20261129): about 130-155 ms a frame
-/// went to that drain (LAT-1).
-pub(crate) fn present_async() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    on() && *ON.get_or_init(|| std::env::var("VICTORY_METAL_PRESENT_ASYNC").as_deref() == Ok("1"))
-}
-
-/// For an asynchronous present: everything given to the queues committed
-/// (waits not met are passed first when `force`, as [`drain`] does), and
-/// per queue the completion event and value the present's command buffer
-/// waits for. `None` after a safety stop.
-pub(crate) fn settle_for_present(force: bool) -> Option<Vec<(victory_metal::events::SharedEvent, u64)>> {
-    let Some(t) = timeline() else { return Some(Vec::new()) };
-    let _split = super::metal_split::scope(super::metal_split::B::Wait);
-    if force {
-        let _ = t.force();
+/// The present's drain (S3a: never forced): everything that can run runs;
+/// segments standing at waits not met (and those behind them in their
+/// title queue's FIFO) are carried over to the next frame and counted. A
+/// graphics FIFO held at the present is counted
+/// (`present_with_graphics_held`) and the frame is presented anyway.
+pub(crate) fn present_drain() {
+    if !on() {
+        return;
     }
-    match t.settle(Duration::from_secs(5)) {
-        Ok(_) => Some(t.marks()),
-        Err(e) => {
-            tracing::error!(why = "present", error = %e, in_flight = ?t.in_flight(), "Metal safety stop: execution timeline did not settle");
-            super::metal::stop_submissions("execution timeline did not settle");
-            t.stop("present");
-            None
+    let Some(t) = timeline() else { return };
+    let left = {
+        let _split = super::metal_split::scope(super::metal_split::B::Wait);
+        drained(t, "present")
+    };
+    let presents = t.presented(left.as_ref());
+    if let Some(d) = &left
+        && !d.done
+    {
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::info!(
+                frame = crate::frame::current(),
+                carried = d.carried,
+                held = ?d.held.iter().map(|(q, src)| format!("q{q}:{}", src.map_or("-".into(), |s| format!("{s:#x}")))).collect::<Vec<_>>(),
+                graphics_held = d.held.iter().any(|&(q, _)| q == 0),
+                "Metal: present carries work held at waits over to the next frame (not forced)"
+            );
         }
     }
+    if presents.is_multiple_of(64) {
+        let silent = crate::list::silent_passes();
+        tracing::info!(
+            frame = crate::frame::current(),
+            presents,
+            silent_passes = ?silent,
+            ledger = %t.ledger(),
+            "Metal: held-wait ledger"
+        );
+    }
+    if presents.is_power_of_two() {
+        log_stats(t);
+    }
 }
 
-/// Waits until everything given to the queues has run: before page-mapping
-/// changes and presents. `force`: waits still not met after a first drain
-/// are passed, then it drains again (a present: a wait is not kept across
-/// frames; draining first since the K runs of 2026-11-30: faces right, no
-/// stops).
-pub(crate) fn drain(force: bool, why: &'static str) {
+/// Waits until everything given to the queues has run, or what is left
+/// stands at waits not met (none of it on the GPU): before page-mapping
+/// changes. Never forces.
+pub(crate) fn drain(why: &'static str) {
     if !on() {
         return;
     }
     let Some(t) = timeline() else { return };
     let _split = super::metal_split::scope(super::metal_split::B::Wait);
-    // Drain first: a present first lets everything run that
-    // can (producers already committed or queued finish, the waits they meet
-    // become met) and forces only what is still held after that: waits whose
-    // producer never came. Forcing at once dropped every pending segment's
-    // waits, so a consumer could run before or beside its producer on the
-    // other queue (audit 2026-11-30; the 6b82 runaways read records a
-    // producer had not written yet, it seems).
-    let result = if force {
-        match t.drain(Duration::from_secs(5)) {
-            Ok(false) => {
-                let _ = t.force();
-                t.drain(Duration::from_secs(5))
-            }
-            other => other,
+    if let Some(d) = drained(t, why)
+        && !d.done
+    {
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::info!(why, carried = d.carried, "Metal: execution timeline holds work at waits (none in flight)");
         }
-    } else {
-        t.drain(Duration::from_secs(5))
-    };
-    match result {
-        Ok(true) => {}
-        // Left at waits on the CPU: none of it is on the GPU.
-        Ok(false) => {
-            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
-                tracing::info!(why, "Metal: execution timeline holds work at waits (none in flight)");
-            }
-        }
+    }
+}
+
+/// One drain: what it left, or `None` after a safety stop.
+fn drained(t: &Timeline, why: &'static str) -> Option<exec::Drained> {
+    match t.drain_frame(Duration::from_secs(5)) {
+        Ok(d) => Some(d),
         // Stopped, or committed work made no GPU progress for 5 s (hung), or
         // the timeline made no progress at all for `VICTORY_METAL_ENCODER_
         // STALL_MS` (default 60 s). Encoder time alone (a big batch, host
@@ -469,40 +476,44 @@ pub(crate) fn drain(force: bool, why: &'static str) {
             tracing::error!(why, error = %e, in_flight = ?t.in_flight(), "Metal safety stop: execution timeline did not drain");
             super::metal::stop_submissions("execution timeline did not drain");
             t.stop(why);
+            None
         }
     }
-    static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if force && FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_power_of_two() {
-        let s = t.stats();
-        tracing::info!(
-            committed = ?s.committed,
-            host_runs = s.host_runs,
-            cpu_held = s.cpu_held,
-            forced = s.forced,
-            gpu_tag_waits = s.gpu_tag_waits,
-            gpu_fence_waits = s.gpu_fence_waits,
-            budget_stalls = s.budget_stalls,
-            blocked_ms = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.ns[c as usize] / 1_000_000)).collect::<Vec<_>>().join(","),
-            blocked_n = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.stretches[c as usize])).collect::<Vec<_>>().join(","),
-            barriers = s.barriers,
-            barriers_elided = s.barriers_elided,
-            // LAT-1: command buffers ordered by the queue's fence instead of
-            // a chain event wait (`VICTORY_METAL_FENCE_CHAIN=all` makes this
-            // most of them), and the fence-chained ones that had no encoder.
-            chain_waits_skipped = s.chain_waits_skipped,
-            chain_waits_late = s.chain_waits_late,
-            max_in_flight = ?s.max_in_flight,
-            writebacks = super::metal::exec_compute::WRITEBACKS[0].load(std::sync::atomic::Ordering::Relaxed),
-            writeback_ms = super::metal::exec_compute::WRITEBACKS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
-            writeback_textures = super::metal::exec_compute::WRITEBACKS[2].load(std::sync::atomic::Ordering::Relaxed),
-            timeline_dispatches = super::metal::exec_compute::ENCODED[0].load(std::sync::atomic::Ordering::Relaxed),
-            timeline_indirect = super::metal::exec_compute::ENCODED[1].load(std::sync::atomic::Ordering::Relaxed),
-            timeline_other_ops = super::metal::exec_compute::GENERAL[0].load(std::sync::atomic::Ordering::Relaxed),
-            routed = ?super::metal::exec_compute::ROUTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)),
-            d3d12_prep = ?crate::draw::metal_prep(),
-            "Metal: execution timeline"
-        );
-    }
+}
+
+fn log_stats(t: &Timeline) {
+    let s = t.stats();
+    tracing::info!(
+        committed = ?s.committed,
+        host_runs = s.host_runs,
+        cpu_held = s.cpu_held,
+        carried_over = s.carried_over,
+        presents_with_held = s.presents_with_held,
+        fronts_held_at_present = s.fronts_held_at_present,
+        present_with_graphics_held = s.present_with_graphics_held,
+        gpu_tag_waits = s.gpu_tag_waits,
+        gpu_fence_waits = s.gpu_fence_waits,
+        budget_stalls = s.budget_stalls,
+        blocked_ms = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.ns[c as usize] / 1_000_000)).collect::<Vec<_>>().join(","),
+        blocked_n = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.stretches[c as usize])).collect::<Vec<_>>().join(","),
+        barriers = s.barriers,
+        barriers_elided = s.barriers_elided,
+        // LAT-1: command buffers ordered by the queue's fence instead of
+        // a chain event wait (`VICTORY_METAL_FENCE_CHAIN=all` makes this
+        // most of them), and the fence-chained ones that had no encoder.
+        chain_waits_skipped = s.chain_waits_skipped,
+        chain_waits_late = s.chain_waits_late,
+        max_in_flight = ?s.max_in_flight,
+        writebacks = super::metal::exec_compute::WRITEBACKS[0].load(std::sync::atomic::Ordering::Relaxed),
+        writeback_ms = super::metal::exec_compute::WRITEBACKS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
+        writeback_textures = super::metal::exec_compute::WRITEBACKS[2].load(std::sync::atomic::Ordering::Relaxed),
+        timeline_dispatches = super::metal::exec_compute::ENCODED[0].load(std::sync::atomic::Ordering::Relaxed),
+        timeline_indirect = super::metal::exec_compute::ENCODED[1].load(std::sync::atomic::Ordering::Relaxed),
+        timeline_other_ops = super::metal::exec_compute::GENERAL[0].load(std::sync::atomic::Ordering::Relaxed),
+        routed = ?super::metal::exec_compute::ROUTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)),
+        d3d12_prep = ?crate::draw::metal_prep(),
+        "Metal: execution timeline"
+    );
 }
 
 /// The timeline's counters for the frame split (`None` when it is off).
@@ -521,6 +532,10 @@ pub(crate) fn split_counters() -> Option<super::metal_split::Timeline> {
         blocked_n: s.blocked.stretches,
         budget_stalls: s.budget_stalls,
         committed: [at(&s.committed, 0), at(&s.committed, 1)],
+        cpu_held: s.cpu_held,
+        fronts_held: s.fronts_held_at_present,
+        carried_over: s.carried_over,
+        silent_passes: crate::list::silent_passes().iter().sum(),
     })
 }
 

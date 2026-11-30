@@ -42,10 +42,21 @@
 //! * Bottom-of-pipe writes run on the completion thread after the command
 //!   buffer completed, in submission order per queue (the same order the
 //!   synchronous path produces).
+//! * Each timeline queue holds one FIFO per logical (title) queue
+//!   ([`Segment::source_queue`]): segments of one title queue run in the
+//!   order given, FIFOs pass each other, and order between title queues
+//!   comes only from their explicit waits and signals.
 //! * In-flight budget per queue: command buffers and estimated GPU time. When
 //!   full, the encoder thread moves on to other queues; game threads are
 //!   blocked only by a backlog of [`Config::max_pending`] segments on
-//!   the queue they are submitting to.
+//!   the queue they are submitting to, and never while some FIFO's front
+//!   is held at a wait on the CPU (that submitter may bring its producer).
+//!   A hard budget over all queues ([`Config::max_pending_total`]) ends in
+//!   a classified safety stop, not a block.
+//! * Nothing is ever run with a wait not met. A wait no producer can meet
+//!   any more (a front held, nothing in flight or runnable, nothing from
+//!   the title for [`Config::watchdog_ms`]) is classified ([`Watchdog`]),
+//!   reported once and stops the timeline.
 //! * The completion thread stops all new commits on: a GPU error, measured
 //!   GPU time over [`Config::fuse_ns`], no completion within
 //!   [`Config::hang_ms`], or its own exit. A command buffer already running
@@ -148,7 +159,10 @@ pub struct Config {
     pub encoder_stall_ms: u64,
     /// Ring bytes per queue.
     pub ring_bytes: usize,
-    /// Segments game threads may queue ahead of the encoder, per queue.
+    /// Segments game threads may queue ahead of the encoder, per queue,
+    /// while no queue's front is held at a wait on the CPU (back-pressure
+    /// that cannot deadlock: the encoder is moving). While one is held,
+    /// submissions are only bounded by [`Config::max_pending_total`].
     pub max_pending: usize,
     /// Segments per command buffer.
     pub max_segments_per_cb: usize,
@@ -175,11 +189,17 @@ pub struct Config {
     /// encoder still waits for the chain event (before its signals).
     pub fence_chain_all: bool,
     pub faults: Faults,
-    /// A segment held at a wait on the CPU this long runs as at a forced
-    /// point (a present), with the wait not met, and [`Hooks::held_forced`]
-    /// says so. `VICTORY_METAL_HELD_FORCE_MS` is an opt-in diagnostic;
-    /// the default (0) preserves the wait.
-    pub held_force_ms: u64,
+    /// The unproducible-wait watchdog: a front held at a wait on the CPU,
+    /// nothing in flight, nothing runnable, and no submission, CPU signal,
+    /// present or wait met for this long: the timeline names why
+    /// ([`Watchdog`]) and stops safely. The wait is never released.
+    pub watchdog_ms: u64,
+    /// Segments pending over all queues past which a submission stops the
+    /// timeline (a classified safety stop) instead of blocking: a submitter
+    /// is never made to wait while a front is held (RT-3, frames 951-1026:
+    /// the one submitting thread blocked at the compute queue's limit while
+    /// that queue waited for work the same thread had not submitted yet).
+    pub max_pending_total: usize,
 }
 
 /// `VICTORY_METAL_FENCE_CHAIN`: `all` (or `1`) turns
@@ -210,7 +230,8 @@ impl Default for Config {
             fence_chain: true,
             fence_chain_all: false,
             faults: Faults::default(),
-            held_force_ms: 0,
+            watchdog_ms: 10_000,
+            max_pending_total: 1 << 17,
         }
     }
 }
@@ -236,7 +257,6 @@ impl Config {
             max_cb_ns: env_u64("VICTORY_METAL_CB_MAX_MS", 50).max(1) * 1_000_000,
             hang_ms: env_u64("VICTORY_METAL_HANG_MS", 2000).max(1),
             encoder_stall_ms: env_u64("VICTORY_METAL_ENCODER_STALL_MS", 60_000).max(1),
-            held_force_ms: env_u64("VICTORY_METAL_HELD_FORCE_MS", d.held_force_ms),
             max_segments_per_cb: if per_cb == 0 { usize::MAX } else { per_cb as usize },
             ..d
         }
@@ -266,9 +286,11 @@ pub struct Hooks {
     /// timestamps (ns, GPU clock; 0 if unknown). On the completion thread;
     /// must be cheap (the frame split's GPU-busy accounting).
     pub completed: Box<dyn Fn(QueueId, u64, u64) + Send + Sync>,
-    /// A segment held at a wait on the CPU for [`Config::held_force_ms`] was
-    /// run with the wait not met: what it waited for.
-    pub held_forced: Box<dyn Fn(&str) + Send + Sync>,
+    /// The title's fence waits on the CPU (`SetEventOnCompletion`) not
+    /// reached yet: (fence, value wanted). Asked only by the watchdog, to
+    /// tell a title thread that waits for a signal queued behind a held
+    /// segment ([`Watchdog::CpuWaitBehindHeld`]).
+    pub cpu_fence_waits: Box<dyn Fn() -> Vec<(FenceId, u64)> + Send + Sync>,
     /// A command buffer completed past the fuse but under the stop (see
     /// [`Config::fuse_ns`]): what it held and its GPU time (ns).
     pub over_fuse: OverFuse,
@@ -285,7 +307,7 @@ impl Default for Hooks {
             fence_reached: Box::new(|_, _| {}),
             prepare: Box::new(|| true),
             completed: Box::new(|_, _, _| {}),
-            held_forced: Box::new(|_| {}),
+            cpu_fence_waits: Box::new(Vec::new),
             over_fuse: Box::new(|_, _| {}),
         }
     }
@@ -297,8 +319,34 @@ pub enum Wait {
     Fence { fence: FenceId, value: u64 },
     /// Memory at `tag` compared with `value`. `ge`: the comparison is
     /// "at least `value`" on a value producers only increase; only then can
-    /// it become a GPU wait. `met` reads memory now.
-    Tag { tag: TagId, value: u64, ge: bool, met: Arc<dyn Fn() -> bool + Send + Sync> },
+    /// it become a GPU wait. `met` reads memory now. `info`: how the owner
+    /// compares and what memory holds now, for reports only.
+    Tag { tag: TagId, value: u64, ge: bool, met: Arc<dyn Fn() -> bool + Send + Sync>, info: Option<Arc<TagInfo>> },
+}
+
+/// What a memory wait's reports say about it ([`Wait::Tag`]): the
+/// comparison's name, whether it reads 64 bits, and a read of the current
+/// value (`None`: not readable now).
+pub struct TagInfo {
+    pub cmp: &'static str,
+    pub wide: bool,
+    pub read: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+}
+
+impl Wait {
+    /// The waited object (fence or memory address), its kind and the
+    /// comparison's name: a held-wait ledger key.
+    fn key(&self) -> (u64, &'static str, &'static str) {
+        match self {
+            Wait::Fence { fence, .. } => (*fence, "fence", ">="),
+            Wait::Tag { tag, ge, info, .. } => (*tag, "memory", info.as_ref().map_or(if *ge { ">=" } else { "?" }, |i| i.cmp)),
+        }
+    }
+    fn value(&self) -> u64 {
+        match self {
+            Wait::Fence { value, .. } | Wait::Tag { value, .. } => *value,
+        }
+    }
 }
 
 /// A bottom-of-pipe write: done on the completion thread once the segment's
@@ -379,7 +427,6 @@ pub struct Segment {
     /// held: what they keep (the title's fence its signals and waits name)
     /// outlives every use of its id here.
     keep: Vec<Kept>,
-    forced: bool,
     held_counted: bool,
 }
 
@@ -397,7 +444,6 @@ impl Segment {
             describe: None,
             before: None,
             keep: Vec::new(),
-            forced: false,
             held_counted: false,
         }
     }
@@ -406,7 +452,7 @@ impl Segment {
         self
     }
     pub fn wait_tag(mut self, tag: TagId, value: u64, ge: bool, met: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-        self.waits.push(Wait::Tag { tag, value, ge, met });
+        self.waits.push(Wait::Tag { tag, value, ge, met, info: None });
         self
     }
     pub fn signal(mut self, fence: FenceId, value: u64) -> Self {
@@ -546,8 +592,16 @@ pub struct Stats {
     /// Segments held on the CPU at a wait (the `Held` fallback), counted once
     /// each.
     pub cpu_held: u64,
-    /// Segments run at a forced point with a wait not met.
-    pub forced: u64,
+    /// Segments left pending at a present's drain (carried over to the next
+    /// frame: held at waits, or behind a held front of their queue).
+    pub carried_over: u64,
+    /// Presents whose drain left some queue's front held.
+    pub presents_with_held: u64,
+    /// FIFO fronts held at waits at presents (summed over presents).
+    pub fronts_held_at_present: u64,
+    /// Presents with a graphics (queue 0) FIFO's front held: the frame was
+    /// presented anyway (it may show work missing).
+    pub present_with_graphics_held: u64,
     pub barriers: u64,
     pub barriers_elided: u64,
     pub barriers_from_ranges: u64,
@@ -591,6 +645,81 @@ pub struct Stats {
     pub gpu_ns: Vec<u64>,
     /// The last completed command buffers' GPU intervals (at most 4096).
     pub intervals: VecDeque<Interval>,
+}
+
+/// What a drain left ([`Timeline::drain_frame`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Drained {
+    /// Everything given so far ran.
+    pub done: bool,
+    /// Segments left pending (held at waits on the CPU or behind a held
+    /// front of their FIFO): carried over, not run.
+    pub carried: usize,
+    /// The FIFOs whose front is held at a wait: (queue, logical queue).
+    pub held: Vec<(QueueId, Option<usize>)>,
+}
+
+/// Why the watchdog stopped the timeline: a front held at a wait nothing
+/// could produce any more ([`Config::watchdog_ms`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watchdog {
+    /// A submitter waits at the admission limit (it should not: see
+    /// [`Pending::held`]).
+    AdmissionDeadlock,
+    /// The write or signal a held front waits for is queued behind a held
+    /// front (its own FIFO's, or another FIFO's that waits in turn).
+    FifoCycle,
+    /// A title thread waits on the CPU for a fence that a segment behind a
+    /// held front signals: the title cannot submit the producer.
+    CpuWaitBehindHeld,
+    /// No producer of the value is queued anywhere.
+    NoProducer,
+}
+
+impl Watchdog {
+    pub fn name(self) -> &'static str {
+        match self {
+            Watchdog::AdmissionDeadlock => "admission deadlock",
+            Watchdog::FifoCycle => "merged-FIFO cycle",
+            Watchdog::CpuWaitBehindHeld => "title waits on the CPU for a fence signalled behind the held segment",
+            Watchdog::NoProducer => "no producer seen",
+        }
+    }
+}
+
+/// The held-wait ledger: per (logical queue, waited object, comparison),
+/// how holds ended. Log-only.
+#[derive(Clone, Copy, Debug, Default)]
+struct LedgerRow {
+    holds: u64,
+    /// Ended by a value a tracked producer (a committed write or signal, a
+    /// CPU signal given to the timeline) had brought.
+    tracked: u64,
+    /// Ended by memory changing with no tracked producer (title CPU or a
+    /// shader write).
+    untracked: u64,
+    presents_max: u64,
+    held_ns: u64,
+    held_ns_max: u64,
+}
+
+/// A hold still open: since when, the present count then, what it waits for.
+#[derive(Clone, Debug)]
+struct OpenHold {
+    since: Instant,
+    present: u64,
+    source: Option<usize>,
+    key: (u64, &'static str, &'static str),
+    value: u64,
+}
+
+type LedgerKey = (Option<usize>, u64, &'static str, &'static str);
+
+#[derive(Default)]
+struct Ledger {
+    rows: HashMap<LedgerKey, LedgerRow>,
+    /// By (queue, FIFO index).
+    open: HashMap<(QueueId, usize), OpenHold>,
 }
 
 struct FenceState {
@@ -656,33 +785,27 @@ struct Inner {
     /// Command buffers committed and not completed yet: (queue, sequence,
     /// label, what their segments hold), for a safety stop's report.
     flying: Mutex<Vec<Flying>>,
+    /// Presents seen ([`Timeline::presented`]).
+    presents: std::sync::atomic::AtomicU64,
+    /// The last submission, CPU signal, present or wait met (the watchdog's
+    /// measure, with [`Inner::progress_at`]).
+    activity_at: Mutex<Instant>,
+    ledger: Mutex<Ledger>,
 }
 
 #[derive(Clone, Default)]
 struct Pending {
     segments: usize,
     submitters: usize,
-    /// The queue's front is held at a wait on the CPU (a fence or memory
-    /// value not reached): it does not move however long a submitter is
-    /// made to wait, so [`Timeline::submit`] takes more up to
-    /// [`HELD_PENDING_FACTOR`] × [`Config::max_pending`].
+    /// One of the queue's FIFOs has its front held at a wait on the CPU (a
+    /// fence or memory value not reached). While any queue's is, no
+    /// submitter waits at [`Config::max_pending`]: the held front may wait
+    /// for what that very submitter is about to give (RT-3, frames 951,
+    /// 978, 1026 with the builder on: the compute queue's front waited for
+    /// a value the title had not submitted the writer of yet, its one
+    /// submitting thread blocked at the limit with 6,372 segments, nothing
+    /// in flight: a deadlock).
     held: bool,
-}
-
-/// How far past [`Config::max_pending`] a queue held at a wait on the CPU
-/// takes submissions. RT-3 (frames 951, 978, 1026 with the builder on): the
-/// compute queue's front waited for a value the title had not submitted the
-/// writer of yet, its one submitting thread blocked at the limit (6,298 and
-/// 6,372 segments), the graphics queue empty, nothing in flight: a
-/// deadlock. Past this the submitter waits again, and the stall watch names
-/// the queue.
-pub const HELD_PENDING_FACTOR: usize = 16;
-
-impl Pending {
-    /// Whether a submitter must wait before adding to this queue.
-    fn full(&self, max: usize) -> bool {
-        self.segments >= if self.held { max.saturating_mul(HELD_PENDING_FACTOR) } else { max }
-    }
 }
 
 #[cfg(test)]
@@ -691,11 +814,11 @@ type AfterCommit = Box<dyn Fn(&Inner, QueueId) + Send + Sync>;
 enum Msg {
     Submit(QueueId, Vec<Segment>),
     Progress,
-    Force,
     /// Answer once nothing more can be encoded now (sync submit).
     Quiesce(mpsc::Sender<Result<()>>),
-    /// Answer once everything submitted has completed.
-    Drain(mpsc::Sender<Result<bool>>),
+    /// Answer once everything submitted has completed, or what is left is
+    /// held at waits ([`Drained`]).
+    Drain(mpsc::Sender<Result<Drained>>),
     /// [`Timeline::settle`]: answered once nothing is pending (all committed).
     Settle(mpsc::Sender<Result<bool>>),
     /// Answer with what each queue's front waits for ([`Timeline::report`]).
@@ -822,6 +945,40 @@ impl Inner {
 
     fn progressed(&self) {
         *lock(&self.progress_at) = Instant::now();
+    }
+
+    /// A submission, CPU signal, present or wait met: the title is alive.
+    fn active(&self) {
+        *lock(&self.activity_at) = Instant::now();
+    }
+
+    /// The held-wait ledger as one line: the rows with the most held time
+    /// first (at most 16), then the holds still open.
+    fn ledger(&self) -> String {
+        let l = lock(&self.ledger);
+        let presents = self.presents.load(Ordering::Relaxed);
+        let mut rows: Vec<_> = l.rows.iter().collect();
+        rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.held_ns));
+        let mut out = format!("rows={}", rows.len());
+        for ((source, id, kind, cmp), r) in rows.iter().take(16) {
+            out.push_str(&format!(
+                " [src={} {kind}:{id:#x}{cmp} holds={} tracked={} untracked={} presents_max={} held_ms={} held_ms_max={}]",
+                source.map_or("-".into(), |s| format!("{s:#x}")),
+                r.holds, r.tracked, r.untracked, r.presents_max, r.held_ns / 1_000_000, r.held_ns_max / 1_000_000
+            ));
+        }
+        let mut open: Vec<_> = l.open.iter().collect();
+        open.sort_by_key(|(k, _)| **k);
+        out.push_str(&format!(" open={}", open.len()));
+        for ((q, _), h) in open {
+            out.push_str(&format!(
+                " [q{q} src={} {}:{:#x}{}{} held_ms={} first_present={} presents_crossed={}]",
+                h.source.map_or("-".into(), |s| format!("{s:#x}")),
+                h.key.1, h.key.0, h.key.2, h.value,
+                h.since.elapsed().as_millis(), h.present, presents.saturating_sub(h.present)
+            ));
+        }
+        out
     }
 
     /// A queue whose committed work has made no progress for longer than
@@ -1062,6 +1219,9 @@ impl Timeline {
             #[cfg(test)]
             after_commit: Mutex::new(None),
             flying: Mutex::new(Vec::new()),
+            presents: std::sync::atomic::AtomicU64::new(0),
+            activity_at: Mutex::new(Instant::now()),
+            ledger: Mutex::new(Ledger::default()),
         });
         let (tx, rx) = mpsc::channel();
         *lock(&inner.wake) = Some(tx.clone());
@@ -1107,7 +1267,8 @@ impl Timeline {
                 .spawn(move || {
                     let mut e = Encoder {
                         inner,
-                        pending: (0..n).map(|_| VecDeque::new()).collect(),
+                        lanes: (0..n).map(|_| Vec::new()).collect(),
+                        next: vec![0; n],
                         seq: vec![0; n],
                         fenced: vec![false; n],
                         completion,
@@ -1115,6 +1276,7 @@ impl Timeline {
                         drains: Vec::new(),
                         settles: Vec::new(),
                         blocked: vec![BlockedClock::default(); n],
+                        watched: false,
                     };
                     e.run(rx);
                     drop(e);
@@ -1134,10 +1296,14 @@ impl Timeline {
         sent.map_err(|_| Error("encoder thread gone".into()))
     }
 
-    /// Hands a queue's segments to the encoder thread. Returns at once,
-    /// unless the destination queue has at least [`Config::max_pending`]
-    /// segments waiting, or in sync mode, where it returns once nothing
-    /// more can be encoded.
+    /// Hands a queue's segments to the encoder thread. Each segment goes to
+    /// the FIFO of its logical queue ([`Segment::source_queue`]) on that
+    /// queue. Returns at once, unless the destination queue has at least
+    /// [`Config::max_pending`] segments waiting while no FIFO's front is
+    /// held at a wait (then the encoder is moving, and the submitter waits
+    /// for it), or in sync mode, where it returns once nothing more can be
+    /// encoded. Past [`Config::max_pending_total`] segments over all queues
+    /// the timeline stops (a classified safety stop), never blocks.
     pub fn submit(&self, queue: QueueId, segments: Vec<Segment>) -> Result<()> {
         if let Some(r) = self.stopped() {
             return Err(Error(format!("submission stopped: {r}")));
@@ -1146,20 +1312,36 @@ impl Timeline {
             return Err(Error(format!("no queue {queue}")));
         }
         let n = segments.len();
+        self.inner.active();
         {
             let mut p = lock(&self.inner.pending);
-            // A queue holding a wait must not throttle another queue that
-            // can submit the work that satisfies it.
             let max = self.inner.cfg.max_pending;
-            if p[queue].full(max) && !self.inner.is_stopped() {
+            let full = |p: &[Pending]| p[queue].segments >= max && !p.iter().any(|x| x.held);
+            if full(&p) && !self.inner.is_stopped() {
                 p[queue].submitters += 1;
-                while p[queue].full(max) && !self.inner.is_stopped() {
+                while full(&p) && !self.inner.is_stopped() {
                     p = self.inner.pending_changed.wait(p).unwrap_or_else(|e| e.into_inner());
                 }
                 p[queue].submitters -= 1;
             }
             if self.inner.is_stopped() {
                 return Err(Error("submission stopped".into()));
+            }
+            let total: usize = p.iter().map(|x| x.segments).sum();
+            if total + n > self.inner.cfg.max_pending_total {
+                let state: Vec<String> =
+                    p.iter().enumerate().map(|(q, x)| format!("queue {q}: segments={} held={}", x.segments, x.held)).collect();
+                drop(p);
+                let reason = format!(
+                    "admission budget: {total} segments pending (+{n} on queue {queue}) past the hard budget of {} ({}); held-wait ledger: {}",
+                    self.inner.cfg.max_pending_total,
+                    state.join(", "),
+                    self.inner.ledger()
+                );
+                self.inner.fault(reason.clone());
+                // What the segments keep goes with them, after the lock.
+                drop(segments);
+                return Err(Error(format!("submission stopped: {reason}")));
             }
             p[queue].segments += n;
         }
@@ -1184,7 +1366,31 @@ impl Timeline {
         if let Some(f) = lock(&self.inner.fences).get_mut(&fence) {
             f.enqueued = f.enqueued.max(value);
         }
+        self.inner.active();
         self.send(Msg::Progress)
+    }
+
+    /// The title presented: counts presents (the held-wait ledger's measure
+    /// of how many frames a hold crossed) and counts as activity for the
+    /// watchdog.
+    /// `left`: what the present's drain carried over to the next frame.
+    pub fn presented(&self, left: Option<&Drained>) -> u64 {
+        self.inner.active();
+        if let Some(d) = left {
+            let mut st = lock(&self.inner.stats);
+            st.carried_over += d.carried as u64;
+            st.presents_with_held += u64::from(!d.held.is_empty());
+            st.fronts_held_at_present += d.held.len() as u64;
+            st.present_with_graphics_held += u64::from(d.held.iter().any(|&(q, _)| q == 0));
+        }
+        let n = self.inner.presents.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.send(Msg::Progress);
+        n
+    }
+
+    /// The held-wait ledger as one log line (see [`Ledger`]).
+    pub fn ledger(&self) -> String {
+        self.inner.ledger()
     }
 
     /// The fence's completed value (0 if never signalled).
@@ -1211,12 +1417,6 @@ impl Timeline {
         self.inner.forget_fence(fence);
     }
 
-    /// Runs what queues hold at waits that are not met (a present: a wait is
-    /// not kept across frames), counting each.
-    pub fn force(&self) -> Result<()> {
-        self.send(Msg::Force)
-    }
-
     /// Waits until nothing submitted so far is in flight: `Ok(true)` all of
     /// it ran; `Ok(false)` what is left is held at waits on the CPU (nothing
     /// of it is on the GPU). An error: stopped; or a committed command buffer
@@ -1227,6 +1427,14 @@ impl Timeline {
     /// nothing in flight, is not a hang (run V0 R3 was stopped for a 2.8 s
     /// batch with `in_flight=[0, 0]`).
     pub fn drain(&self, gpu_timeout: Duration) -> Result<bool> {
+        self.drain_frame(gpu_timeout).map(|d| d.done)
+    }
+
+    /// [`Self::drain`], answered with what was left: segments carried over
+    /// (held at waits, nothing of them in flight) and the FIFOs whose front
+    /// is held. A present: what is held is not run, it waits for its
+    /// producer into the next frame.
+    pub fn drain_frame(&self, gpu_timeout: Duration) -> Result<Drained> {
         let (tx, rx) = mpsc::channel();
         self.send(Msg::Drain(tx))?;
         let poll = (gpu_timeout / 4).clamp(Duration::from_millis(1), Duration::from_millis(50));
@@ -1407,20 +1615,43 @@ impl Drop for Timeline {
     }
 }
 
+/// One logical (title) queue's FIFO on a timeline queue. Its segments run
+/// in the order given; FIFOs of one timeline queue pass each other: order
+/// between title queues comes only from their explicit waits and signals,
+/// so one title queue's held wait does not hold another's work (W1: 156
+/// segments, RT-3: 6,372 segments of other compute queues stood behind one
+/// queue's wait when the title's four compute queues shared one FIFO).
+struct Lane {
+    /// The logical queue ([`Segment::source_queue`]).
+    key: Option<usize>,
+    fifo: VecDeque<Segment>,
+    /// The front was held at a wait on the CPU when last looked at.
+    held: bool,
+    /// When a held front was last looked at: while other FIFOs of its queue
+    /// can run, it is looked at again only every [`HELD_POLL`] (each look
+    /// may read title memory through the kernel).
+    looked: Instant,
+}
+
 /// The encoder thread's state.
 struct Encoder {
     inner: Arc<Inner>,
-    pending: Vec<VecDeque<Segment>>,
+    /// Per queue, its FIFOs (one per logical queue, made on first use).
+    lanes: Vec<Vec<Lane>>,
+    /// Per queue, the FIFO looked at first next time (round robin).
+    next: Vec<usize>,
     seq: Vec<u64>,
     /// Whether the queue's last command buffer was compute only: its last
     /// encoder updated the queue's fence, which the next one can wait on.
     fenced: Vec<bool>,
     completion: Vec<Option<mpsc::Sender<Flight>>>,
     quiesce: Vec<mpsc::Sender<Result<()>>>,
-    drains: Vec<mpsc::Sender<Result<bool>>>,
+    drains: Vec<mpsc::Sender<Result<Drained>>>,
     settles: Vec<mpsc::Sender<Result<bool>>>,
     /// Per queue: the open blocked stretch ([`Stats::blocked`]).
     blocked: Vec<BlockedClock>,
+    /// The watchdog fired (it fires once: it stops the timeline).
+    watched: bool,
 }
 
 /// How a segment's waits stand.
@@ -1430,6 +1661,18 @@ enum Ready {
     Held,
 }
 
+/// How one wait stands.
+enum WaitState {
+    Met,
+    /// A GPU wait on this event for this value (`true`: a tag's).
+    Gpu(SharedEvent, u64, bool),
+    Held,
+}
+
+/// A queued producer of a waited value: queue, FIFO, position in it, the
+/// value it writes or signals, its logical queue.
+type Producer = (QueueId, usize, usize, u64, Option<usize>);
+
 impl Encoder {
     fn run(&mut self, rx: mpsc::Receiver<Msg>) {
         loop {
@@ -1438,6 +1681,7 @@ impl Encoder {
             // writes from the CPU (or a shader writes) sends none, and a
             // title thread waiting behind the held segment sends none either
             // (the hang in runs rtK1/rtK2, 11-29, had no message to wake it).
+            // The same poll runs the watchdog.
             let first = if self.any_held() {
                 match rx.recv_timeout(HELD_POLL) {
                     Ok(m) => m,
@@ -1453,15 +1697,8 @@ impl Encoder {
             let mut msg = Some(first);
             while let Some(m) = msg.take() {
                 match m {
-                    Msg::Submit(q, segs) => self.pending[q].extend(segs),
+                    Msg::Submit(q, segs) => self.enqueue(q, segs),
                     Msg::Progress => {}
-                    Msg::Force => {
-                        for q in &mut self.pending {
-                            for s in q.iter_mut() {
-                                s.forced = true;
-                            }
-                        }
-                    }
                     Msg::Quiesce(tx) => self.quiesce.push(tx),
                     Msg::Drain(tx) => self.drains.push(tx),
                     Msg::Settle(tx) => self.settles.push(tx),
@@ -1477,79 +1714,59 @@ impl Encoder {
                 msg = rx.try_recv().ok();
             }
             self.pump();
+            self.sync_held();
             self.answer();
+            self.watchdog();
+        }
+    }
+
+    /// Each segment to the FIFO of its logical queue.
+    fn enqueue(&mut self, q: QueueId, segs: Vec<Segment>) {
+        for s in segs {
+            let lanes = &mut self.lanes[q];
+            let i = match lanes.iter().position(|l| l.key == s.source_queue) {
+                Some(i) => i,
+                None => {
+                    lanes.push(Lane { key: s.source_queue, fifo: VecDeque::new(), held: false, looked: Instant::now() });
+                    lanes.len() - 1
+                }
+            };
+            lanes[i].fifo.push_back(s);
         }
     }
 
     /// Use the pump's last observation. Re-reading the wait here could see
     /// a newly satisfied value and sleep before the pump gets to run it.
     fn any_held(&self) -> bool {
-        !self.inner.is_stopped()
-            && self.blocked.iter().any(|b| matches!(b.open, Some((Blocked::Held, _))))
+        !self.inner.is_stopped() && self.lanes.iter().flatten().any(|l| l.held && !l.fifo.is_empty())
+    }
+
+    fn pending_len(&self, q: QueueId) -> usize {
+        self.lanes[q].iter().map(|l| l.fifo.len()).sum()
     }
 
     /// Per queue: segments pending, command buffers in flight (and the
-    /// oldest one's age), and what the next segment waits for, each wait
+    /// oldest one's age), and per FIFO what its front waits for, each wait
     /// with where it stands now.
     fn describe(&self) -> String {
         let admission = lock(&self.inner.pending).clone();
         let mut out = Vec::new();
-        for (q, pending) in self.pending.iter().enumerate() {
+        for (q, lanes) in self.lanes.iter().enumerate() {
             let qs = &self.inner.queues[q];
             let (n, ns) = *lock(&qs.in_flight);
             let oldest = lock(&qs.committed_at).front().map(|t| t.elapsed().as_millis());
             let mut line = format!(
                 "queue {q}: pending={} admission_segments={} blocked_submitters={} admission_held={} in_flight={n} ({} ms est) oldest_ms={oldest:?}",
-                pending.len(), admission[q].segments, admission[q].submitters, admission[q].held, ns / 1_000_000
+                self.pending_len(q), admission[q].segments, admission[q].submitters, admission[q].held, ns / 1_000_000
             );
-            if let Some(s) = pending.front() {
-                let kind = match &s.work {
-                    Work::None => "none",
-                    Work::Compute(_) => "compute",
-                    Work::Encode { .. } => "encode",
-                    Work::Host(_) => "host",
-                };
-                let held = matches!(self.ready(s), Ready::Held);
-                line.push_str(&format!(" front={} work={kind} held={held} forced={}", s.label, s.forced));
-                if let Some(source) = s.source_queue {
-                    line.push_str(&format!(" source_queue={source:#x}"));
-                }
-                for w in &s.waits {
-                    match w {
-                        Wait::Fence { fence, value } => {
-                            let (signaled, enqueued) = lock(&self.inner.fences)
-                                .get(fence)
-                                .map_or((0, 0), |f| (f.event.signaled_value(), f.enqueued));
-                            line.push_str(&format!(" wait=fence:{fence:#x}>={value}(signaled={signaled},enqueued={enqueued})"));
-                        }
-                        Wait::Tag { tag, value, ge, met } => {
-                            let (enqueued, rising) = lock(&self.inner.tags).get(tag).map_or((0, true), |t| (t.enqueued, t.rising));
-                            let met = met();
-                            line.push_str(&format!(
-                                " wait=memory:{tag:#x}{}{value}(met={},enqueued={enqueued},rising={rising})",
-                                if *ge { ">=" } else { "?" },
-                                met
-                            ));
-                            if !met {
-                                line.push_str(" pending_tag_writes=[");
-                                for (id, queue) in self.pending.iter().enumerate() {
-                                    let first = queue.iter().enumerate().find_map(|(pos, segment)| {
-                                        segment.writes.iter().find_map(|w| {
-                                            let (at, write) = w.tag?;
-                                            (at == *tag && (!*ge || write >= *value)).then_some((pos, write, segment.source_queue))
-                                        })
-                                    });
-                                    if let Some((pos, write, source)) = first {
-                                        line.push_str(&format!(" q{id}:{pos}={write}"));
-                                        if let Some(source) = source {
-                                            line.push_str(&format!("@{source:#x}"));
-                                        }
-                                    }
-                                }
-                                line.push(']');
-                            }
-                        }
-                    }
+            for lane in lanes {
+                if let Some(s) = lane.fifo.front() {
+                    line.push_str(&format!(
+                        " | fifo {}: pending={}",
+                        lane.key.map_or("-".into(), |k| format!("{k:#x}")),
+                        lane.fifo.len()
+                    ));
+                    line.push_str(&self.describe_front(s));
                 }
             }
             out.push(line);
@@ -1557,26 +1774,107 @@ impl Encoder {
         out.join("; ")
     }
 
+    /// A FIFO's front: its work, whether it is held, and each wait.
+    fn describe_front(&self, s: &Segment) -> String {
+        let kind = match &s.work {
+            Work::None => "none",
+            Work::Compute(_) => "compute",
+            Work::Encode { .. } => "encode",
+            Work::Host(_) => "host",
+        };
+        let held = matches!(self.ready(s), Ready::Held);
+        let mut line = format!(" front={} work={kind} held={held}", s.label);
+        if let Some(source) = s.source_queue {
+            line.push_str(&format!(" source_queue={source:#x}"));
+        }
+        for w in &s.waits {
+            line.push_str(&self.describe_wait(w));
+        }
+        line
+    }
+
+    /// One wait: what it compares, what is there now, what the timeline
+    /// knows of its producers, and (when not met) the producers queued.
+    fn describe_wait(&self, w: &Wait) -> String {
+        let mut line = String::new();
+        let met = match w {
+            Wait::Fence { fence, value } => {
+                let (signaled, enqueued) =
+                    lock(&self.inner.fences).get(fence).map_or((0, 0), |f| (f.event.signaled_value(), f.enqueued));
+                line.push_str(&format!(" wait=fence:{fence:#x}>={value}(signaled={signaled},enqueued={enqueued})"));
+                signaled >= *value
+            }
+            Wait::Tag { tag, value, met, info, .. } => {
+                let (enqueued, rising) = lock(&self.inner.tags).get(tag).map_or((0, true), |t| (t.enqueued, t.rising));
+                let met = met();
+                let (_, _, cmp) = w.key();
+                let cur = info.as_ref().and_then(|i| (i.read)()).map_or("?".into(), |v| format!("{v:#x}"));
+                let wide = info.as_ref().map_or("?".into(), |i| i.wide.to_string());
+                line.push_str(&format!(
+                    " wait=memory:{tag:#x}{cmp}{value}(met={met},cur={cur},cmp={cmp},wide={wide},enqueued={enqueued},rising={rising})"
+                ));
+                met
+            }
+        };
+        if !met {
+            let name = if matches!(w, Wait::Fence { .. }) { "pending_signals" } else { "pending_tag_writes" };
+            line.push_str(&format!(" {name}=["));
+            for (q, _, pos, v, source) in self.producers(w) {
+                line.push_str(&format!(" q{q}:{pos}={v}"));
+                if let Some(source) = source {
+                    line.push_str(&format!("@{source:#x}"));
+                }
+            }
+            line.push(']');
+        }
+        line
+    }
+
+    /// The first segment of each FIFO that writes (or signals) what `w`
+    /// waits for.
+    fn producers(&self, w: &Wait) -> Vec<Producer> {
+        let mut out = Vec::new();
+        for (q, lanes) in self.lanes.iter().enumerate() {
+            for (i, lane) in lanes.iter().enumerate() {
+                let found = lane.fifo.iter().enumerate().find_map(|(pos, s)| {
+                    let v = match w {
+                        Wait::Fence { fence, value } => {
+                            s.signals.iter().find(|&&(f, v)| f == *fence && v >= *value).map(|&(_, v)| v)
+                        }
+                        Wait::Tag { tag, value, ge, .. } => s.writes.iter().find_map(|wr| {
+                            let (at, v) = wr.tag?;
+                            (at == *tag && (!*ge || v >= *value)).then_some(v)
+                        }),
+                    }?;
+                    Some((q, i, pos, v, s.source_queue))
+                });
+                out.extend(found);
+            }
+        }
+        out
+    }
+
     fn discard(&mut self) {
         self.unblock_all();
-        for (id, queue) in self.pending.iter_mut().enumerate() {
-            let n = queue.len();
-            if n > 0 {
+        for q in 0..self.lanes.len() {
+            let mut n = 0;
+            for lane in &mut self.lanes[q] {
+                n += lane.fifo.len();
                 // No lock held: what the segments keep goes with them.
-                queue.clear();
+                lane.fifo.clear();
+                lane.held = false;
+            }
+            if n > 0 {
                 lock(&self.inner.stats).discarded += n as u64;
-                self.inner.pending_done(id, n);
+                self.inner.pending_done(q, n);
             }
         }
     }
 
     /// The queue's front is blocked for `cause`.
     fn block(&mut self, q: QueueId, cause: Blocked) {
-        {
-            let mut st = lock(&self.inner.stats);
-            self.blocked[q].block(cause, Instant::now(), &mut st.blocked);
-        }
-        self.set_held(q, cause == Blocked::Held);
+        let mut st = lock(&self.inner.stats);
+        self.blocked[q].block(cause, Instant::now(), &mut st.blocked);
     }
 
     /// The queue moved or emptied: its blocked stretch ends.
@@ -1584,17 +1882,6 @@ impl Encoder {
         if self.blocked[q].is_open() {
             let mut st = lock(&self.inner.stats);
             self.blocked[q].end(Instant::now(), &mut st.blocked);
-        }
-        self.set_held(q, false);
-    }
-
-    /// Tells submitters whether queue `q` is held at a wait on the CPU
-    /// ([`Pending::held`]); a submitter waiting at the limit looks again.
-    fn set_held(&mut self, q: QueueId, held: bool) {
-        let mut p = lock(&self.inner.pending);
-        if p[q].held != held {
-            p[q].held = held;
-            self.inner.pending_changed.notify_all();
         }
     }
 
@@ -1604,8 +1891,106 @@ impl Encoder {
         }
     }
 
-    fn idle(&self) -> bool {
-        self.pending.iter().all(VecDeque::is_empty) && self.inner.queues.iter().all(|q| lock(&q.in_flight).0 == 0)
+    /// Tells submitters which queues have a FIFO held at a wait on the CPU
+    /// ([`Pending::held`]); a submitter waiting at the limit looks again.
+    fn sync_held(&mut self) {
+        let stopped = self.inner.is_stopped();
+        let mut p = lock(&self.inner.pending);
+        let mut changed = false;
+        for (q, lanes) in self.lanes.iter().enumerate() {
+            let held = !stopped && lanes.iter().any(|l| l.held && !l.fifo.is_empty());
+            if p[q].held != held {
+                p[q].held = held;
+                changed = true;
+            }
+        }
+        if changed {
+            self.inner.pending_changed.notify_all();
+        }
+    }
+
+    /// The front of FIFO `i` of queue `q` is held at a wait: counted once
+    /// per segment, and a hold opened in the ledger.
+    fn note_held(&mut self, q: QueueId, i: usize) {
+        let hold = if self.lanes[q][i].held {
+            None
+        } else {
+            self.lanes[q][i].fifo.front().map(|s| {
+                s.waits
+                    .iter()
+                    .find(|w| matches!(self.wait_state(w), WaitState::Held))
+                    .map_or(((0, "host", "gpu-wait"), 0), |w| (w.key(), w.value()))
+            })
+        };
+        let lane = &mut self.lanes[q][i];
+        let Some(front) = lane.fifo.front_mut() else { return };
+        if !front.held_counted {
+            front.held_counted = true;
+            lock(&self.inner.stats).cpu_held += 1;
+        }
+        if lane.held {
+            return;
+        }
+        lane.held = true;
+        let (key, value) = hold.expect("front exists");
+        let present = self.inner.presents.load(Ordering::Relaxed);
+        lock(&self.inner.ledger).open.insert((q, i), OpenHold { since: Instant::now(), present, source: lane.key, key, value });
+    }
+
+    /// The front of FIFO `i` of queue `q` is not held (any more): a hold
+    /// that was open ends in the ledger, and counts as a wait met.
+    fn note_unheld(&mut self, q: QueueId, i: usize) {
+        let lane = &mut self.lanes[q][i];
+        if !lane.held {
+            return;
+        }
+        lane.held = false;
+        self.inner.active();
+        let mut ledger = lock(&self.inner.ledger);
+        let Some(h) = ledger.open.remove(&(q, i)) else { return };
+        // A fence moves only by signals the timeline is told of; memory
+        // by a write the timeline tracks, or by the title's CPU or a shader.
+        let tracked = h.key.1 == "fence" || lock(&self.inner.tags).get(&h.key.0).is_some_and(|t| t.enqueued >= h.value);
+        let ns = h.since.elapsed().as_nanos() as u64;
+        let presents = self.inner.presents.load(Ordering::Relaxed).saturating_sub(h.present);
+        // Bounded: past 4096 keys (fences come and go at new addresses)
+        // the rest sum into one overflow row.
+        let mut key = (h.source, h.key.0, h.key.1, h.key.2);
+        if ledger.rows.len() >= 4096 && !ledger.rows.contains_key(&key) {
+            key = (None, 0, "overflow", "");
+        }
+        let row = ledger.rows.entry(key).or_default();
+        row.holds += 1;
+        if tracked { row.tracked += 1 } else { row.untracked += 1 }
+        row.presents_max = row.presents_max.max(presents);
+        row.held_ns += ns;
+        row.held_ns_max = row.held_ns_max.max(ns);
+    }
+
+    /// Whether the segment can run now (host work cannot carry GPU waits:
+    /// it waits until they are met on the CPU).
+    fn runnable(&self, s: &Segment) -> Option<Vec<(SharedEvent, u64, bool)>> {
+        match self.ready(s) {
+            Ready::Now(w) if matches!(s.work, Work::Host(_)) && !w.is_empty() => None,
+            Ready::Now(w) => Some(w),
+            Ready::Held => None,
+        }
+    }
+
+    /// The FIFOs whose front cannot run now (fresh look), or `None` if one
+    /// can.
+    fn held_fronts(&self) -> Option<Vec<(QueueId, usize)>> {
+        let mut held = Vec::new();
+        for (q, lanes) in self.lanes.iter().enumerate() {
+            for (i, lane) in lanes.iter().enumerate() {
+                let Some(s) = lane.fifo.front() else { continue };
+                if self.runnable(s).is_some() {
+                    return None;
+                }
+                held.push((q, i));
+            }
+        }
+        Some(held)
     }
 
     fn answer(&mut self) {
@@ -1614,27 +1999,117 @@ impl Encoder {
         for tx in self.quiesce.drain(..) {
             let _ = tx.send(if stopped { Err(err()) } else { Ok(()) });
         }
-        // Held: work is left, nothing is in flight, and every queue's next
-        // segment stands at a wait (not merely behind a budget that a
-        // completion freed after the pump looked: its progress message
-        // pumps again).
-        let held = self.pending.iter().any(|q| !q.is_empty())
-            && self.inner.queues.iter().all(|q| lock(&q.in_flight).0 == 0)
-            && self.pending.iter().all(|q| q.front().is_none_or(|s| matches!(self.ready(s), Ready::Held)));
-        if stopped || self.idle() || held {
+        if self.drains.is_empty() && self.settles.is_empty() {
+            return;
+        }
+        let empty = self.lanes.iter().flatten().all(|l| l.fifo.is_empty());
+        let flying = self.inner.queues.iter().any(|q| lock(&q.in_flight).0 > 0);
+        // Every FIFO's front stands at a wait (not merely behind a budget
+        // that a completion freed after the pump looked: its progress
+        // message pumps again).
+        let fronts_held = if empty { None } else { self.held_fronts() };
+        // Held: work is left, nothing is in flight, and every FIFO's front
+        // stands at a wait.
+        let held = fronts_held.is_some() && !flying;
+        if stopped || (empty && !flying) || held {
+            let drained = Drained {
+                done: !held,
+                carried: if held { (0..self.lanes.len()).map(|q| self.pending_len(q)).sum() } else { 0 },
+                held: fronts_held.iter().flatten().map(|&(q, i)| (q, self.lanes[q][i].key)).collect(),
+            };
             for tx in self.drains.drain(..) {
-                let _ = tx.send(if stopped { Err(err()) } else { Ok(!held) });
+                let _ = tx.send(if stopped { Err(err()) } else { Ok(drained.clone()) });
             }
         }
         // Settled: nothing pending (all committed; what is in flight may
-        // still run), or every queue's next segment stands at a wait.
-        let fronts_held = self.pending.iter().all(|q| q.front().is_none_or(|s| matches!(self.ready(s), Ready::Held)));
-        let committed = self.pending.iter().all(VecDeque::is_empty);
-        if stopped || committed || fronts_held {
+        // still run), or every FIFO's front stands at a wait.
+        if stopped || empty || fronts_held.is_some() {
             for tx in self.settles.drain(..) {
-                let _ = tx.send(if stopped { Err(err()) } else { Ok(committed) });
+                let _ = tx.send(if stopped { Err(err()) } else { Ok(empty) });
             }
         }
+    }
+
+    /// The unproducible-wait watchdog ([`Config::watchdog_ms`]): a front
+    /// held, nothing in flight, nothing runnable, and nothing from the title
+    /// for that long. Classifies why ([`Watchdog`]), reports once and stops
+    /// the timeline (the wait is not released: the held segments are
+    /// discarded, never run).
+    fn watchdog(&mut self) {
+        if self.watched || !self.any_held() {
+            return;
+        }
+        let limit = Duration::from_millis(self.inner.cfg.watchdog_ms);
+        let last = (*lock(&self.inner.activity_at)).max(*lock(&self.inner.progress_at));
+        let quiet = last.elapsed();
+        if quiet < limit || self.inner.queues.iter().any(|q| lock(&q.in_flight).0 > 0) {
+            return;
+        }
+        let Some(held) = self.held_fronts() else { return };
+        if held.is_empty() {
+            return;
+        }
+        self.watched = true;
+        let (class, why) = self.classify(&held);
+        let mut fronts = Vec::new();
+        for &(q, i) in &held {
+            let lane = &self.lanes[q][i];
+            let s = lane.fifo.front().expect("held front");
+            fronts.push(format!(
+                "[queue {q} fifo {} pending={}{}]",
+                lane.key.map_or("-".into(), |k| format!("{k:#x}")),
+                lane.fifo.len(),
+                self.describe_front(s)
+            ));
+        }
+        let reason = format!(
+            "watchdog: unproducible wait ({}): {} ms with a front held at a wait, nothing in flight, nothing runnable and no submission, CPU signal, present or wait met; {why}; held: {}; timeline: {}; held-wait ledger: {}",
+            class.name(),
+            quiet.as_millis(),
+            fronts.join(" "),
+            self.describe(),
+            self.inner.ledger()
+        );
+        self.inner.fault(reason);
+    }
+
+    /// Why nothing can produce the held fronts' values, with the evidence.
+    fn classify(&self, held: &[(QueueId, usize)]) -> (Watchdog, String) {
+        let submitters: usize = lock(&self.inner.pending).iter().map(|p| p.submitters).sum();
+        if submitters > 0 {
+            return (Watchdog::AdmissionDeadlock, format!("{submitters} submitters wait at the admission limit"));
+        }
+        for &(q, i) in held {
+            let s = self.lanes[q][i].fifo.front().expect("held front");
+            for w in s.waits.iter().filter(|w| matches!(self.wait_state(w), WaitState::Held)) {
+                // Nothing is runnable: every producer still queued stands
+                // behind a held front.
+                if let Some(&(pq, pi, pos, v, _)) = self.producers(w).first() {
+                    let (id, kind, cmp) = w.key();
+                    return (
+                        Watchdog::FifoCycle,
+                        format!(
+                            "queue {q}'s wait for {kind}:{id:#x}{cmp}{} has its producer ({v}) at position {pos} of queue {pq} fifo {}, behind a held front",
+                            w.value(),
+                            self.lanes[pq][pi].key.map_or("-".into(), |k| format!("{k:#x}"))
+                        ),
+                    );
+                }
+            }
+        }
+        for (fence, wanted) in (self.inner.hooks.cpu_fence_waits)() {
+            let p = self.producers(&Wait::Fence { fence, value: wanted });
+            if let Some(&(pq, pi, pos, v, _)) = p.first() {
+                return (
+                    Watchdog::CpuWaitBehindHeld,
+                    format!(
+                        "the title waits on the CPU for fence {fence:#x}>={wanted}, signalled ({v}) at position {pos} of queue {pq} fifo {}",
+                        self.lanes[pq][pi].key.map_or("-".into(), |k| format!("{k:#x}"))
+                    ),
+                );
+            }
+        }
+        (Watchdog::NoProducer, "no queued segment writes or signals what the held fronts wait for".into())
     }
 
     fn pump(&mut self) {
@@ -1647,7 +2122,7 @@ impl Encoder {
                 return;
             }
             let mut moved = false;
-            for q in 0..self.pending.len() {
+            for q in 0..self.lanes.len() {
                 while self.step(q) {
                     moved = true;
                 }
@@ -1658,120 +2133,131 @@ impl Encoder {
         }
     }
 
+    /// One wait's state; in sync mode only waits met on the CPU pass.
+    fn wait_state(&self, w: &Wait) -> WaitState {
+        let sync = self.inner.cfg.sync;
+        match w {
+            Wait::Fence { fence, value } => {
+                let (event, enqueued) = match self.inner.fence(*fence) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.inner.fault(format!("fence event: {e}"));
+                        return WaitState::Held;
+                    }
+                };
+                if event.signaled_value() >= *value {
+                    WaitState::Met
+                } else if !sync && enqueued >= *value {
+                    WaitState::Gpu(event, *value, false)
+                } else {
+                    WaitState::Held
+                }
+            }
+            Wait::Tag { tag, value, ge, met, .. } => {
+                if met() {
+                    return WaitState::Met;
+                }
+                let (event, enqueued, rising) = match self.inner.tag(*tag) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.inner.fault(format!("tag event: {e}"));
+                        return WaitState::Held;
+                    }
+                };
+                if !sync && *ge && rising && enqueued >= *value {
+                    WaitState::Gpu(event, *value, true)
+                } else {
+                    WaitState::Held
+                }
+            }
+        }
+    }
+
     /// The waits' state; in sync mode only waits met on the CPU pass.
     fn ready(&self, s: &Segment) -> Ready {
-        if s.forced {
-            return Ready::Now(Vec::new());
-        }
-        let sync = self.inner.cfg.sync;
         let mut gpu = Vec::new();
         for w in &s.waits {
-            match w {
-                Wait::Fence { fence, value } => {
-                    let (event, enqueued) = match self.inner.fence(*fence) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            self.inner.fault(format!("fence event: {e}"));
-                            return Ready::Held;
-                        }
-                    };
-                    if event.signaled_value() >= *value {
-                        continue;
-                    }
-                    if !sync && enqueued >= *value {
-                        gpu.push((event, *value, false));
-                    } else {
-                        return Ready::Held;
-                    }
-                }
-                Wait::Tag { tag, value, ge, met } => {
-                    if met() {
-                        continue;
-                    }
-                    let (event, enqueued, rising) = match self.inner.tag(*tag) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            self.inner.fault(format!("tag event: {e}"));
-                            return Ready::Held;
-                        }
-                    };
-                    if !sync && *ge && rising && enqueued >= *value {
-                        gpu.push((event, *value, true));
-                    } else {
-                        return Ready::Held;
-                    }
-                }
+            match self.wait_state(w) {
+                WaitState::Met => {}
+                WaitState::Gpu(event, value, tag) => gpu.push((event, value, tag)),
+                WaitState::Held => return Ready::Held,
             }
         }
         Ready::Now(gpu)
     }
 
-    /// Encodes and commits the queue's next command buffer, if its waits,
-    /// budget and ring space allow. Whether anything moved.
+    /// Encodes and commits the queue's next command buffer from the first
+    /// of its FIFOs (round robin) whose front can run, if budget and ring
+    /// space allow. Whether anything moved.
     fn step(&mut self, q: QueueId) -> bool {
         let inner = self.inner.clone();
         let cfg = &inner.cfg;
         let qs = &inner.queues[q];
-        let Some(front) = self.pending[q].front() else {
+        let lanes = self.lanes[q].len();
+        if self.lanes[q].iter().all(|l| l.fifo.is_empty()) {
             self.unblock(q);
             return false;
-        };
-        let (front_estimate, front_host) = (front.estimate_ns, matches!(front.work, Work::Host(_)));
-        let (in_flight, in_flight_ns) = *lock(&qs.in_flight);
-        if !cfg.sync
-            && (in_flight >= cfg.max_in_flight
-                || (in_flight > 0 && in_flight_ns + front_estimate.min(cfg.in_flight_ns) > cfg.in_flight_ns))
-        {
-            lock(&inner.stats).budget_stalls += 1;
-            self.block(q, if in_flight >= cfg.max_in_flight { Blocked::InFlightBuffers } else { Blocked::InFlightTime });
-            return false;
         }
-        let ready = match self.ready(front) {
-            // Host work cannot carry GPU waits: it waits until they are met.
-            Ready::Now(w) if front_host && !w.is_empty() => Ready::Held,
-            r => r,
-        };
-        let gpu_waits = match ready {
-            Ready::Now(w) => w,
-            Ready::Held if cfg.held_force_ms > 0 && self.blocked[q].open.is_some_and(|(cause, since)| {
-                cause == Blocked::Held && since.elapsed() >= Duration::from_millis(cfg.held_force_ms)
-            }) => {
-                let what = self.describe();
-                self.pending[q].front_mut().expect("front exists").forced = true;
-                (inner.hooks.held_forced)(&what);
-                Vec::new()
+        let (in_flight, in_flight_ns) = *lock(&qs.in_flight);
+        // Why nothing ran: a budget, ring or host cause over a held one.
+        let mut cause: Option<Blocked> = None;
+        let mut chosen = None;
+        // Round robin from `next`; FIFOs held when looked at less than
+        // `HELD_POLL` ago last (only looked at if no other can run).
+        let now = Instant::now();
+        let (fresh, recent): (Vec<usize>, Vec<usize>) = (0..lanes)
+            .map(|k| (self.next[q] + k) % lanes)
+            .filter(|&i| !self.lanes[q][i].fifo.is_empty())
+            .partition(|&i| !self.lanes[q][i].held || now.saturating_duration_since(self.lanes[q][i].looked) >= HELD_POLL);
+        for i in fresh.into_iter().chain(recent) {
+            let Some(front) = self.lanes[q][i].fifo.front() else { continue };
+            let (front_estimate, front_host) = (front.estimate_ns, matches!(front.work, Work::Host(_)));
+            let Some(gpu_waits) = self.runnable(front) else {
+                self.lanes[q][i].looked = Instant::now();
+                self.note_held(q, i);
+                cause.get_or_insert(Blocked::Held);
+                continue;
+            };
+            self.note_unheld(q, i);
+            if !cfg.sync
+                && (in_flight >= cfg.max_in_flight
+                    || (in_flight > 0 && in_flight_ns + front_estimate.min(cfg.in_flight_ns) > cfg.in_flight_ns))
+            {
+                cause = Some(if in_flight >= cfg.max_in_flight { Blocked::InFlightBuffers } else { Blocked::InFlightTime });
+                continue;
             }
-            Ready::Held => {
-                if let Some(front) = self.pending[q].front_mut()
-                    && !front.held_counted
-                {
-                    front.held_counted = true;
-                    lock(&inner.stats).cpu_held += 1;
-                }
-                self.block(q, Blocked::Held);
-                return false;
+            if front_host && in_flight > 0 {
+                cause = Some(Blocked::HostIdle);
+                continue;
             }
+            chosen = Some((i, gpu_waits, front_host));
+            break;
+        }
+        let Some((i, gpu_waits, front_host)) = chosen else {
+            let cause = cause.unwrap_or(Blocked::Held);
+            if matches!(cause, Blocked::InFlightBuffers | Blocked::InFlightTime) {
+                lock(&inner.stats).budget_stalls += 1;
+            }
+            self.block(q, cause);
+            return false;
         };
+        self.next[q] = (i + 1) % lanes;
         let started = Instant::now();
         // Starting work counts as progress (the backstop measures how long
         // one piece of work takes, not how long the timeline sat idle).
         inner.progressed();
         if front_host {
-            if in_flight > 0 {
-                self.block(q, Blocked::HostIdle);
-                return false;
-            }
             self.unblock(q);
-            return self.host(q);
+            return self.host(q, i);
         }
-        // Gather segments for one command buffer.
-        let mut segs = vec![self.pending[q].pop_front().expect("front exists")];
+        // Gather segments of the same FIFO for one command buffer.
+        let mut segs = vec![self.lanes[q][i].fifo.pop_front().expect("front exists")];
         let mut groups = segs[0].groups();
         let mut estimate = segs[0].estimate_ns;
         let mut ring_bytes = segs[0].ring_bytes();
         let serial = cfg.fence_chain && cfg.fence_chain_all;
         while !segs.last().expect("one").ends_cb(serial) && segs.len() < cfg.max_segments_per_cb {
-            let Some(next) = self.pending[q].front() else { break };
+            let Some(next) = self.lanes[q][i].fifo.front() else { break };
             if matches!(next.work, Work::Host(_)) || (!serial && matches!(next.work, Work::Encode { .. })) {
                 break;
             }
@@ -1786,13 +2272,13 @@ impl Encoder {
             groups += g;
             estimate += next.estimate_ns;
             ring_bytes += next.ring_bytes();
-            segs.push(self.pending[q].pop_front().expect("front exists"));
+            segs.push(self.lanes[q][i].fifo.pop_front().expect("front exists"));
         }
         let n = segs.len();
         let label = segs[0].label;
         let put_back = |this: &mut Self, segs: Vec<Segment>| {
             for s in segs.into_iter().rev() {
-                this.pending[q].push_front(s);
+                this.lanes[q][i].fifo.push_front(s);
             }
         };
         // Ring space.
@@ -1891,9 +2377,6 @@ impl Encoder {
             for mut s in segs {
                 observers.extend(s.observe.take());
                 describes.extend(s.describe.take());
-                if s.forced && !s.waits.is_empty() {
-                    lock(&inner.stats).forced += 1;
-                }
                 match s.work {
                     Work::None | Work::Host(_) => {}
                     Work::Compute(items) => {
@@ -2067,16 +2550,13 @@ impl Encoder {
 
     /// Runs a host segment on this thread (its queue has nothing in flight),
     /// then its signals and writes.
-    fn host(&mut self, q: QueueId) -> bool {
+    fn host(&mut self, q: QueueId, i: usize) -> bool {
         let inner = self.inner.clone();
-        let s = self.pending[q].pop_front().expect("front exists");
+        let s = self.lanes[q][i].fifo.pop_front().expect("front exists");
         // Until its signals were given (or it failed), dropped with no lock
         // held.
         let keep = s.keep;
         let Work::Host(run) = s.work else { unreachable!("host segment") };
-        if s.forced && !s.waits.is_empty() {
-            lock(&inner.stats).forced += 1;
-        }
         let t = Instant::now();
         if let Some(f) = s.before {
             f();
