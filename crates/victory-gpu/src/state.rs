@@ -56,6 +56,33 @@ pub(crate) struct Rect {
     pub(crate) bottom: i32,
 }
 
+/// The draw state that depends on neither the host list/HostPipeline nor Metal:
+/// plain values the title sets and the next draw reads back. Kept so the
+/// recording-side shadow can live in the portable layer; the host/Metal-coupled
+/// parts stay in `crate::draw::State`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PortableState {
+    pub(crate) pipeline: usize,
+    /// View heap, sampler heap.
+    pub(crate) heaps: [usize; 2],
+    pub(crate) graphics: Vec<Root>,
+    pub(crate) compute: Vec<Root>,
+    pub(crate) vertex: [VertexView; 32],
+    pub(crate) index: IndexView,
+    /// The title's primitive topology.
+    pub(crate) topology: u32,
+    /// Whether a topology was set (for the continued-list replay).
+    pub(crate) topology_set: bool,
+    pub(crate) target_handles: Vec<u64>,
+    pub(crate) depth_handle: u64,
+    pub(crate) targets_set: bool,
+    pub(crate) viewports: Vec<Viewport>,
+    pub(crate) scissors: Vec<Rect>,
+    pub(crate) blend: Option<[f32; 4]>,
+    pub(crate) stencil: Option<u32>,
+    pub(crate) depth_bounds: Option<[f32; 2]>,
+}
+
 /// The key of a draw's binding for the alone-textures pass: its pipeline,
 /// kind and every descriptor table root (slot and handle); the tables'
 /// handles are absolute, so the heaps need no part of their own. Pure hashing
