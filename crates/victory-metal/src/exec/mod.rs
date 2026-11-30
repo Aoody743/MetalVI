@@ -38,11 +38,7 @@
 //!   its bottom of pipe, and writes to that tag only ever increased. The
 //!   completion thread does the write, then signals the tag event from the
 //!   CPU. Anything else (`==`, masks, falling values, no producer) is held on
-//!   the CPU until the memory holds the value. So is a `>=` wait whose tag
-//!   event already stands at the value while memory does not hold it: a
-//!   write the timeline does not track (the title's CPU, a shader) lowered
-//!   it, and a GPU wait on that event would pass at once
-//!   ([`Stats::stale_label_holds`]).
+//!   the CPU until the memory holds the value.
 //! * Bottom-of-pipe writes run on the completion thread after the command
 //!   buffer completed, in submission order per queue (the same order the
 //!   synchronous path produces).
@@ -593,11 +589,6 @@ pub struct Stats {
     pub gpu_fence_waits: u64,
     /// Tag waits put on the GPU.
     pub gpu_tag_waits: u64,
-    /// Holds of a memory wait whose tag event already stood at the value
-    /// while memory did not hold it: something the timeline does not track
-    /// (the title's CPU, a shader) had lowered it since. Such a wait used
-    /// to go to the GPU and pass at once ([`Encoder::wait_state`]).
-    pub stale_label_holds: u64,
     /// Segments held on the CPU at a wait (the `Held` fallback), counted once
     /// each.
     pub cpu_held: u64,
@@ -707,9 +698,6 @@ struct LedgerRow {
     /// Ended by memory changing with no tracked producer (title CPU or a
     /// shader write).
     untracked: u64,
-    /// Of `holds`: opened while the tag event already stood at the value
-    /// but memory did not ([`Stats::stale_label_holds`]).
-    stale: u64,
     presents_max: u64,
     held_ns: u64,
     held_ns_max: u64,
@@ -723,49 +711,21 @@ struct OpenHold {
     source: Option<usize>,
     key: (u64, &'static str, &'static str),
     value: u64,
-    stale: bool,
 }
 
 type LedgerKey = (Option<usize>, u64, &'static str, &'static str);
-
-/// The wait graph (log-only): per (waiting logical queue, waited object,
-/// its kind, its last tracked writer), how its waits passed.
-type GraphKey = (Option<usize>, u64, &'static str, Writer);
-
-/// [`GraphKey`]'s counts, in [`GRAPH_NAMES`] order.
-type GraphRow = [u64; 5];
-
-/// Met on the CPU at the first look; put on the GPU (a tracked write or
-/// signal committed, not yet completed); held, then met by a tracked
-/// producer; held, then met by memory changing with no tracked producer;
-/// held because the tag event stood at the value but memory did not.
-const GRAPH_NAMES: [&str; 5] = ["met", "gpu", "held_tracked", "held_untracked", "stale"];
 
 #[derive(Default)]
 struct Ledger {
     rows: HashMap<LedgerKey, LedgerRow>,
     /// By (queue, FIFO index).
     open: HashMap<(QueueId, usize), OpenHold>,
-    graph: HashMap<GraphKey, GraphRow>,
-}
-
-impl Ledger {
-    /// One wait into the wait graph (bounded: past 256 keys the rest sum
-    /// into one overflow row).
-    fn note_graph(&mut self, mut key: GraphKey, col: usize) {
-        if self.graph.len() >= 256 && !self.graph.contains_key(&key) {
-            key = (None, 0, "overflow", Writer::None);
-        }
-        self.graph.entry(key).or_default()[col] += 1;
-    }
 }
 
 struct FenceState {
     event: SharedEvent,
     /// The highest value a committed command buffer (or the CPU) signals.
     enqueued: u64,
-    /// Who signalled it last (the held-wait ledger's wait graph).
-    writer: Writer,
 }
 
 struct TagState {
@@ -774,30 +734,6 @@ struct TagState {
     enqueued: u64,
     /// Every write so far was at least the one before.
     rising: bool,
-    /// Who wrote it last (the held-wait ledger's wait graph).
-    writer: Writer,
-}
-
-/// The last tracked writer of a tag or signaller of a fence: none seen yet,
-/// the title's CPU ([`Timeline::cpu_signal`]), or a timeline queue and the
-/// logical (title) queue of the segment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-enum Writer {
-    #[default]
-    None,
-    Cpu,
-    Queue(QueueId, Option<usize>),
-}
-
-impl Writer {
-    fn name(self) -> String {
-        match self {
-            Writer::None => "-".into(),
-            Writer::Cpu => "cpu".into(),
-            Writer::Queue(q, Some(s)) => format!("q{q}:{s:#x}"),
-            Writer::Queue(q, None) => format!("q{q}"),
-        }
-    }
 }
 
 struct QueueShared {
@@ -1026,9 +962,9 @@ impl Inner {
         let mut out = format!("rows={}", rows.len());
         for ((source, id, kind, cmp), r) in rows.iter().take(16) {
             out.push_str(&format!(
-                " [src={} {kind}:{id:#x}{cmp} holds={} tracked={} untracked={} stale={} presents_max={} held_ms={} held_ms_max={}]",
+                " [src={} {kind}:{id:#x}{cmp} holds={} tracked={} untracked={} presents_max={} held_ms={} held_ms_max={}]",
                 source.map_or("-".into(), |s| format!("{s:#x}")),
-                r.holds, r.tracked, r.untracked, r.stale, r.presents_max, r.held_ns / 1_000_000, r.held_ns_max / 1_000_000
+                r.holds, r.tracked, r.untracked, r.presents_max, r.held_ns / 1_000_000, r.held_ns_max / 1_000_000
             ));
         }
         let mut open: Vec<_> = l.open.iter().collect();
@@ -1041,35 +977,6 @@ impl Inner {
                 h.key.1, h.key.0, h.key.2, h.value,
                 h.since.elapsed().as_millis(), h.present, presents.saturating_sub(h.present)
             ));
-        }
-        out
-    }
-
-    /// The last tracked writer of a fence (`kind` "fence") or tag.
-    fn writer(&self, kind: &str, id: u64) -> Writer {
-        if kind == "fence" {
-            lock(&self.fences).get(&id).map_or(Writer::None, |f| f.writer)
-        } else {
-            lock(&self.tags).get(&id).map_or(Writer::None, |t| t.writer)
-        }
-    }
-
-    /// The wait graph as one line: per waiting logical queue, waited object
-    /// and last tracked writer, how its waits passed ([`GRAPH_NAMES`]), the
-    /// busiest first (at most 64).
-    fn wait_graph(&self) -> String {
-        let l = lock(&self.ledger);
-        let mut rows: Vec<_> = l.graph.iter().collect();
-        rows.sort_by_key(|((src, id, kind, w), r)| (std::cmp::Reverse(r.iter().sum::<u64>()), *src, *id, *kind, w.name()));
-        let mut out = format!("edges={}", rows.len());
-        for ((src, id, kind, writer), r) in rows.iter().take(64) {
-            out.push_str(&format!(" [{} <- {} {kind}:{id:#x}", src.map_or("-".into(), |s| format!("{s:#x}")), writer.name()));
-            for (name, n) in GRAPH_NAMES.iter().zip(r.iter()) {
-                if *n > 0 {
-                    out.push_str(&format!(" {name}={n}"));
-                }
-            }
-            out.push(']');
         }
         out
     }
@@ -1101,7 +1008,7 @@ impl Inner {
             return Ok((f.event.clone(), f.enqueued));
         }
         let event = self.new_event()?;
-        fences.insert(fence, FenceState { event: event.clone(), enqueued: 0, writer: Writer::None });
+        fences.insert(fence, FenceState { event: event.clone(), enqueued: 0 });
         Ok((event, 0))
     }
 
@@ -1117,7 +1024,7 @@ impl Inner {
             return Ok((t.event.clone(), t.enqueued, t.rising));
         }
         let event = self.new_event()?;
-        tags.insert(tag, TagState { event: event.clone(), enqueued: 0, rising: true, writer: Writer::None });
+        tags.insert(tag, TagState { event: event.clone(), enqueued: 0, rising: true });
         Ok((event, 0, true))
     }
 
@@ -1458,7 +1365,6 @@ impl Timeline {
         }
         if let Some(f) = lock(&self.inner.fences).get_mut(&fence) {
             f.enqueued = f.enqueued.max(value);
-            f.writer = Writer::Cpu;
         }
         self.inner.active();
         self.send(Msg::Progress)
@@ -1485,15 +1391,6 @@ impl Timeline {
     /// The held-wait ledger as one log line (see [`Ledger`]).
     pub fn ledger(&self) -> String {
         self.inner.ledger()
-    }
-
-    /// The wait graph as one log line: per waiting logical queue, wait kind
-    /// and last tracked writer (a timeline queue and logical queue, `cpu`,
-    /// or `-`: none seen), how its waits passed (met at the first look, on
-    /// the GPU, held then met by a tracked or an untracked write, held as
-    /// stale). Log-only.
-    pub fn wait_graph(&self) -> String {
-        self.inner.wait_graph()
     }
 
     /// The fence's completed value (0 if never signalled).
@@ -1760,13 +1657,9 @@ struct Encoder {
 /// How a segment's waits stand.
 enum Ready {
     /// Every wait met, or put on the GPU as these event waits.
-    Now(Vec<GpuWait>),
+    Now(Vec<(SharedEvent, u64, bool)>),
     Held,
 }
-
-/// A wait put on the GPU: event, value, whether a tag's, and its index
-/// among the segment's waits.
-type GpuWait = (SharedEvent, u64, bool, usize);
 
 /// How one wait stands.
 enum WaitState {
@@ -1774,15 +1667,6 @@ enum WaitState {
     /// A GPU wait on this event for this value (`true`: a tag's).
     Gpu(SharedEvent, u64, bool),
     Held,
-    /// Held: a memory wait whose tag event already stands at the value
-    /// while memory does not hold it ([`Stats::stale_label_holds`]).
-    Stale,
-}
-
-impl WaitState {
-    fn held(&self) -> bool {
-        matches!(self, WaitState::Held | WaitState::Stale)
-    }
 }
 
 /// A queued producer of a waited value: queue, FIFO, position in it, the
@@ -2034,56 +1918,23 @@ impl Encoder {
             self.lanes[q][i].fifo.front().map(|s| {
                 s.waits
                     .iter()
-                    .find_map(|w| {
-                        let st = self.wait_state(w);
-                        st.held().then(|| (w.key(), w.value(), matches!(st, WaitState::Stale)))
-                    })
-                    .unwrap_or(((0, "host", "gpu-wait"), 0, false))
+                    .find(|w| matches!(self.wait_state(w), WaitState::Held))
+                    .map_or(((0, "host", "gpu-wait"), 0), |w| (w.key(), w.value()))
             })
         };
         let lane = &mut self.lanes[q][i];
         let Some(front) = lane.fifo.front_mut() else { return };
-        let first = !front.held_counted;
-        front.held_counted = true;
+        if !front.held_counted {
+            front.held_counted = true;
+            lock(&self.inner.stats).cpu_held += 1;
+        }
         if lane.held {
-            if first {
-                lock(&self.inner.stats).cpu_held += 1;
-            }
             return;
         }
         lane.held = true;
-        let (key, value, stale) = hold.expect("front exists");
-        {
-            let mut st = lock(&self.inner.stats);
-            st.cpu_held += u64::from(first);
-            st.stale_label_holds += u64::from(stale);
-        }
+        let (key, value) = hold.expect("front exists");
         let present = self.inner.presents.load(Ordering::Relaxed);
-        lock(&self.inner.ledger).open.insert((q, i), OpenHold { since: Instant::now(), present, source: lane.key, key, value, stale });
-    }
-
-    /// A segment of FIFO `i` of queue `q` is about to run: its waits that
-    /// were never held go into the wait graph as met at the first look, or
-    /// put on the GPU (`gpu`: their indices). A segment that was held was
-    /// counted when its hold ended ([`Self::note_unheld`]).
-    fn note_passed(&self, q: QueueId, i: usize, s: &Segment, gpu: &[usize]) {
-        if s.waits.is_empty() || s.held_counted {
-            return;
-        }
-        let source = self.lanes[q][i].key;
-        let keys: Vec<(GraphKey, usize)> = s
-            .waits
-            .iter()
-            .enumerate()
-            .map(|(k, w)| {
-                let (id, kind, _) = w.key();
-                ((source, id, kind, self.inner.writer(kind, id)), usize::from(gpu.contains(&k)))
-            })
-            .collect();
-        let mut ledger = lock(&self.inner.ledger);
-        for (key, col) in keys {
-            ledger.note_graph(key, col);
-        }
+        lock(&self.inner.ledger).open.insert((q, i), OpenHold { since: Instant::now(), present, source: lane.key, key, value });
     }
 
     /// The front of FIFO `i` of queue `q` is not held (any more): a hold
@@ -2100,9 +1951,6 @@ impl Encoder {
         // A fence moves only by signals the timeline is told of; memory
         // by a write the timeline tracks, or by the title's CPU or a shader.
         let tracked = h.key.1 == "fence" || lock(&self.inner.tags).get(&h.key.0).is_some_and(|t| t.enqueued >= h.value);
-        let writer = self.inner.writer(h.key.1, h.key.0);
-        let col = if h.stale { 4 } else if tracked { 2 } else { 3 };
-        ledger.note_graph((h.source, h.key.0, h.key.1, writer), col);
         let ns = h.since.elapsed().as_nanos() as u64;
         let presents = self.inner.presents.load(Ordering::Relaxed).saturating_sub(h.present);
         // Bounded: past 4096 keys (fences come and go at new addresses)
@@ -2114,7 +1962,6 @@ impl Encoder {
         let row = ledger.rows.entry(key).or_default();
         row.holds += 1;
         if tracked { row.tracked += 1 } else { row.untracked += 1 }
-        row.stale += u64::from(h.stale);
         row.presents_max = row.presents_max.max(presents);
         row.held_ns += ns;
         row.held_ns_max = row.held_ns_max.max(ns);
@@ -2122,7 +1969,7 @@ impl Encoder {
 
     /// Whether the segment can run now (host work cannot carry GPU waits:
     /// it waits until they are met on the CPU).
-    fn runnable(&self, s: &Segment) -> Option<Vec<GpuWait>> {
+    fn runnable(&self, s: &Segment) -> Option<Vec<(SharedEvent, u64, bool)>> {
         match self.ready(s) {
             Ready::Now(w) if matches!(s.work, Work::Host(_)) && !w.is_empty() => None,
             Ready::Now(w) => Some(w),
@@ -2234,7 +2081,7 @@ impl Encoder {
         }
         for &(q, i) in held {
             let s = self.lanes[q][i].fifo.front().expect("held front");
-            for w in s.waits.iter().filter(|w| self.wait_state(w).held()) {
+            for w in s.waits.iter().filter(|w| matches!(self.wait_state(w), WaitState::Held)) {
                 // Nothing is runnable: every producer still queued stands
                 // behind a held front.
                 if let Some(&(pq, pi, pos, v, _)) = self.producers(w).first() {
@@ -2317,17 +2164,7 @@ impl Encoder {
                         return WaitState::Held;
                     }
                 };
-                // Memory does not hold the value. A GPU wait on the tag's
-                // event is right only while the tracked write that brings
-                // it is still to complete: an event already at the value
-                // means memory was lowered since by a write the timeline
-                // does not see (the title's CPU, a shader), and a GPU wait
-                // would pass at once, before this frame's producer (the
-                // missing heads of run exec1-1130, suspected). Such a wait
-                // is held on the CPU until memory holds the value.
-                if *ge && *value > 0 && event.signaled_value() >= *value {
-                    WaitState::Stale
-                } else if !sync && *ge && rising && enqueued >= *value {
+                if !sync && *ge && rising && enqueued >= *value {
                     WaitState::Gpu(event, *value, true)
                 } else {
                     WaitState::Held
@@ -2339,11 +2176,11 @@ impl Encoder {
     /// The waits' state; in sync mode only waits met on the CPU pass.
     fn ready(&self, s: &Segment) -> Ready {
         let mut gpu = Vec::new();
-        for (k, w) in s.waits.iter().enumerate() {
+        for w in &s.waits {
             match self.wait_state(w) {
                 WaitState::Met => {}
-                WaitState::Gpu(event, value, tag) => gpu.push((event, value, tag, k)),
-                WaitState::Held | WaitState::Stale => return Ready::Held,
+                WaitState::Gpu(event, value, tag) => gpu.push((event, value, tag)),
+                WaitState::Held => return Ready::Held,
             }
         }
         Ready::Now(gpu)
@@ -2414,9 +2251,7 @@ impl Encoder {
             return self.host(q, i);
         }
         // Gather segments of the same FIFO for one command buffer.
-        let writer = Writer::Queue(q, self.lanes[q][i].key);
         let mut segs = vec![self.lanes[q][i].fifo.pop_front().expect("front exists")];
-        let gpu_at: Vec<usize> = gpu_waits.iter().map(|w| w.3).collect();
         let mut groups = segs[0].groups();
         let mut estimate = segs[0].estimate_ns;
         let mut ring_bytes = segs[0].ring_bytes();
@@ -2467,9 +2302,6 @@ impl Encoder {
             }
         };
         self.unblock(q);
-        for (k, s) in segs.iter().enumerate() {
-            self.note_passed(q, i, s, if k == 0 { &gpu_at } else { &[] });
-        }
         let callbacks = Instant::now();
         for s in &mut segs {
             if let Some(f) = s.before.take() {
@@ -2530,7 +2362,7 @@ impl Encoder {
             };
             {
                 let mut st = lock(&inner.stats);
-                for (event, value, tag, _) in &gpu_waits {
+                for (event, value, tag) in &gpu_waits {
                     cb.encode_wait(event, *value);
                     if *tag { st.gpu_tag_waits += 1 } else { st.gpu_fence_waits += 1 }
                 }
@@ -2649,7 +2481,7 @@ impl Encoder {
         if cfg.sync {
             cb.commit();
             drop(commits);
-            self.enqueued(writer, &signalled, &tagged);
+            self.enqueued(&signalled, &tagged);
             inner.complete(q, flight);
         } else {
             // Hand over before commit: a command buffer nobody finishes is
@@ -2679,7 +2511,7 @@ impl Encoder {
             if let Some(f) = lock(&inner.after_commit).as_ref() {
                 f(&inner, q);
             }
-            self.enqueued(writer, &signalled, &tagged);
+            self.enqueued(&signalled, &tagged);
         }
         {
             let mut st = lock(&inner.stats);
@@ -2695,13 +2527,11 @@ impl Encoder {
 
     /// Signals and tag writes of a command buffer just committed may now be
     /// waited for on the GPU.
-    /// `writer`: who committed them (the wait graph's last writer).
-    fn enqueued(&self, writer: Writer, signalled: &[(FenceId, u64)], tagged: &[(TagId, u64)]) {
+    fn enqueued(&self, signalled: &[(FenceId, u64)], tagged: &[(TagId, u64)]) {
         let mut fences = lock(&self.inner.fences);
         for &(fence, value) in signalled {
             if let Some(f) = fences.get_mut(&fence) {
                 f.enqueued = f.enqueued.max(value);
-                f.writer = writer;
             }
         }
         drop(fences);
@@ -2712,9 +2542,8 @@ impl Encoder {
                     t.rising = false;
                 }
                 t.enqueued = t.enqueued.max(value);
-                t.writer = writer;
             } else if let Ok(event) = self.inner.new_event() {
-                tags.insert(tag, TagState { event, enqueued: value, rising: true, writer });
+                tags.insert(tag, TagState { event, enqueued: value, rising: true });
             }
         }
     }
@@ -2724,8 +2553,6 @@ impl Encoder {
     fn host(&mut self, q: QueueId, i: usize) -> bool {
         let inner = self.inner.clone();
         let s = self.lanes[q][i].fifo.pop_front().expect("front exists");
-        let writer = Writer::Queue(q, self.lanes[q][i].key);
-        self.note_passed(q, i, &s, &[]);
         // Until its signals were given (or it failed), dropped with no lock
         // held.
         let keep = s.keep;
@@ -2749,7 +2576,7 @@ impl Encoder {
         for w in s.writes {
             (w.action)();
             if let Some((tag, value)) = w.tag {
-                self.enqueued(writer, &[], &[(tag, value)]);
+                self.enqueued(&[], &[(tag, value)]);
                 if let Some(t) = lock(&inner.tags).get(&tag)
                     && t.event.signaled_value() < value
                 {
@@ -2763,7 +2590,7 @@ impl Encoder {
                     if event.signaled_value() < value {
                         event.signal(value);
                     }
-                    self.enqueued(writer, &[(fence, value)], &[]);
+                    self.enqueued(&[(fence, value)], &[]);
                     (inner.hooks.fence_reached)(fence, value);
                 }
                 Err(e) => inner.fault(format!("fence event: {e}")),

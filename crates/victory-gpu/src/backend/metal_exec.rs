@@ -250,16 +250,6 @@ fn segments_per_cb() -> usize {
     })
 }
 
-/// The timeline tag of a memory value at `address`: a 64-bit one (`wide`)
-/// is a tag apart from a 32-bit one at the same address (bit 63 set; title
-/// addresses are below 2^47). A 32-bit wait compared its low half with the
-/// value of a 64-bit write before: a GPU wait could pass on a high half
-/// alone. A 32-bit wait whose only writes are 64-bit ones now has no
-/// tracked producer and is held on the CPU until memory holds the value.
-fn tag_key(address: u64, wide: bool) -> u64 {
-    address | (u64::from(wide) << 63)
-}
-
 /// `ExecuteCommandLists` on the timeline (see the module comment), on
 /// title queue `queue` (its address, for the frame split's counts).
 pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
@@ -311,7 +301,6 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
             let first = segs.first_mut().unwrap_or(&mut seg);
             for w in waits {
                 let (address, value, ge) = w.as_tag();
-                let address = tag_key(address, w.wide());
                 let info = exec::TagInfo { cmp: w.cmp_name(), wide: w.wide(), read: Box::new(move || w.current()) };
                 first.waits.push(exec::Wait::Tag {
                     tag: address,
@@ -325,7 +314,7 @@ pub(crate) fn execute(queue: usize, kind: u32, lists: &[This]) {
         for &i in &order {
             for (at, what, bytes) in taken[i].host().bottom_writes() {
                 let tag = match what {
-                    crate::queue::Written::Value(v) => Some((tag_key(at as u64, bytes == 8), if bytes == 4 { v & 0xFFFF_FFFF } else { v })),
+                    crate::queue::Written::Value(v) => Some((at as u64, if bytes == 4 { v & 0xFFFF_FFFF } else { v })),
                     _ => None,
                 };
                 seg = seg.write(tag, move || what.write(at as *mut u8, bytes));
@@ -448,13 +437,6 @@ pub(crate) fn present_drain() {
             ledger = %t.ledger(),
             "Metal: held-wait ledger"
         );
-        tracing::info!(
-            frame = crate::frame::current(),
-            presents,
-            stale_label_holds = t.counters().stale_label_holds,
-            graph = %t.wait_graph(),
-            "Metal: wait graph (waiting title queue <- last tracked writer: how its waits passed)"
-        );
     }
     if presents.is_power_of_two() {
         log_stats(t);
@@ -511,7 +493,6 @@ fn log_stats(t: &Timeline) {
         present_with_graphics_held = s.present_with_graphics_held,
         gpu_tag_waits = s.gpu_tag_waits,
         gpu_fence_waits = s.gpu_fence_waits,
-        stale_label_holds = s.stale_label_holds,
         budget_stalls = s.budget_stalls,
         blocked_ms = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.ns[c as usize] / 1_000_000)).collect::<Vec<_>>().join(","),
         blocked_n = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.stretches[c as usize])).collect::<Vec<_>>().join(","),
@@ -565,13 +546,6 @@ mod tests {
     #[test]
     fn split_causes_match_the_timeline() {
         assert_eq!(exec::Blocked::ALL.map(exec::Blocked::name), crate::backend::metal_split::CAUSES);
-    }
-
-    #[test]
-    fn wide_and_narrow_values_are_separate_tags() {
-        assert_eq!(tag_key(0x1045_7fa70, false), 0x1045_7fa70);
-        assert_eq!(tag_key(0x1045_7fa70, true), 0x8000_0001_0457_fa70);
-        assert_ne!(tag_key(0x40, false), tag_key(0x40, true));
     }
 
     #[test]
