@@ -1151,7 +1151,7 @@ impl MetalBackend {
         self.prewire_pending();
         self.retire_mirrors();
         super::metal_texture::drain_remap_partial();
-        // `VICTORY_METAL_SLOT_SAFE=1`: descriptors the title wrote, and slots
+        // Descriptors the title wrote, and slots
         // a remap made stale, since these ops were recorded reach the heaps
         // they read before the command buffer is committed.
         if !self.sync_pending_slots(ops) {

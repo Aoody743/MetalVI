@@ -34,7 +34,7 @@ fn bare_heap(count: u32) -> HeapState {
 }
 
 // ---------------------------------------------------------------------------
-// Slots brought up to date before a commit (`VICTORY_METAL_SLOT_SAFE`, no Metal).
+// Slots brought up to date before a commit (no Metal).
 
 /// A heap of `count` slots whose entries are memory of the test's, as if
 /// its Metal buffer were at `gpu`: (the heap, its entries).

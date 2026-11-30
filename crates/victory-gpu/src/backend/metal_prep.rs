@@ -152,7 +152,7 @@ pub(crate) enum Stat {
     /// without the write hook (the title copies descriptors itself):
     /// resolved again, as the record step resolves every used slot.
     Unhooked,
-    /// Slots resolved before a commit (`VICTORY_METAL_SLOT_SAFE=1`): written
+    /// Slots resolved before a commit: written
     /// by the title or made stale by a remap after their last bind.
     SyncResolved,
 }
@@ -426,7 +426,7 @@ struct HeapState {
     /// entries a re-resolve gives back unchanged; not slots of released
     /// buffers, whose descriptor the title writes again before use):
     /// resolved again before a command buffer that binds the heap is
-    /// committed ([`sync_with`], `VICTORY_METAL_SLOT_SAFE=1`), else at use.
+    /// committed ([`sync_with`]).
     stale: HashSet<u32>,
     /// Tests: the entries written instead of a Metal heap's.
     #[cfg(test)]
@@ -774,7 +774,7 @@ fn apply_remaps() {
     });
 }
 
-/// Before a command buffer is committed (`VICTORY_METAL_SLOT_SAFE=1`,
+/// Before a command buffer is committed (
 /// `MetalBackend::sync_pending_slots`): resolves the slots of our heaps
 /// whose buffers are in `heaps` (all heaps: `None`) that the title wrote
 /// since they were last resolved, or that a remap made stale. A title list
