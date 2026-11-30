@@ -48,7 +48,6 @@
 | `VICTORY_METAL_EXEC_SEGMENTS` | metal | S3b 粒度重做后由新结构取代，删除。 |
 | `VICTORY_METAL_FENCE_CHAIN` | metal | S3b：按语义排序后删除。 |
 | `VICTORY_METAL_GPU_DETILE_MIN_KB` | metal | 调参；可固定。 |
-| `VICTORY_METAL_HELD_FORCE_MS` | metal | S3a：随强制放行一起删除。 |
 | `VICTORY_METAL_INDIRECT_LEARN` | metal | S6 前定默认，之后删除开关。 |
 | `VICTORY_METAL_INDIRECT_RECTS` | metal | 默认关的实验；可删除。 |
 | `VICTORY_METAL_INDIRECT_UNCUT` | metal | 风险配置；S3 后决定转默认或删除。 |
@@ -64,7 +63,6 @@
 | `VICTORY_METAL_PREBUILD_THREADS` | metal | 调参；可保留为性能参数。 |
 | `VICTORY_METAL_PREBUILD_WAIT_MS` | metal | 调参；可固定。 |
 | `VICTORY_METAL_PREP_EAGER` | metal | 默认关的旧实验；现在就可以删除。 |
-| `VICTORY_METAL_PRESENT_ASYNC` | metal | 默认关；S3 定 present 语义后转默认或删除。 |
 | `VICTORY_METAL_PREWIRE_SECTIONS` | metal | 默认开；验证过可删（S0 未删：和驻留/卡死排查相关，留待 S3）。 |
 | `VICTORY_METAL_RECTS` | metal | 实验（矩形画成三角形）；可删除。 |
 | `VICTORY_METAL_SLOT_CACHE` | metal | 跟随时间线默认；S3 后删除。 |
@@ -75,7 +73,6 @@
 | `VICTORY_RT_RESOLVE` | metal | 跟随 RT_BUILDER；S5。 |
 | `VICTORY_TEXTURE_BACK` | metal | 写回开关（默认按格式白名单）；S4 后定。 |
 | `VICTORY_WAIT_ASK` | metal | 默认关；S3 后删除。 |
-| `VICTORY_WAIT_FORCE` | metal | S3a 的对象：present 只等显示平面后删除（连同 forces()）。 |
 | `VICTORY_ASK_ONCE` | runtime | 默认开；可删。 |
 | `VICTORY_COMMITTED_QUERY` | runtime | 默认关；可删。 |
 | `VICTORY_COPY_ASK` | runtime | 默认关；可删。 |
@@ -159,7 +156,6 @@
 | `VICTORY_METAL_EXEC_COMPUTE` | 行为（metal） | 未设置：None / 空（可选） [bare read] | Whether compute-only parts go straight into timeline command buffers (`VICTORY_METAL_EXEC_COMPUTE=0`: through `MetalBackend::run` as well). | crates/victory-gpu/src/backend/metal_exec.rs:209 | direct |
 | `VICTORY_METAL_EXEC_DRAW` | 行为（metal） | 未设置：走 else 分支（提前返回，功能不启用） [tuple else] | Whether other encodable parts (draws, clears, copies) go into timeline command buffers too (`VICTORY_METAL_EXEC_DRAW=0`: through `MetalBackend::run`). | crates/victory-gpu/src/backend/metal_exec.rs:217 | direct |
 | `VICTORY_METAL_EXEC_SEGMENTS` | 行为（metal） | 未设置：1；数字：上限（最大 256） | 一个时间线命令缓冲最多装几段。大于 1 时，同一队列上连续的 compute 段共用一个命令缓冲（每段一个编码器，用队列 fence 排序，约 25 µs），不再每段付一次约 300 µs 的提交/事件等待/完成往返。带信号或底端写入的段仍结束命令缓冲；draw 闭包和 host 工作仍各自独占；后面的段只有等待已满足才并入；GPU 时间估计和组数预算照旧切分。（E2 第一步，手工补录） | crates/victory-gpu/src/backend/metal_exec.rs:248 | direct |
-| `VICTORY_METAL_PRESENT_ASYNC` | 行为（metal） | 未设置：不等于该值（默认非该分支） [== Ok("...")] | `VICTORY_METAL_PRESENT_ASYNC=1` (default off; needs the timeline): a present waits on the CPU only until everything given to the queues is committed ([`settle_for_present`]), and its command buffer waits on the GPU for each queue's last … | crates/victory-gpu/src/backend/metal_exec.rs:400 | direct |
 | `VICTORY_METAL_EXEC_CHUNK_OPS` | 行为（metal） | 未设置：256 [unwrap_or] | Ops per command buffer through [`general_segments`] (`VICTORY_METAL_EXEC_CHUNK_OPS`, default 256; 0: no count limit). V0 R3 encoded one batch of 4,772 ops for 2.8 s as one unit: no GPU work could start before the whole batch was encoded.… | crates/victory-gpu/src/backend/metal_exec_compute.rs:519 | direct |
 | `VICTORY_METAL_MEMORY_VIEWS` | 行为（metal） | 未设置：1024（1024..=16384，启动时读一次） | 按地址访问游戏内存时可编号的视图数（每个视图堆都按它分配槽位）。RT 构建在 1024 个时很快用完并被关掉；2048 时一局用了 1314 个。（手工核对） | crates/victory-gpu/src/backend/metal_memory.rs:41 | direct |
 | `VICTORY_METAL_MIRROR_EVICT` | 行为（metal） | 未设置：不等于该值（默认非该分支） [== Ok("...")] | （注释缺失；语义需人工核对） | crates/victory-gpu/src/backend/metal_mirrors.rs:37 | direct |
@@ -271,7 +267,6 @@
 | `VICTORY_PIPELINE_GRAPHICS_GATE_MS` | 行为（runtime） | 未设置：default [unwrap_or] | What a frame may wait while a world loads: pipelines are asked for by the hundred then, and a pass the title runs once is lost if its pipeline is not there. All such waits of a run together are bounded; the title's GPU watchdog bounds on… | crates/victory-gpu/src/pipeline/make.rs:250 | direct |
 | `VICTORY_PIPELINE_GATE_S` | 安全 | 未设置：120 [unwrap_or] | `VICTORY_PIPELINE_GATE_S`: the bound on all of them (0: none of them). | crates/victory-gpu/src/pipeline/make.rs:267 | direct |
 | `VICTORY_SPLIT_COMPUTE` | 行为（d3d12） | 未判定：走 match 默认分支，需人工核对 [match/as_deref] | Long mesh compiles can occupy all of D3DMetal's graphics workers. | crates/victory-gpu/src/pipeline/make.rs:425 | direct |
-| `VICTORY_WAIT_FORCE` | 行为（metal） | 未设置：开启（=0 关闭） [is_none_or(v != "0")] | the present forced it (runs 27-30: 2.4-2.9 s from the last submission to the present call). Held list by list, a wait still held its whole list: the title's lists are chains of jobs, each behind a wait for a value another queue's list wr… | crates/victory-gpu/src/queue.rs:157 | direct |
 | `VICTORY_METAL_SCENE_FRAME` | 诊断 | 未设置：None（可选） [.ok()] | In first-draw order before the sort: kept so `metal_pass_diff.py` can name the first pass that differs. | crates/victory-gpu/src/queue.rs:989 | direct |
 | `VICTORY_DEPTH_TWINS` | 行为（d3d12） | 未设置：开启（=0 关闭） [is_none_or(v != "0")] | R32 and R16 typeless: the families of the depth formats of one plane. | crates/victory-gpu/src/resource.rs:447 | direct |
 | `VICTORY_ALIAS_COPY` | 行为（d3d12） | 未设置：开启（=0 关闭） [is_none_or(v != "0")] | of them only: the other was filled from title memory, which nothing writes, so everything read through such a view was black. Textures of several levels or layers count too (the screen probes' light atlas has four levels, the camera's sk… | crates/victory-gpu/src/resource.rs:1230 | direct |
@@ -295,7 +290,6 @@
 | `VICTORY_METAL_CB_MAX_MS` | 安全 | 未设置：50 | 执行时间线收集一个命令缓冲时的估计时间上限（毫秒）。（手工核对） | crates/victory-metal/src/exec/mod.rs:236 | helper |
 | `VICTORY_METAL_HANG_MS` | 安全 | 未设置：2000 | 执行时间线判定挂起的时间（毫秒）。（手工核对） | crates/victory-metal/src/exec/mod.rs:237 | helper |
 | `VICTORY_METAL_ENCODER_STALL_MS` | 安全 | 未设置：60000 | 编码器停滞判定时间（毫秒）。（手工核对） | crates/victory-metal/src/exec/mod.rs:238 | helper |
-| `VICTORY_METAL_HELD_FORCE_MS` | 行为（metal） | 未判定：经本地 helper 读取，默认值见 helper 实现 [helper-arg] | [`Config::fence_chain_all`]). | crates/victory-metal/src/exec/mod.rs:239 | helper |
 | `VICTORY_METAL_CB_TRACE` | 诊断 | 未设置：不等于该值（默认非该分支） [== Ok("...")] | `VICTORY_METAL_CB_TRACE=1`: one stderr line per completed command buffer (queue, sequence, label, GPU start/end, host commit and completion times), to see where the GPU sits idle between them. | crates/victory-metal/src/exec/mod.rs:750 | direct |
 | `VICTORY_METAL_INDIRECT_GROUPS` | 安全 | 未判定：经本地 helper 读取，默认值见 helper 实现 [helper-arg] | `DEFAULT` unless `VICTORY_METAL_INDIRECT_GROUPS` / `_MESH_GROUPS` / `_INPUTS` give other values: at least 1 and at most the ABI bounds the kernel applies anyway (2^20 groups, 65,535 mesh groups, 2^26 inputs). The clamp stays on either wa… | crates/victory-metal/src/indirect.rs:110 | helper |
 | `VICTORY_METAL_INDIRECT_UNCUT` | 行为（metal） | 未设置：关（不分段的间接 dispatch 记录用旧的 32 组预算） | `on`/`1`：不分段的间接 dispatch 记录（程序没有 group base，或记录多于一行）整条保留，预算 131,072 组；数字：该组数（≤2^20，不低于 `VICTORY_METAL_INDIRECT_GROUPS`）。ABI 界和熔断不变。**禁止原样打开**：run3-char2B-1129 里打开后一个标题 compute 命令缓冲 2 s 未完成，安全停后 GPU 仍被占满、WindowServer 被杀（2026-11-29）。（手工补录，char-1/char-2） | crates/victory-metal/src/indirect.rs:111 | helper |
