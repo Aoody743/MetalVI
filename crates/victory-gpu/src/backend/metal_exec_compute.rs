@@ -34,7 +34,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use victory_metal::exec::{ComputeItem, Dispatch, Encoding, Observe, Segment, Work};
+use victory_metal::exec::{ComputeItem, Config, Dispatch, Encoding, Observe, Segment, Work};
 use victory_metal::indirect::{ClampCounter, DispatchSegments, IndirectKind, IndirectSource, IndirectTranslator};
 use victory_metal::ir::DescriptorEntry;
 use victory_metal::{Compute, Error, msc};
@@ -152,6 +152,28 @@ pub(crate) fn describe_ops(ops: &[Arc<MetalOp>]) -> String {
     format!("{} ops: {}{more}", ops.len(), parts.join(", "))
 }
 
+/// Plan-side per-segment diagnostic (gated by `VICTORY_METAL_CB_TRACE`, same
+/// switch as the completion CBTRACE line): names segments that carry a heavy
+/// group total or a long op run, so the next validation局 can tell whether a
+/// mixed chunk was split in the plan or joined back in the gather layer.
+/// No behaviour change; only logged when the trace switch is on.
+fn plan_trace(label: &str, groups: u64, ops: &[Arc<MetalOp>]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_METAL_CB_TRACE").as_deref() == Ok("1"));
+    if !on {
+        return;
+    }
+    let cap = Config::default().max_groups_per_cb;
+    if groups < cap / 2 && ops.len() < 16 {
+        return;
+    }
+    eprintln!(
+        "PLANTRACE label={label} groups={groups} ops={} what={}",
+        ops.len(),
+        describe_ops(ops)
+    );
+}
+
 fn observer(ops: Vec<Arc<MetalOp>>) -> Observe {
     let ops = Sendable(ops);
     Box::new(move |seen| {
@@ -178,21 +200,31 @@ pub(crate) fn segments(ops: &[Arc<MetalOp>]) -> Vec<Segment> {
                 let run = ops[i..].iter().take_while(|o| matches!(&***o, MetalOp::Dispatch(_))).count();
                 let k = work::prefix(&ops[i..i + run], usize::MAX).max(1);
                 let chunk = &ops[i..i + k];
-                let mut items = Vec::with_capacity(2 * k);
-                for (j, op) in chunk.iter().enumerate() {
-                    let MetalOp::Dispatch(c) = &**op else { unreachable!("a run of dispatches") };
-                    if j > 0 && c.after_barrier {
-                        items.push(ComputeItem::Barrier);
+                // The merge path refuses to join a segment past the group
+                // budget, but a segment already over it would still run alone
+                // as one oversized command buffer. Split the chunk at dispatch
+                // boundaries so every segment stays under the cap; order within
+                // the queue is unchanged.
+                let group_cap = Config::default().max_groups_per_cb;
+                for sub in split_by_groups(chunk, group_cap) {
+                    let mut items = Vec::with_capacity(2 * sub.len());
+                    for (j, op) in sub.iter().enumerate() {
+                        let MetalOp::Dispatch(c) = &**op else { unreachable!("a run of dispatches") };
+                        if j > 0 && c.after_barrier {
+                            items.push(ComputeItem::Barrier);
+                        }
+                        items.push(ComputeItem::Dispatch(item(c)));
                     }
-                    items.push(ComputeItem::Dispatch(item(c)));
+                    ENCODED[0].fetch_add(sub.len() as u64, Ordering::Relaxed);
+                    let (estimate, cap_ns) = work::timeline_estimate(sub);
+                    let groups = sub.iter().map(op_groups).fold(0u64, u64::saturating_add);
+                    let mut seg = Segment::new("title compute", Work::Compute(items)).estimate(estimate);
+                    seg.cap_ns = cap_ns;
+                    seg.observe = Some(observer(sub.to_vec()));
+                    seg.describe = Some(describe(sub, String::new()));
+                    plan_trace("title compute", groups, sub);
+                    out.push(seg);
                 }
-                ENCODED[0].fetch_add(k as u64, Ordering::Relaxed);
-                let (estimate, cap_ns) = work::timeline_estimate(chunk);
-                let mut seg = Segment::new("title compute", Work::Compute(items)).estimate(estimate);
-                seg.cap_ns = cap_ns;
-                seg.observe = Some(observer(chunk.to_vec()));
-                seg.describe = Some(describe(chunk, String::new()));
-                out.push(seg);
                 i += k;
             }
             MetalOp::DispatchIndirect(c) => {
@@ -217,6 +249,54 @@ pub(crate) fn segments(ops: &[Arc<MetalOp>]) -> Vec<Segment> {
     }
     ENCODED[2].fetch_add(out.len() as u64, Ordering::Relaxed);
     out
+}
+
+/// Greedy group-budget split: indexes `(start, end)` of sub-ranges whose
+/// combined groups stay at or under `cap`. Pure, so it is covered by host
+/// unit tests without Metal.
+fn split_groups_by_cap(counts: &[u64], cap: u64) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut acc = 0u64;
+    for (idx, &g) in counts.iter().enumerate() {
+        if acc > 0 && acc.saturating_add(g) > cap {
+            out.push((start, idx));
+            start = idx;
+            acc = 0;
+        }
+        acc = acc.saturating_add(g);
+    }
+    if start < counts.len() {
+        out.push((start, counts.len()));
+    }
+    out
+}
+
+/// Thread groups one op contributes to the per-command-buffer group budget:
+/// the direct dispatch's three-way product, or the indirect dispatch's record
+/// count times its groups per record and group-base segments. Non-compute
+/// ops contribute zero and stay with their neighbours in a split.
+fn op_groups(op: &Arc<MetalOp>) -> u64 {
+    match &**op {
+        MetalOp::Dispatch(c) => c.groups.iter().product::<u64>(),
+        MetalOp::DispatchIndirect(c) => u64::from(c.max)
+            .saturating_mul(u64::from(victory_metal::indirect::GROUPS_PER_RECORD))
+            .saturating_mul(segments_of(op)),
+        _ => 0,
+    }
+}
+
+/// Split a chunk into sub-slices whose combined thread groups stay at or under
+/// the per-command-buffer group budget. A single op whose own groups exceed the
+/// cap is left as its own slice (it cannot be split further); the timeline
+/// still runs it alone. Order within the queue is unchanged: this only adds
+/// command-buffer boundaries.
+fn split_by_groups(chunk: &[Arc<MetalOp>], cap: u64) -> Vec<&[Arc<MetalOp>]> {
+    let counts: Vec<u64> = chunk.iter().map(op_groups).collect();
+    split_groups_by_cap(&counts, cap)
+        .into_iter()
+        .map(|(s, e)| &chunk[s..e])
+        .collect()
 }
 
 /// Output records per source record of an indirect dispatch: its group-base
@@ -559,61 +639,67 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
         i = end;
         GENERAL[0].fetch_add(chunk.len() as u64, Ordering::Relaxed);
         GENERAL[1].fetch_add(1, Ordering::Relaxed);
-        let ring_bytes = super::MetalBackend::ring_bytes(&chunk);
-        // The chunk is cut by `work::cost` (its render passes are what they
-        // were); how many chunks share a command buffer goes by the
-        // timeline estimate (a merged run's at most the window).
-        let (estimate, cap_ns) = work::timeline_estimate(&chunk);
-        let estimate = if merged { estimate.min(work::WINDOW_NS) } else { estimate };
-        let groups = chunk.iter().map(|o| match &**o {
-            MetalOp::Dispatch(c) => c.groups.iter().copied().fold(1u64, u64::saturating_mul),
-            MetalOp::DispatchIndirect(c) => u64::from(c.max).saturating_mul(u64::from(victory_metal::indirect::GROUPS_PER_RECORD)).saturating_mul(segments_of(o)),
-            _ => 0,
-        }).fold(0u64, u64::saturating_add);
-        // What run_batch leaves for after completion, and the command buffer
-        // to check it against.
-        let deferred: Arc<std::sync::Mutex<Option<Sendable<(super::Deferred, victory_metal::CommandBuffer)>>>> = Default::default();
-        let for_encode = deferred.clone();
-        let encoded_ops = Sendable(chunk.clone());
-        let first = before.take();
-        let encode = Box::new(move |e: &mut Encoding<'_>| -> victory_metal::Result<()> {
-            if let Some(f) = first {
-                f();
-            }
-            let ops = &encoded_ops.0;
-            // The timeline orders every encoder of the command buffer by its
-            // queue's fence (`serialize_encoders`): draws, clears, copies and
-            // dispatches packed together run in order over untracked memory.
-            let (cpu, offset) = e.ring.reserve(ring_bytes).ok_or_else(|| Error("ring slice too small for a chunk".into()))?;
-            let mut ext = super::External {
-                cb: e.cb.clone(),
-                ring_buffer: e.ring.buffer.clone(),
-                ring_offset: offset,
-                ring_cpu: cpu,
-                ring_len: ring_bytes,
-                done: None,
-            };
-            if !m.encode_external(ops, &mut ext) {
-                return Err(Error("run_batch refused an externally encoded chunk".into()));
-            }
-            if let Some(d) = ext.done {
-                *for_encode.lock().unwrap_or_else(|p| p.into_inner()) = Some(Sendable((d, e.cb.clone())));
-            }
-            Ok(())
-        });
-        let report_ops = Sendable(chunk.clone());
-        let mut seg = Segment::new("title ops", Work::Encode { ring_bytes, groups, encode })
-            .estimate(estimate)
-            .write(None, move || {
-                let report_ops = report_ops;
-                if let Some(Sendable((d, cb))) = deferred.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                    d.report(&cb, &report_ops.0);
+        // The Encode route cuts by op count / time; the group budget is a
+        // separate bound (G2): split any chunk whose dispatches would run past
+        // `max_groups_per_cb` at op boundaries, order unchanged, extra CB
+        // boundaries only.
+        let group_cap = Config::default().max_groups_per_cb;
+        let subs = split_by_groups(&chunk, group_cap);
+        let mut first = before.take();
+        for sub in subs {
+            let ring_bytes = super::MetalBackend::ring_bytes(sub);
+            // The chunk is cut by `work::cost` (its render passes are what they
+            // were); how many chunks share a command buffer goes by the
+            // timeline estimate (a merged run's at most the window).
+            let (estimate, cap_ns) = work::timeline_estimate(sub);
+            let estimate = if merged { estimate.min(work::WINDOW_NS) } else { estimate };
+            let groups = sub.iter().map(op_groups).fold(0u64, u64::saturating_add);
+            // What run_batch leaves for after completion, and the command buffer
+            // to check it against.
+            let deferred: Arc<std::sync::Mutex<Option<Sendable<(super::Deferred, victory_metal::CommandBuffer)>>>> = Default::default();
+            let for_encode = deferred.clone();
+            let encoded_ops = Sendable(sub.to_vec());
+            let pre = first.take();
+            let encode = Box::new(move |e: &mut Encoding<'_>| -> victory_metal::Result<()> {
+                if let Some(f) = pre {
+                    f();
                 }
+                let ops = &encoded_ops.0;
+                // The timeline orders every encoder of the command buffer by its
+                // queue's fence (`serialize_encoders`): draws, clears, copies and
+                // dispatches packed together run in order over untracked memory.
+                let (cpu, offset) = e.ring.reserve(ring_bytes).ok_or_else(|| Error("ring slice too small for a chunk".into()))?;
+                let mut ext = super::External {
+                    cb: e.cb.clone(),
+                    ring_buffer: e.ring.buffer.clone(),
+                    ring_offset: offset,
+                    ring_cpu: cpu,
+                    ring_len: ring_bytes,
+                    done: None,
+                };
+                if !m.encode_external(ops, &mut ext) {
+                    return Err(Error("run_batch refused an externally encoded chunk".into()));
+                }
+                if let Some(d) = ext.done {
+                    *for_encode.lock().unwrap_or_else(|p| p.into_inner()) = Some(Sendable((d, e.cb.clone())));
+                }
+                Ok(())
             });
-        seg.cap_ns = cap_ns;
-        seg.describe = Some(describe(&chunk, String::new()));
-        seg.observe = Some(observer(chunk));
-        out.push(seg);
+            let report_ops = Sendable(sub.to_vec());
+            let mut seg = Segment::new("title ops", Work::Encode { ring_bytes, groups, encode })
+                .estimate(estimate)
+                .write(None, move || {
+                    let report_ops = report_ops;
+                    if let Some(Sendable((d, cb))) = deferred.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                        d.report(&cb, &report_ops.0);
+                    }
+                });
+            seg.cap_ns = cap_ns;
+            seg.describe = Some(describe(sub, String::new()));
+            seg.observe = Some(observer(sub.to_vec()));
+            plan_trace("title ops", groups, sub);
+            out.push(seg);
+        }
     }
     out
 }

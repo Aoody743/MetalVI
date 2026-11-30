@@ -881,4 +881,28 @@ mod draws {
         assert_eq!(after[1] - before[1], n as u64);
         assert_eq!(read(backend, &textures), old, "same as the old path");
     }
+
+    #[test]
+    fn split_groups_stays_under_the_group_budget() {
+        // The m28 long buffer: 18 dispatches of 4608 groups (82,944 groups
+        // total) split at the 65,536 group cap; every resulting segment stays
+        // under it and all dispatches are kept in order.
+        let counts = vec![4608u64; 18];
+        let ranges = super::split_groups_by_cap(&counts, 65_536);
+        assert_eq!(ranges.len(), 2);
+        for (s, e) in &ranges {
+            let g: u64 = counts[*s..*e].iter().sum();
+            assert!(g <= 65_536, "segment over cap: {g}");
+        }
+        let total: usize = ranges.iter().map(|(s, e)| e - s).sum();
+        assert_eq!(total, 18);
+        // A single dispatch over the cap stands alone; it cannot be split.
+        assert_eq!(super::split_groups_by_cap(&[100_000], 65_536), vec![(0, 1)]);
+        // Empty input yields no ranges.
+        assert!(super::split_groups_by_cap(&[], 65_536).is_empty());
+        // A zero-group op (draw / copy) stays with its neighbours; it does not
+        // open a split on its own (G2 mixed chunks).
+        let counts = vec![0u64, 4608, 4608];
+        assert_eq!(super::split_groups_by_cap(&counts, 65_536), vec![(0, 3)]);
+    }
 }
