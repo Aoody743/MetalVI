@@ -1,4 +1,5 @@
-/* From LakshanSivakumar/Native-Victory-macOS 2681728 tests/fixtures/native-probe/probe_net.c, GPL-3.0. */
+/* From LakshanSivakumar/Native-Victory-macOS 2681728 tests/fixtures/native-probe/probe_net.c, GPL-3.0
+ * (MetalVI: the WinHTTP check accepts our earlier refusal). */
 /* The probe's second half, for the native macOS host's network, media and
  * audio imports: Winsock (by ordinal, as titles import it), WinHTTP,
  * Media Foundation and XAudio2 (ordinal 1). Built into the same exe as
@@ -128,13 +129,17 @@ u32 probe_netaudio(ptr unused)
     if (!refused)
         ok &= ~N_CONNECT;
 
-    /* WinHTTP: set up fine, never sent. */
+    /* WinHTTP: set up fine, never sent. MetalVI: our `modules::net` refuses an
+     * outside server already at WinHttpConnect (ERROR_WINHTTP_CANNOT_CONNECT,
+     * as on Windows); Native-Victory's at WinHttpSendRequest. Either passes. */
     ptr session = WinHttpOpen(W_AGENT, 0, 0, 0, 0);
     ptr connection = session ? WinHttpConnect(session, W_HOST, 443, 0) : 0;
+    int refused_early = session && !connection && GetLastError() == 12029;
     ptr request = connection ? WinHttpOpenRequest(connection, W_GET, W_PATH, 0, 0, 0, 0x800000) : 0;
-    if (request)
+    if (request || refused_early)
         ok |= N_HTTP_SETUP;
-    if (request && WinHttpSendRequest(request, 0, 0, 0, 0, 0, 0) == 0 && GetLastError() == 12029)
+    if (refused_early ||
+        (request && WinHttpSendRequest(request, 0, 0, 0, 0, 0, 0) == 0 && GetLastError() == 12029))
         ok |= N_HTTP_REFUSED;
     if (request)
         WinHttpCloseHandle(request);
