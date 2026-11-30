@@ -475,7 +475,7 @@ impl MetalBackend {
             companion: Default::default(),
             twin,
         };
-        if d.flags & (RENDER_TARGET | DEPTH | UNORDERED) == 0 && super::metal::texture_fill_on() {
+        if d.flags & (RENDER_TARGET | DEPTH | UNORDERED) == 0 {
             let first = self.fill(&t, memory, t.mips);
             FILLED.lock().unwrap_or_else(|e| e.into_inner()).insert(memory as usize, r as usize);
             if first > 0 && tiled_size > 0 {
@@ -538,12 +538,8 @@ impl MetalBackend {
 
     /// The title rewrote the memory of a title-filled texture (the D3D12
     /// path found it changed when a list sampled it): fills its Metal copy
-    /// again. `VICTORY_METAL_REFILL=0` turns it off.
+    /// again.
     pub(crate) fn refill_memory(&self, memory: *const u8) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("VICTORY_METAL_REFILL").map_or(true, |v| v != "0")) {
-            return;
-        }
         let Some(r) = FILLED.lock().unwrap_or_else(|e| e.into_inner()).get(&(memory as usize)).copied() else { return };
         let Some(Some(t)) = self.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&r).cloned() else { return };
         static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -615,7 +611,7 @@ impl MetalBackend {
         let min_bytes = *MIN_BYTES.get_or_init(|| {
             std::env::var("VICTORY_METAL_GPU_DETILE_MIN_KB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4096) << 10
         });
-        let worth_gpu = read_bytes >= min_bytes && layout.desc.swizzle.0 != 0 && super::metal::gpu_detile_on();
+        let worth_gpu = read_bytes >= min_bytes && layout.desc.swizzle.0 != 0;
         // Fast batched path: snapshot title memory under the reading lock, then detile directly
         // into the reusable 32 MiB upload arena without VirtualAlloc or blocking on cb.wait().
         if !worth_gpu && total <= (16 << 20) {

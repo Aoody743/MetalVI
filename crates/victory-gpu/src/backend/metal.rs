@@ -47,26 +47,6 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
-/// Whether title textures are made on Metal (`VICTORY_METAL_TEXTURES=0`:
-/// texture slots stay empty, as before textures; `fill`: made but not
-/// filled from title memory; `nofill` is the same).
-pub(crate) fn textures_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_TEXTURES").map_or(true, |v| v != "0"))
-}
-
-/// Whether title-filled textures are detiled on the GPU
-/// (`VICTORY_METAL_GPU_DETILE=0`: on the CPU, as before).
-pub(crate) fn gpu_detile_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_GPU_DETILE").map_or(true, |v| v != "0"))
-}
-
-pub(crate) fn texture_fill_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_TEXTURES").map_or(true, |v| v != "nofill"))
-}
-
 /// The runtime's answer to where a title range's physical pages are
 /// mapped for good ([`victory_metal::chunks::Alias`]); set once at start.
 static PHYSICAL_ALIAS: OnceLock<fn(u64, u64) -> Option<u64>> = OnceLock::new();
@@ -2229,13 +2209,6 @@ impl MetalBackend {
                     d.MaxLOD.to_bits(),
                 ];
                 self.sampler_entry(&words).ok_or(super::metal_heap::Missing::NotYet)
-            }
-            Some(crate::descriptor::View::Shader(..) | crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(..))
-                if !textures_on()
-                    && !matches!(&view, Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1)
-                    && !matches!(&view, Some(crate::descriptor::View::Shader(r, _)) | Some(crate::descriptor::View::Unordered(r, _, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_some()) =>
-            {
-                Err(super::metal_heap::Missing::NotYet)
             }
             Some(crate::descriptor::View::Shader(r, desc)) if crate::resource::buffer_bytes(r as crate::object::This).is_none() => self
                 .texture_entry(r as crate::object::This, desc.as_ref().map(|d| &d[..]), false)
