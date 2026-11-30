@@ -3113,6 +3113,10 @@ pub(crate) mod slot_sync;
 mod group_base_tests;
 
 #[cfg(test)]
+#[path = "metal_uav_size_tests.rs"]
+mod uav_size_tests;
+
+#[cfg(test)]
 #[path = "metal_append_idiom_repro_tests.rs"]
 mod append_idiom_repro_tests;
 

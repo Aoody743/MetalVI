@@ -6573,7 +6573,13 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
+        // Level 0 for a writable image too: its view has one level, so 0 is
+        // what DXC's undefined level means, and MSC / Metal answer an
+        // undefined one with no size (0 x 0, `metal_uav_size_tests` in
+        // victory-gpu), as D3DMetal does. After halfwave50/VIctory-macOS-
+        // halfwave50 b9ac764, 5137261, 627fae6, 0f3ed38 and 64bitMango/
+        // VIctory-macOS 41b5b3f2c (GPL-3.0).
+        let mip = if image.is_some() {
             self.s.m.i32(0)
         } else {
             self.s.m.undef(i32t)
