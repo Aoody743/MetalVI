@@ -2057,7 +2057,7 @@ mod state {
         let mut w = Writer::new();
         w.u32(clear as u32);
         w.u32(start);
-        w.u32(owned.len() as u32);
+        w.u32(count);
         for v in &owned {
             w.vertex(v);
         }
