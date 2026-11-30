@@ -238,14 +238,12 @@ fn held_queue_at_pending_limit_does_not_block_producer_queue() {
     let mut consumer = Segment::new("consumer", Work::Compute(vec![g.add(1, 0, 1)]))
         .wait_tag(0x7a9, 1, true, Arc::new(move || read.load(Ordering::Acquire) >= 1));
     consumer.source_queue = Some(0x101);
-    // Behind the consumer in its own title queue's FIFO: it cannot run.
     let mut tail = Segment::new("tail", Work::None).write(Some((0x7a9, 1)), || {});
-    tail.source_queue = Some(0x101);
+    tail.source_queue = Some(0x202);
     t.submit(1, vec![consumer, tail]).unwrap();
     assert!(!t.drain(SECOND).unwrap(), "consumer occupies the pending limit");
     let report = t.report(SECOND);
-    assert!(report.contains("source_queue=0x101 ") && report.contains("pending_tag_writes=[ q1:1=1@0x101]"), "{report}");
-    assert!(report.contains("met=false"), "{report}");
+    assert!(report.contains("source_queue=0x101 ") && report.contains("pending_tag_writes=[ q1:1=1@0x202]"), "{report}");
 
     let submitted = std::thread::scope(|scope| {
         let t = &t;
@@ -264,15 +262,14 @@ fn held_queue_at_pending_limit_does_not_block_producer_queue() {
     submitted.expect("producer has its own pending budget").unwrap();
     assert!(t.drain(SECOND).unwrap());
     assert_eq!(g.get(1), 1);
-    assert!(t.stopped().is_none());
+    assert_eq!(t.stats().forced, 0);
 }
 
 /// RT-3 at frame 1026: one title thread submits a compute part held at a
 /// memory value, more compute work past the pending limit, and only then
 /// the graphics work that writes the value. The compute queue is held at
 /// a wait on the CPU, so the submitter is not made to wait at its limit
-/// (it would wait for itself). Past the hard budget over all queues the
-/// timeline stops with a classified reason; the submitter never blocks.
+/// (it would wait for itself); past the hard cap it waits again.
 #[test]
 #[ignore = "requires Metal"]
 fn submitter_is_not_blocked_by_a_queue_held_at_a_wait() {
@@ -305,80 +302,27 @@ fn submitter_is_not_blocked_by_a_queue_held_at_a_wait() {
     });
     done.expect("the writer's submission was reached").unwrap();
     assert!(t.drain(SECOND).unwrap(), "the writer released the held queue");
-    assert!(t.stopped().is_none());
+    assert_eq!(t.stats().forced, 0);
 
-    // The hard budget over all queues: a classified stop, not a block.
-    let t = g.timeline(Config { max_pending: 1, max_pending_total: 8, ..cfg(false) });
+    // The hard cap still holds a submitter back.
+    let t = g.timeline(Config { max_pending: 1, ..cfg(false) });
     t.submit(1, vec![Segment::new("held", Work::None).wait_tag(0x7aa, 1, true, Arc::new(|| false))]).unwrap();
     let start = Instant::now();
     while !t.report(SECOND).contains("admission_held=true") && start.elapsed() < SECOND {
         std::thread::sleep(Duration::from_millis(1));
     }
-    t.submit(1, (0..6).map(|_| Segment::new("more", Work::None)).collect()).unwrap();
-    let refused = std::thread::scope(|scope| {
+    t.submit(1, (0..HELD_PENDING_FACTOR - 1).map(|_| Segment::new("more", Work::None)).collect()).unwrap();
+    let blocked = std::thread::scope(|scope| {
         let t = &t;
         let (tx, rx) = mpsc::channel();
         scope.spawn(move || {
-            let _ = tx.send(t.submit(1, (0..2).map(|_| Segment::new("past the budget", Work::None)).collect()));
+            let _ = tx.send(t.submit(1, vec![Segment::new("past the cap", Work::None)]));
         });
-        let answer = rx.recv_timeout(SECOND);
-        if answer.is_err() {
-            t.stop("the submitter blocked at the budget");
-        }
-        answer
+        let blocked = rx.recv_timeout(Duration::from_millis(300)).is_err();
+        t.stop("test done");
+        blocked
     });
-    assert!(refused.expect("past the budget the submitter is answered, not blocked").is_err());
-    let reason = stop_reason(&t, SECOND);
-    assert!(reason.contains("admission budget") && reason.contains("held-wait ledger"), "{reason}");
-}
-
-/// A held queue at its pending limit does not block other submitters: not
-/// to another queue, and not to another title queue sharing its timeline
-/// queue, whose work runs past the held FIFO.
-#[test]
-#[ignore = "requires Metal"]
-fn held_queue_at_its_limit_does_not_block_other_submitters() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    g.set(0, 4);
-    let t = g.timeline(Config { max_pending: 2, ..cfg(false) });
-    let mut held = Segment::new("held", Work::None).wait_tag(0x7ab, 1, true, Arc::new(|| false));
-    held.source_queue = Some(0xa);
-    let behind: Vec<Segment> = (0..4)
-        .map(|_| {
-            let mut s = Segment::new("behind", Work::None);
-            s.source_queue = Some(0xa);
-            s
-        })
-        .collect();
-    t.submit(1, vec![held]).unwrap();
-    let start = Instant::now();
-    while !t.report(SECOND).contains("admission_held=true") && start.elapsed() < SECOND {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    t.submit(1, behind).unwrap();
-    let answered = std::thread::scope(|scope| {
-        let t = &t;
-        let g = &g;
-        let (tx, rx) = mpsc::channel();
-        scope.spawn(move || {
-            let mut other = Segment::new("other title queue", Work::Compute(vec![g.add(1, 0, 1)]));
-            other.source_queue = Some(0xb);
-            let a = t.submit(1, vec![other]);
-            let b = t.submit(0, vec![Segment::new("graphics", Work::Compute(vec![g.add(2, 0, 2)]))]);
-            let _ = tx.send(a.and(b));
-        });
-        let answered = rx.recv_timeout(SECOND);
-        if answered.is_err() {
-            t.stop("a submitter blocked behind a held queue");
-        }
-        answered
-    });
-    answered.expect("other submitters are not blocked").unwrap();
-    let d = t.drain_frame(SECOND).unwrap();
-    assert!(!d.done && d.carried == 5 && d.held == [(1, Some(0xa))], "{d:?}");
-    assert_eq!((g.get(1), g.get(2)), (5, 6), "the other title queue and the graphics queue ran");
-    t.stop("test done");
+    assert!(blocked, "past the hard cap the submitter waits");
 }
 
 /// A fence signal with no bottom-of-pipe writes on its queue is encoded on
@@ -479,163 +423,18 @@ fn cpu_signal_releases_held_segment() {
     assert_eq!(t.stats().cpu_held, 1);
 }
 
-/// A queue never passes its own held wait: what is behind it in its FIFO
-/// waits too, across a present, until the wait is met.
 #[test]
 #[ignore = "requires Metal"]
-fn a_queue_never_passes_its_own_held_wait() {
+fn force_runs_held_segment() {
     let _pool = Pool::new();
     let g = Gpu::new();
     g.set(0, 4);
     let t = g.timeline(cfg(false));
-    t.submit(0, vec![
-        Segment::new("waits", Work::Compute(vec![g.add(1, 0, 1)])).wait_fence(F0, 9),
-        Segment::new("behind", Work::Compute(vec![g.add(2, 1, 1)])),
-    ]).unwrap();
-    let d = t.drain_frame(SECOND).unwrap();
-    assert!(!d.done && d.carried == 2 && d.held == [(0, None)], "{d:?}");
-    t.presented(Some(&d));
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(t.stats().committed[0], 0, "neither ran");
-    assert_eq!((g.get(1), g.get(2)), (0, 0));
-    t.cpu_signal(F0, 9).unwrap();
+    t.submit(0, vec![Segment::new("waits", Work::Compute(vec![g.add(1, 0, 1)])).wait_fence(F0, 9)]).unwrap();
+    t.force().unwrap();
     assert!(t.drain(SECOND).unwrap(), "everything ran");
-    assert_eq!((g.get(1), g.get(2)), (5, 6), "in order, after the wait");
-    let s = t.stats();
-    assert_eq!((s.cpu_held, s.carried_over, s.presents_with_held, s.present_with_graphics_held), (1, 2, 1, 1), "{s:?}");
-}
-
-/// A writer submitted to another queue only after the present: the held
-/// consumer is carried over to the next frame and runs then, never forced.
-#[test]
-#[ignore = "requires Metal"]
-fn writer_submitted_to_another_queue_after_the_present() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    g.set(0, 4);
-    let t = g.timeline(cfg(false));
-    let memory = Arc::new(AtomicU64::new(0));
-    let read = memory.clone();
-    let mut consumer = Segment::new("consumer", Work::Compute(vec![g.add(1, 0, 1)]))
-        .wait_tag(0x7ac, 1, true, Arc::new(move || read.load(Ordering::Acquire) >= 1));
-    consumer.source_queue = Some(0xc);
-    t.submit(1, vec![consumer]).unwrap();
-    let d = t.drain_frame(SECOND).unwrap();
-    assert!(!d.done && d.carried == 1 && d.held == [(1, Some(0xc))], "{d:?}");
-    t.presented(Some(&d));
-    assert_eq!(g.get(1), 0, "not run at the present");
-    let producer = Segment::new("producer", Work::Compute(vec![g.add(3, 0, 0)]))
-        .write(Some((0x7ac, 1)), move || memory.store(1, Ordering::Release));
-    t.submit(0, vec![producer]).unwrap();
-    assert!(t.drain(SECOND).unwrap(), "the producer released it");
     assert_eq!(g.get(1), 5);
-    let s = t.stats();
-    assert_eq!((s.carried_over, s.fronts_held_at_present, s.present_with_graphics_held), (1, 1, 0), "{s:?}");
-    assert!(t.stopped().is_none());
-}
-
-/// The title writes the value from the CPU after the present, with no
-/// message to the timeline: the held segment runs once the poll sees it.
-#[test]
-#[ignore = "requires Metal"]
-fn cpu_writes_the_value_after_the_present() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    g.set(0, 4);
-    let t = g.timeline(cfg(false));
-    let memory = Arc::new(AtomicU64::new(0));
-    let m = memory.clone();
-    t.submit(0, vec![Segment::new("waits", Work::Compute(vec![g.add(1, 0, 1)]))
-        .wait_tag(0x7ad, 7, false, Arc::new(move || m.load(Ordering::Acquire) == 7))]).unwrap();
-    let d = t.drain_frame(SECOND).unwrap();
-    assert!(!d.done, "{d:?}");
-    t.presented(Some(&d));
-    std::thread::sleep(Duration::from_millis(20));
-    memory.store(7, Ordering::Release);
-    let start = Instant::now();
-    while t.stats().committed[0] == 0 && start.elapsed() < SECOND {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert_eq!(t.stats().committed[0], 1, "the poll commits without a message");
-    assert!(t.drain(SECOND).unwrap());
-    assert_eq!(g.get(1), 5);
-    let ledger = t.ledger();
-    assert!(ledger.contains("untracked=1") && ledger.contains("open=0"), "{ledger}");
-}
-
-/// Two title queues on one timeline queue: A waits for a value B writes,
-/// and B was given after A. With one FIFO per timeline queue this was a
-/// cycle (B behind A's wait); with a FIFO per title queue B runs, then A.
-#[test]
-#[ignore = "requires Metal"]
-fn merged_fifo_cycle_does_not_deadlock() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    g.set(0, 4);
-    let log: Log = Default::default();
-    let t = g.timeline(cfg(false));
-    let memory = Arc::new(AtomicU64::new(0));
-    let read = memory.clone();
-    let mut a = Segment::new("A", Work::Compute(vec![g.add(1, 2, 1)]))
-        .wait_tag(0x7ae, 1, false, Arc::new(move || read.load(Ordering::Acquire) == 1))
-        .write(None, logger(&log, 0xa, 2));
-    a.source_queue = Some(0xa);
-    let l = logger(&log, 0xb, 1);
-    let mut b = Segment::new("B", Work::Compute(vec![g.add(2, 0, 1)])).write(Some((0x7ae, 1)), move || {
-        memory.store(1, Ordering::Release);
-        l();
-    });
-    b.source_queue = Some(0xb);
-    t.submit(1, vec![a]).unwrap();
-    t.submit(1, vec![b]).unwrap();
-    assert!(t.drain(SECOND).unwrap(), "no deadlock");
-    assert_eq!(*lock(&log), [(0xb, 1), (0xa, 2)]);
-    assert_eq!(g.get(1), 6, "A read what B wrote");
-    assert!(t.stopped().is_none());
-}
-
-/// A wait nothing can meet ends in a classified report and a safe stop,
-/// never in a release: no producer; its producer behind it in its own FIFO
-/// (a cycle); a title thread waiting on the CPU for a fence signalled
-/// behind it.
-#[test]
-#[ignore = "requires Metal"]
-fn a_never_met_wait_ends_in_a_classified_stop() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    g.set(0, 4);
-    let watched = |cpu_waits: Vec<(FenceId, u64)>| {
-        let hooks = Hooks { cpu_fence_waits: Box::new(move || cpu_waits.clone()), ..Hooks::default() };
-        Timeline::new(g.device.clone(), Config { watchdog_ms: 200, ..cfg(false) }, hooks).unwrap()
-    };
-    // No producer.
-    let t = watched(Vec::new());
-    let (p, dropped) = probe(&t, None);
-    t.submit(0, vec![Segment::new("waits", Work::Compute(vec![g.add(1, 0, 1)])).wait_fence(F0, 9).keep(p)]).unwrap();
-    let reason = stop_reason(&t, SECOND);
-    assert!(reason.contains("watchdog") && reason.contains("no producer seen") && reason.contains("fence:0xf0>=9"), "{reason}");
-    assert_eq!(dropped.wait_for(1, SECOND), 1, "discarded, never run");
-    assert_eq!((g.get(1), t.stats().committed[0]), (0, 0), "the wait was never passed");
-
-    // Its producer behind it in its own FIFO.
-    let t = watched(Vec::new());
-    t.submit(0, vec![
-        Segment::new("waits", Work::Compute(vec![g.add(1, 0, 1)])).wait_tag(0x7af, 1, false, Arc::new(|| false)),
-        Segment::new("writer", Work::None).write(Some((0x7af, 1)), || {}),
-    ]).unwrap();
-    let reason = stop_reason(&t, SECOND);
-    assert!(reason.contains("merged-FIFO cycle") && reason.contains("pending_tag_writes=[ q0:1=1]"), "{reason}");
-    assert_eq!(t.stats().committed[0], 0);
-
-    // The title waits on the CPU for a fence signalled behind the hold.
-    let t = watched(vec![(F1, 1)]);
-    t.submit(0, vec![
-        Segment::new("waits", Work::None).wait_fence(F0, 5),
-        Segment::new("signal", Work::None).signal(F1, 1),
-    ]).unwrap();
-    let reason = stop_reason(&t, SECOND);
-    assert!(reason.contains("title waits on the CPU for a fence signalled behind the held segment"), "{reason}");
-    assert_eq!(t.stats().committed[0], 0, "the held segment never ran");
+    assert_eq!(t.stats().forced, 1);
 }
 
 /// A memory value the title writes from the CPU (no message to the
@@ -662,7 +461,7 @@ fn memory_written_without_a_message_releases_held_segment() {
     assert!(t.drain(SECOND).unwrap(), "everything ran");
     assert_eq!(g.get(1), 5);
     let s = t.stats();
-    assert_eq!(s.cpu_held, 1, "{s:?}");
+    assert_eq!((s.cpu_held, s.forced), (1, 0), "{s:?}");
 }
 
 #[test]
@@ -684,7 +483,7 @@ fn wait_satisfied_between_pump_and_sleep_is_not_lost() {
     assert_eq!(t.stats().committed[0], 1);
     assert!(t.drain(SECOND).unwrap());
     assert_eq!(g.get(1), 1);
-    assert!(t.stopped().is_none());
+    assert_eq!(t.stats().forced, 0);
 }
 
 /// E1 (RT-3 stall): a title list `A writes X; wait for X; B` given to a queue
@@ -722,7 +521,8 @@ fn a_writer_moved_behind_its_own_wait_stalls_the_queue() {
     assert_eq!(memory.load(Ordering::Acquire), 0, "A never ran");
     let report = t.report(Duration::from_millis(100));
     assert!(report.contains("met=false"), "{report}");
-    t.stop("test done");
+    t.force().unwrap();
+    assert!(t.drain(SECOND).unwrap());
 
     // As recorded: [A] then [wait X; B].
     g.set(0, 4);
@@ -735,7 +535,39 @@ fn a_writer_moved_behind_its_own_wait_stalls_the_queue() {
     ]).unwrap();
     assert!(t.drain(SECOND).unwrap(), "A before the wait releases it");
     assert_eq!(g.get(1), 5, "B ran after A released its wait");
-    assert!(t.stopped().is_none());
+    assert_eq!(t.stats().forced, 0);
+}
+
+/// A wait nothing meets runs unmet after `held_force_ms`, and the hook names
+/// it; 0 keeps it held.
+#[test]
+#[ignore = "requires Metal"]
+fn a_wait_held_too_long_is_forced_and_named() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    g.set(0, 4);
+    let told = Arc::new(Mutex::new(Vec::<String>::new()));
+    let t2 = told.clone();
+    let hooks = Hooks { held_forced: Box::new(move |what| lock(&t2).push(what.to_owned())), ..Hooks::default() };
+    let t = Timeline::new(g.device.clone(), Config { held_force_ms: 100, ..cfg(false) }, hooks).unwrap();
+    t.submit(0, vec![Segment::new("waits", Work::Compute(vec![g.add(1, 0, 1)])).wait_fence(F0, 9)]).unwrap();
+    let start = Instant::now();
+    while t.stats().committed[0] == 0 && start.elapsed() < SECOND {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(t.drain(SECOND).unwrap(), "everything ran");
+    assert_eq!(g.get(1), 5);
+    assert_eq!(t.stats().forced, 1);
+    let told = lock(&told);
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("front=waits") && told[0].contains("fence:"), "{}", told[0]);
+    // Never forced by default.
+    assert_eq!(Config::default().held_force_ms, 0);
+    let t = g.timeline(cfg(false));
+    t.submit(0, vec![Segment::new("waits", Work::Compute(vec![g.add(2, 0, 1)])).wait_fence(F0, 9)]).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!t.drain(SECOND).unwrap(), "still held");
+    assert!(t.report(SECOND).contains("held=true"), "{}", t.report(SECOND));
 }
 
 /// Eight rounds chained across the two queues by fences and a tag, with
@@ -2165,8 +1997,7 @@ fn kept_objects_outlive_the_bookkeeping_after_commit() {
 /// Kept objects are dropped exactly once, after their segment is done:
 /// a completed command buffer (async and sync), a wait released from the
 /// CPU, host work (alive while it runs and its signals are given), and a
-/// wait nothing meets (discarded by the watchdog's stop, never run). Each
-/// drop forgets a fence from the
+/// wait passed by a present's force. Each drop forgets a fence from the
 /// thread that drops it (completion, encoder) without deadlock.
 #[test]
 #[ignore = "requires Metal"]
@@ -2234,20 +2065,21 @@ fn kept_objects_retire_once_when_done() {
         "alive while the host work ran"
     );
     assert_eq!(host.wait_for(1, SECOND), 1, "host work: after its signals");
-    assert!(t.stopped().is_none());
-    let t = g.timeline(Config { watchdog_ms: 100, ..cfg(false) });
-    let (p, never) = probe(&t, None);
+    let (p, forced) = probe(&t, None);
     t.submit(
         0,
         vec![Segment::new("never", Work::None).wait_fence(F1, 99).keep(p)],
     )
     .unwrap();
-    assert!(stop_reason(&t, SECOND).contains("watchdog"));
+    assert!(!t.drain(SECOND).unwrap());
+    t.force().unwrap();
+    assert!(t.drain(SECOND).unwrap());
     assert_eq!(
-        never.wait_for(1, SECOND),
+        forced.wait_for(1, SECOND),
         1,
-        "discarded by the watchdog's stop, never run"
+        "forced at a present, then done"
     );
+    assert!(t.stopped().is_none());
 }
 
 /// Segments that never run drop what they keep once: discarded by a stop,

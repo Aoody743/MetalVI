@@ -32,6 +32,7 @@ struct Fence {
     waiters: Mutex<Vec<(u64, usize)>>,
 }
 
+#[cfg(feature = "diagnostics")]
 impl Drop for Fence {
     fn drop(&mut self) {
         let id = std::ptr::from_mut(self) as usize;
@@ -188,7 +189,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return E_NOTIMPL;
     }
     waiters.push((value, event as usize));
-        {
+    #[cfg(feature = "diagnostics")]
+    {
         let mut w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
         if w.len() >= 4096 {
             w.remove(0);
@@ -204,6 +206,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 }
 
 // The watcher reads snapshots; the fence address is only an identifier.
+#[cfg(feature = "diagnostics")]
 struct FenceWait {
     fence: usize,
     wanted: u64,
@@ -211,10 +214,12 @@ struct FenceWait {
     since: std::time::Instant,
 }
 
+#[cfg(feature = "diagnostics")]
 static WAITS: Mutex<Vec<FenceWait>> = Mutex::new(Vec::new());
 
-/// The title's fence waits outstanding for longer than
+/// Diagnostics build: the title's fence waits outstanding for longer than
 /// `older` (fence, value wanted, value now, seconds), for the stall watch.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn cpu_waits(older: std::time::Duration) -> Vec<String> {
     let waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
     waits
@@ -224,12 +229,6 @@ pub(crate) fn cpu_waits(older: std::time::Duration) -> Vec<String> {
         .map(|w| format!("fence {:#x} wants {} has {} for {} s", w.fence, w.wanted, w.current, w.since.elapsed().as_secs()))
         .collect()
 }
-/// The title's fence waits on the CPU not reached yet: (fence, value
-/// wanted), at most 64 (the execution timeline's watchdog asks which
-/// fence a title thread waits for).
-pub(crate) fn pending_waits() -> Vec<(usize, u64)> {
-    WAITS.lock().unwrap_or_else(|e| e.into_inner()).iter().take(64).map(|w| (w.fence, w.wanted)).collect()
-}
 /// Moves the fence to `value` and sets the events that waited for it. The
 /// caller holds a reference for the whole call: the title may see the value
 /// (and release its own) before this returns.
@@ -237,7 +236,8 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-        WAITS.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|w| {
+    #[cfg(feature = "diagnostics")]
+    WAITS.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|w| {
         if w.fence != this as usize {
             return true;
         }
@@ -258,7 +258,7 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     crate::backend::metal_exec::cpu_signal(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]
-    crate::queue::release_held();
+    crate::queue::release_held(false);
     S_OK
 }
 
@@ -458,14 +458,16 @@ pub(crate) mod tests {
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
         assert_eq!(unsafe { *(at as *const u64) }, 5);
-                {
+        #[cfg(feature = "diagnostics")]
+        {
             assert_eq!(wait(f, 9, event), S_OK);
             assert_eq!(signal(f, 7), S_OK);
             let prefix = format!("fence {:#x} wants 9 has 7 ", f as usize);
             assert!(cpu_waits(std::time::Duration::ZERO).iter().any(|line| line.starts_with(&prefix)));
         }
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
-                {
+        #[cfg(feature = "diagnostics")]
+        {
             let waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
             assert!(!waits.iter().any(|w| w.fence == f as usize));
         }

@@ -313,15 +313,6 @@ pub(crate) struct Timeline {
     pub(crate) blocked_n: [u64; 6],
     pub(crate) budget_stalls: u64,
     pub(crate) committed: [u64; 2],
-    /// Segments held at a wait on the CPU (S3a: per frame in the line).
-    pub(crate) cpu_held: u64,
-    /// FIFO fronts held at waits at presents.
-    pub(crate) fronts_held: u64,
-    /// Segments a present's drain carried over to the next frame.
-    pub(crate) carried_over: u64,
-    /// Memory waits that counted as met without a comparison
-    /// (`list::silent_passes`).
-    pub(crate) silent_passes: u64,
 }
 
 impl Timeline {
@@ -336,10 +327,6 @@ impl Timeline {
             blocked_n: std::array::from_fn(|i| d(self.blocked_n[i], before.blocked_n[i])),
             budget_stalls: d(self.budget_stalls, before.budget_stalls),
             committed: std::array::from_fn(|i| d(self.committed[i], before.committed[i])),
-            cpu_held: d(self.cpu_held, before.cpu_held),
-            fronts_held: d(self.fronts_held, before.fronts_held),
-            carried_over: d(self.carried_over, before.carried_over),
-            silent_passes: d(self.silent_passes, before.silent_passes),
         }
     }
     fn add(&mut self, o: &Self) {
@@ -354,10 +341,6 @@ impl Timeline {
         self.budget_stalls += o.budget_stalls;
         self.committed[0] += o.committed[0];
         self.committed[1] += o.committed[1];
-        self.cpu_held += o.cpu_held;
-        self.fronts_held += o.fronts_held;
-        self.carried_over += o.carried_over;
-        self.silent_passes += o.silent_passes;
     }
     /// The timeline's own encoding: encoder time not in the owner's
     /// closures (counted in the `e_` buckets) nor at the commit gate.
@@ -474,16 +457,12 @@ impl Frame {
         let tl = &self.tl;
         let _ = write!(
             s,
-            " e_core_ms={:.1} e_host_ms={:.1} committed=[{},{}] budget_stalls={} cpu_held={} fronts_held_at_present={} carried_over={} silent_passes={}",
+            " e_core_ms={:.1} e_host_ms={:.1} committed=[{},{}] budget_stalls={}",
             ms(tl.core_ns()),
             ms(tl.host_ns),
             tl.committed[0],
             tl.committed[1],
-            tl.budget_stalls,
-            tl.cpu_held,
-            tl.fronts_held,
-            tl.carried_over,
-            tl.silent_passes
+            tl.budget_stalls
         );
         for (c, name) in CAUSES.iter().enumerate() {
             let _ = write!(s, " b_{name}_ms={:.1} b_{name}_n={}", ms(tl.blocked_ns[c]), tl.blocked_n[c]);

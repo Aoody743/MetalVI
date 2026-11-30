@@ -442,6 +442,12 @@ pub(crate) fn submit_checked(
     completion::submit(cb, ops, has_work, label)
 }
 
+/// [`submit_checked`] without waiting for completion (the asynchronous
+/// present, `VICTORY_METAL_PRESENT_ASYNC`).
+pub(crate) fn submit_unwaited(cb: &victory_metal::CommandBuffer, label: &'static str) -> victory_metal::Result<()> {
+    completion::submit_unwaited(cb, &[], true, label)
+}
+
 fn complete_checked(
     cb: &victory_metal::CommandBuffer,
     ops: &[Arc<MetalOp>],

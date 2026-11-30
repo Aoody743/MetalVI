@@ -2152,9 +2152,6 @@ impl ValueWait {
         crate::watch::title_memory_reading_now(at, len).is_some_and(|_reading| self.met())
     }
 
-    /// Counts as met (unchanged, S3a counts them): no address, memory not
-    /// committed (`VICTORY_WAIT_ASK=1`), a read that failed, a comparison
-    /// code not known ([`silent_passes`]).
     #[cfg(windows)]
     fn holds(&self) -> bool {
         let bytes = if self.wide { 8 } else { 4 };
@@ -2165,61 +2162,14 @@ impl ValueWait {
         if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
             && !crate::texture::committed(self.address as *const u8, bytes)
         {
-            self.silent(Silent::Unmapped);
             return true;
         }
-        let Some(value) = self.current() else {
-            self.silent(Silent::ReadFailed);
-            return true;
-        };
-        if !(1..=7).contains(&self.comparison) {
-            self.silent(Silent::UnknownCompare);
-        }
-        self.holds_for(value)
-    }
-
-    /// The value at the wait's address now (its low 32 bits for a 32-bit
-    /// wait), or `None` if it could not be read.
-    #[cfg(windows)]
-    pub(crate) fn current(&self) -> Option<u64> {
-        let bytes = if self.wide { 8 } else { 4 };
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
-        crate::host::read_into(self.address as *const u8, &mut raw[..bytes]).then(|| u64::from_le_bytes(raw))
-    }
-
-    /// The comparison's name, for reports.
-    pub(crate) fn cmp_name(&self) -> &'static str {
-        match self.comparison {
-            1 => "never",
-            2 => "<",
-            3 => "==",
-            4 => "<=",
-            5 => ">",
-            6 => "!=",
-            7 => ">=",
-            _ => "unknown",
+        if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
+            return true;
         }
-    }
-
-    pub(crate) fn wide(&self) -> bool {
-        self.wide
-    }
-
-    /// Counts a pass that compared nothing, and logs the first few.
-    #[cfg(windows)]
-    fn silent(&self, why: Silent) {
-        let n = SILENT[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < 8 {
-            tracing::warn!(
-                why = ["unknown comparison", "memory not mapped", "read failed"][why as usize],
-                address = format_args!("{:#x}", self.address),
-                comparison = self.comparison,
-                reference = self.reference,
-                wide = self.wide,
-                "a wait for a memory value counts as met without comparing (behaviour unchanged; counted)"
-            );
-        }
+        self.holds_for(u64::from_le_bytes(raw))
     }
 
     /// The wait as an execution-timeline tag: address, reference, and
@@ -2256,28 +2206,6 @@ impl ValueWait {
             _ => true,
         }
     }
-}
-
-/// Why [`ValueWait::holds`] passed a wait without comparing.
-#[cfg(any(windows, test))]
-#[derive(Clone, Copy)]
-#[cfg_attr(not(windows), allow(dead_code))]
-enum Silent {
-    UnknownCompare = 0,
-    Unmapped = 1,
-    ReadFailed = 2,
-}
-
-#[cfg(any(windows, test))]
-static SILENT: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-/// Memory waits passed without comparing so far: (unknown comparison,
-/// memory not mapped, read failed). Behaviour unchanged; S3a counts them
-/// (a forced present used to hide what they let through).
-#[cfg(any(windows, test))]
-pub(crate) fn silent_passes() -> [u64; 3] {
-    SILENT.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
