@@ -31,6 +31,31 @@ pub(crate) struct IndexView {
     pub(crate) format: u32,
 }
 
+/// A viewport, in the same field order and width as the D3D12 one:
+/// `x, y, width, height, min_depth, max_depth`, six `f32`. Plain copy, no
+/// Windows type; the boundary converts to `D3D12_VIEWPORT` on the host list.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Viewport {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) min_depth: f32,
+    pub(crate) max_depth: f32,
+}
+
+/// A scissor rectangle: `left, top, right, bottom`, four `i32`, same layout
+/// as the D3D12 `RECT`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Rect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
 /// The key of a draw's binding for the alone-textures pass: its pipeline,
 /// kind and every descriptor table root (slot and handle); the tables'
 /// handles are absolute, so the heaps need no part of their own. Pure hashing
