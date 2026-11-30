@@ -723,16 +723,20 @@ extern "system" fn allocator_reset(_: This) -> HRESULT {
 }
 
 extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    count_slot(0);
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
+    count_slot(2);
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
+    count_slot(8);
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    count_slot(9);
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
@@ -740,6 +744,7 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    count_slot(10);
     #[cfg(windows)]
     metal_ordered(this);
     if allocator.is_null() {
@@ -930,6 +935,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    count_slot(15);
     #[cfg(windows)]
     metal_ordered(this);
     #[cfg(windows)]
@@ -970,6 +976,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    count_slot(17);
     #[cfg(windows)]
     metal_ordered(this);
     #[cfg(windows)]
@@ -1014,6 +1021,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    count_slot(84);
     #[cfg(windows)]
     metal_ordered(this);
     copy_resource(this, dst, src);
@@ -1041,6 +1049,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    count_slot(16);
     #[cfg(windows)]
     metal_ordered(this);
     #[cfg(windows)]
@@ -1355,6 +1364,7 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    count_slot(83);
     #[cfg(windows)]
     metal_ordered(this);
     copy_texture_region(this, dst, x, y, z, src, source_box);
@@ -1368,6 +1378,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    count_slot(19);
     #[cfg(windows)]
     metal_ordered(this);
     #[cfg(windows)]
@@ -1502,6 +1513,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    count_slot(52);
     #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -1598,6 +1610,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    count_slot(51);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -1640,6 +1653,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    count_slot(60);
     #[cfg(windows)]
     metal_ordered(this);
     #[cfg(windows)]
@@ -1663,6 +1677,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
 
 /// `DriverHintX(feature, value)`: no hints for the host.
 extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+    count_slot(99);
     0
 }
 
@@ -1670,6 +1685,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// host follows one: the counts are threads, not groups (`draw.rs`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    count_slot(78);
     count_dispatch();
     #[cfg(windows)]
     with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
@@ -1679,7 +1695,9 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {
+    count_slot(28);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1697,6 +1715,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    count_slot(30);
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -1752,6 +1771,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// pass with those before it (PASS-D: a merged pass hoisted later draws'
 /// indirect translation and shader reads over the sync).
 extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    count_slot(129);
     #[cfg(windows)]
     metal_draws_ordered(this, crate::draw::DrawOrder::Sync);
     #[cfg(not(windows))]
@@ -1761,6 +1781,7 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    count_slot(137);
     reset(this, allocator, pipeline)
 }
 
@@ -1770,6 +1791,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
+    count_slot(148);
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
         return std::ptr::null_mut();
@@ -1953,18 +1975,21 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        super::count_slot(12);
         super::count_draw();
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        super::count_slot(14);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        super::count_slot(127);
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1982,6 +2007,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        super::count_slot(98);
         super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1998,6 +2024,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        super::count_slot(13);
         super::count_draw();
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
@@ -2063,6 +2090,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    count_slot(59);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
@@ -2377,9 +2405,11 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     let _ = (this, address, comparison, reference, wide);
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+    count_slot(71);
     wait_for(this, address, comparison, reference, false);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    count_slot(72);
     wait_for(this, address, comparison, reference, true);
 }
 
@@ -2389,6 +2419,7 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    count_slot(146);
     #[cfg(windows)]
     metal_ordered(this);
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
@@ -2417,10 +2448,12 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    count_slot(69);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    count_slot(70);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
