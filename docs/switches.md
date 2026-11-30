@@ -40,8 +40,8 @@
 | `VICTORY_METAL_CPU_CUTS` | metal | 跟随 Metal 默认；D3D12 路径删除时一起删。 |
 | `VICTORY_METAL_CUT_EVERY_PASS` | metal | S3b 后删除。 |
 | `VICTORY_METAL_DISPATCH_SEGMENTS` | metal | S3 后看 6b82 是否还需要分段；需要就固定。 |
-| `VICTORY_METAL_ENCODER_FENCE` | metal | S3b：同上。 |
-| `VICTORY_METAL_EVENT_CHAIN` | metal | S3b：同上。 |
+| `VICTORY_METAL_ENCODER_FENCE` | metal | S3b：按语义排序后删除。 |
+| `VICTORY_METAL_EVENT_CHAIN` | metal | S3b：按语义排序后删除。 |
 | `VICTORY_METAL_EXEC_CHUNK_OPS` | metal | S3b 后删除（粒度由新结构决定）。 |
 | `VICTORY_METAL_EXEC_COMPUTE` | metal | S3 后删除（时间线只有一种形式）。 |
 | `VICTORY_METAL_EXEC_DRAW` | metal | S3 后删除。 |
@@ -56,7 +56,7 @@
 | `VICTORY_METAL_MEMORY_VIEWS` | metal | 调参（视图数）；S4 后固定。 |
 | `VICTORY_METAL_MIRROR_EVICT` | metal | 默认关；S4 前定。 |
 | `VICTORY_METAL_MIRROR_IDLE_FRAMES` | metal | 调参；S4 后固定。 |
-| `VICTORY_METAL_PACK_HEAVY_US` | metal | 同上。 |
+| `VICTORY_METAL_PACK_HEAVY_US` | metal | S6 调参；S3 后可固定。 |
 | `VICTORY_METAL_PACK_MS` | metal | S6 调参；S3 后可固定。 |
 | `VICTORY_METAL_PASS_DISPATCHES` | metal | S3b 后删除（命令缓冲粒度重做）。 |
 | `VICTORY_METAL_PASS_MERGE_DRAWS` | metal | 调参；S3b 后固定。 |
@@ -70,7 +70,7 @@
 | `VICTORY_METAL_SLOT_CACHE` | metal | 跟随时间线默认；S3 后删除。 |
 | `VICTORY_METAL_TARGET_SNAPSHOT` | metal | 默认关；S1 判据可以验证后定。 |
 | `VICTORY_METAL_TEXTURE_RECHECK_MB` | metal | 调参；S4 纹理版本模型后删除。 |
-| `VICTORY_METAL_TEXTURE_RECHECK_MS` | metal | 同上。 |
+| `VICTORY_METAL_TEXTURE_RECHECK_MS` | metal | 调参；S4 纹理版本模型后删除。 |
 | `VICTORY_RT_BUILDER` | metal | S5 门槛前保留（风险配置）。 |
 | `VICTORY_RT_RESOLVE` | metal | 跟随 RT_BUILDER；S5。 |
 | `VICTORY_TEXTURE_BACK` | metal | 写回开关（默认按格式白名单）；S4 后定。 |
@@ -82,7 +82,7 @@
 | `VICTORY_COPY_MODE` | runtime | 实验；可删。 |
 | `VICTORY_DIRECT_WRITES` | runtime | 默认开；可删。 |
 | `VICTORY_FAULT_TRACKING` | runtime | 跟随平台（Rosetta 下关）；保留为平台判断，去掉环境变量。 |
-| `VICTORY_LATE_WAIT` | runtime | 同上。 |
+| `VICTORY_LATE_WAIT` | runtime | 默认关；运行时计时，和 S3 无关，可删。 |
 | `VICTORY_LATE_WAITS` | runtime | 默认关；运行时计时，和 S3 无关，可删。 |
 | `VICTORY_MAPPED_BY_PAGE` | runtime | 默认关；可删。 |
 | `VICTORY_PIPELINE_GRAPHICS_GATE_MS` | runtime | 调参；可固定。 |
@@ -90,18 +90,18 @@
 | `VICTORY_RANGE_REMAP` | runtime | 默认关，启动脚本设 0；可删。 |
 | `VICTORY_UNWATCHED_FRAMES` | runtime | 调参；D3D12 路径删除时一起删。 |
 | `VICTORY_XMEM_PERSISTENT` | runtime | 默认开；启动脚本还设置它，先改脚本再删。 |
-| `VICTORY_F16_NEAREST` | translator | 在缓存键里；确认默认值后删除。 |
+| `VICTORY_F16_NEAREST` | translator | 默认关（在缓存键里）；可删，需重新预热。 |
 | `VICTORY_FIRSTLANE_OWN` | translator | 默认关的捷径；可删。 |
-| `VICTORY_GROUP_BASE_2D` | translator | 同上。 |
+| `VICTORY_GROUP_BASE_2D` | translator | 默认关（在缓存键里）；确认后删除，需重新预热。 |
 | `VICTORY_GROUP_SYNC` | translator | 屏障形式选择；默认值验证过，保留一个调试值或删除。 |
 | `VICTORY_LDS_START` | translator | 默认开，翻译器测试用作对照；S1 判据后可删。 |
 | `VICTORY_MESH_CLIP_DISCARD` | translator | 默认关的替代；可删。 |
-| `VICTORY_MESH_OUTPUT_STRICT` | translator | 同上。 |
+| `VICTORY_MESH_OUTPUT_STRICT` | translator | 默认关（在缓存键里）；可删，需重新预热。 |
 | `VICTORY_MESH_OUTPUT_TRIM` | translator | 检查模式；可删。 |
 | `VICTORY_SHADER_OPT` | translator | 定位翻译/清理故障用；可保留为调试。 |
-| `VICTORY_STRICT_JOINS` | translator | 同上。 |
+| `VICTORY_STRICT_JOINS` | translator | 默认关（在缓存键里）；可删，需重新预热。 |
 | `VICTORY_WATER_TILE_SLOTS` | translator | 默认关；upstream-scan 的重写合入时删除。 |
-| `VICTORY_WAVE_HALF_SYNC` | translator | 同上。 |
+| `VICTORY_WAVE_HALF_SYNC` | translator | 默认开（在缓存键里，测试用作对照）；S1 后可删，需重新预热。 |
 | `VICTORY_WAVE_LOOP_EXITS` | translator | 默认开，GPU 复现测试用 =0 对照；S1 后可删。 |
 | `VICTORY_WAVE_SKIP_LOOPS` | translator | 默认关；可删。 |
 | `VICTORY_WAVE_WIDE` | translator | 默认开（在缓存键里）；可删，需重新预热。 |
