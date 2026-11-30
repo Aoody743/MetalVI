@@ -1,6 +1,6 @@
 //! P4 (plan v3, "C. Pass 规划层"), first part: runs of draws to the same
 //! targets in one render pass and one command buffer, and whole-view clears
-//! folded into that pass's load action (`VICTORY_METAL_PASS_MERGE`).
+//! folded into that pass's load action. Always on in the title.
 //!
 //! Why draws were alone (PASS-C, 2026-11-29): `run_batch` already puts
 //! consecutive draws to the same attachments into one render pass, but only
@@ -62,28 +62,31 @@ const MAX_CLEARS: usize = 9;
 #[cfg(test)]
 pub(crate) static ON_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// `VICTORY_METAL_PASS_MERGE=on|1` merges; `off|0` or unset does not.
+/// Whether same-target draws merge. Always in the title (on by default
+/// since 2026-11-29: in game 1.16-1.37 s a frame against 2.4-2.7 s, five
+/// runs). Unit tests keep it off unless they set it ([`ON_FOR_TEST`]); the
+/// frame package replay harness (a test) takes `VICTORY_METAL_PASS_MERGE=1`
+/// to replay as the title runs.
 pub(crate) fn on() -> bool {
     #[cfg(test)]
-    match ON_FOR_TEST.load(Ordering::Relaxed) {
-        1 => return true,
-        2 => return false,
-        _ => {}
+    {
+        match ON_FOR_TEST.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| parse_on(std::env::var("VICTORY_METAL_PASS_MERGE").ok().as_deref()))
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_on(std::env::var("VICTORY_METAL_PASS_MERGE").ok().as_deref()))
+    #[cfg(not(test))]
+    true
 }
 
-/// On by default since 2026-11-29 (in game 1.16-1.37 s a frame against
-/// 2.4-2.7 s, five runs; the one page fault came before PASS-D's sync
-/// ordering); `0` / `off` turns it off. Unit tests keep it off unless
-/// they set it.
+/// The replay harness's `VICTORY_METAL_PASS_MERGE`: `1` / `on` merges,
+/// anything else does not.
+#[cfg(test)]
 pub(crate) fn parse_on(v: Option<&str>) -> bool {
-    match v.map(str::trim) {
-        Some("0" | "off" | "OFF" | "Off") => false,
-        Some("1" | "on" | "ON" | "On") => true,
-        _ => !cfg!(test),
-    }
+    matches!(v.map(str::trim), Some("1" | "on" | "ON" | "On"))
 }
 
 static CAP: AtomicUsize = AtomicUsize::new(0);

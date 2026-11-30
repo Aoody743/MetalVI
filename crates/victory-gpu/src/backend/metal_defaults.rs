@@ -7,7 +7,7 @@
 //! Now, when one of them is unset (or empty), it follows
 //! [`metal_by_default`]: on where victorymetal.dll loads and gives a Metal
 //! device (Wine on macOS with victorymetal installed), off elsewhere and in
-//! unit tests (deterministic, as `pass_merge::parse_on`). An explicit value
+//! unit tests (deterministic). An explicit value
 //! always wins: `VICTORY_METAL=0` (or any value but `compute`) keeps Metal
 //! off, `VICTORY_GPU_NULL=0` keeps the host GPU in use, and so on.
 

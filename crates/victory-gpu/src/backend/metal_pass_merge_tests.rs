@@ -12,7 +12,7 @@ use victory_metal::texture::TextureDescriptor;
 
 #[test]
 fn switches_parse() {
-    // Unset: on in the runtime, off in unit tests.
+    // The replay harness: on only when asked.
     assert!(!parse_on(None) && !parse_on(Some("")));
     assert!(!parse_on(Some("0")) && !parse_on(Some("off")));
     assert!(parse_on(Some("1")) && parse_on(Some("on")) && parse_on(Some(" on ")));

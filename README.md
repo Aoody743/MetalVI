@@ -38,7 +38,7 @@ Measured on an M1 Max (64 GB, macOS 15.7.9), Series X profile.
 | Boot, menus, loading | ✅ first picture after ~20–25 s |
 | Into the 3D world, opening cutscene | ✅ reached after ~85–95 s |
 | 3D picture | 🚧 G-buffer complete; light volumes fixed (lit characters and scenery); exposure/bloom wrong |
-| Real 3D frame rate, stalls included | ⚠️ ~0.8 fps (~1.2 s a frame, pass merging on) · ~0.4 fps with `VICTORY_METAL_PASS_MERGE=0` |
+| Real 3D frame rate, stalls included | ⚠️ ~0.8 fps (~1.2 s a frame, pass merging on) · ~0.4 fps without pass merging |
 | Stability | ✅ recent runs: no crash, no GPU hang, no machine freeze |
 | Shader translation | ✅ all 25,758 programs of our corpus translate; 2 that crash Apple's converter are refused instead of killing the process |
 | Mesh pipelines over Metal's 32 KiB output limit | ✅ 24 / 24 fit (output reordering, unread components trimmed, clip distances done in the pixel shader for the last one) |
