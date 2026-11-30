@@ -183,6 +183,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]
+#[track_caller]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Record);
@@ -192,13 +193,17 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    {
+        crate::copystat::recorded_at(std::panic::Location::caller(), started.elapsed().as_nanos() as u64);
+        crate::copystat::recorded(started);
+    }
 }
 
 /// The title ordered what comes next after what came before (a barrier, a
 /// copy, a wait, a bottom-of-pipe write, a reset): the next Metal dispatch
 /// does not overlap the ones before it.
 #[cfg(windows)]
+#[track_caller]
 fn metal_ordered(this: This) {
     if crate::backend::metal::mode() == crate::backend::metal::Mode::Compute && !this.is_null() {
         with_state(this, |_, s| {
@@ -213,6 +218,7 @@ fn metal_ordered(this: This) {
 /// Metal draw does not share a merged render pass with the ones before it
 /// (`backend::metal::pass_merge`). Dispatches keep their behaviour.
 #[cfg(windows)]
+#[track_caller]
 fn metal_draws_ordered(this: This, how: crate::draw::DrawOrder) {
     if crate::backend::metal::mode() == crate::backend::metal::Mode::Compute && !this.is_null() {
         with_state(this, |_, s| s.metal_draws_ordered(how));

@@ -187,8 +187,9 @@ pub(crate) fn segments(ops: &[Arc<MetalOp>]) -> Vec<Segment> {
                     items.push(ComputeItem::Dispatch(item(c)));
                 }
                 ENCODED[0].fetch_add(k as u64, Ordering::Relaxed);
-                let mut seg = Segment::new("title compute", Work::Compute(items)).estimate(work::reservation(chunk));
-                seg.cap_ns = work::pack_cap(chunk);
+                let (estimate, cap_ns) = work::timeline_estimate(chunk);
+                let mut seg = Segment::new("title compute", Work::Compute(items)).estimate(estimate);
+                seg.cap_ns = cap_ns;
                 seg.observe = Some(observer(chunk.to_vec()));
                 seg.describe = Some(describe(chunk, String::new()));
                 out.push(seg);
@@ -232,7 +233,7 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
     static TRANSLATOR: OnceLock<Option<Sendable<IndirectTranslator>>> = OnceLock::new();
     // the structure builder's own budget (`VICTORY_RT_INDIRECT_GROUPS`)
     static BUILDER_TRANSLATOR: OnceLock<Option<Sendable<IndirectTranslator>>> = OnceLock::new();
-    let estimate = work::reservation(std::slice::from_ref(&op));
+    let (estimate, cap_ns) = work::timeline_estimate(std::slice::from_ref(&op));
     let counter: Arc<OnceLock<Sendable<ClampCounter>>> = Arc::new(OnceLock::new());
     let for_encode = counter.clone();
     let for_report = counter;
@@ -314,7 +315,7 @@ fn indirect(op: Arc<MetalOp>, tables: usize, first: u32, max: u32) -> Segment {
         _ => (String::new(), false),
     };
     let mut seg = Segment::new("title indirect compute", Work::Encode { ring_bytes: tables * 24, groups, encode });
-    seg.cap_ns = work::pack_cap(std::slice::from_ref(&op));
+    seg.cap_ns = cap_ns;
     seg.observe = Some(observer(vec![op.clone()]));
     seg.describe = Some(describe(std::slice::from_ref(&op), format!(", records {first}..{}", first + max)));
     seg.estimate(estimate)
@@ -559,7 +560,11 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
         GENERAL[0].fetch_add(chunk.len() as u64, Ordering::Relaxed);
         GENERAL[1].fetch_add(1, Ordering::Relaxed);
         let ring_bytes = super::MetalBackend::ring_bytes(&chunk);
-        let estimate = if merged { super::pass_merge::reservation(&chunk) } else { work::reservation(&chunk) };
+        // The chunk is cut by `work::cost` (its render passes are what they
+        // were); how many chunks share a command buffer goes by the
+        // timeline estimate (a merged run's at most the window).
+        let (estimate, cap_ns) = work::timeline_estimate(&chunk);
+        let estimate = if merged { estimate.min(work::WINDOW_NS) } else { estimate };
         let groups = chunk.iter().map(|o| match &**o {
             MetalOp::Dispatch(c) => c.groups.iter().copied().fold(1u64, u64::saturating_mul),
             MetalOp::DispatchIndirect(c) => u64::from(c.max).saturating_mul(u64::from(victory_metal::indirect::GROUPS_PER_RECORD)).saturating_mul(segments_of(o)),
@@ -597,7 +602,6 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
             Ok(())
         });
         let report_ops = Sendable(chunk.clone());
-        let cap_ns = work::pack_cap(&chunk);
         let mut seg = Segment::new("title ops", Work::Encode { ring_bytes, groups, encode })
             .estimate(estimate)
             .write(None, move || {

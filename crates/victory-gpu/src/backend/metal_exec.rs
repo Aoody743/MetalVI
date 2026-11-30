@@ -421,6 +421,10 @@ pub(crate) fn present_drain() {
             graph = %t.wait_graph(),
             "Metal: wait graph (waiting title queue <- last tracked writer: how its waits passed)"
         );
+        // Where the title threads' list calls spent their time (the frame
+        // split's `t_record_ms`), by the list method's call site.
+        #[cfg(feature = "diagnostics")]
+        tracing::info!(frame = crate::frame::current(), presents, sites = %crate::copystat::record_sites(), "Metal: list-call time by site (last 64 presents)");
     }
     if presents.is_power_of_two() {
         log_stats(t);
@@ -479,6 +483,9 @@ fn log_stats(t: &Timeline) {
         gpu_fence_waits = s.gpu_fence_waits,
         stale_label_holds = s.stale_label_holds,
         segments = s.segments,
+        cb_gpu_hist = ?s.cb_gpu_hist,
+        cb_gpu_max_ms = s.cb_gpu_max_ns / 1_000_000,
+        cb_est_over_gpu = format_args!("{:.1}", s.cb_est_ns as f64 / s.cb_gpu_ns.max(1) as f64),
         cuts = %exec::Cut::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.cuts[c as usize])).collect::<Vec<_>>().join(","),
         budget_stalls = s.budget_stalls,
         blocked_ms = %exec::Blocked::ALL.iter().map(|&c| format!("{}:{}", c.name(), s.blocked.ns[c as usize] / 1_000_000)).collect::<Vec<_>>().join(","),
@@ -521,6 +528,9 @@ pub(crate) fn split_counters() -> Option<super::metal_split::Timeline> {
         committed: [at(&s.committed, 0), at(&s.committed, 1)],
         segments: s.segments,
         cuts: s.cuts,
+        cb_gpu_hist: s.cb_gpu_hist,
+        cb_est_ns: s.cb_est_ns,
+        cb_gpu_ns: s.cb_gpu_ns,
         gpu_waits: s.gpu_fence_waits + s.gpu_tag_waits,
         cpu_held: s.cpu_held,
         fronts_held: s.fronts_held_at_present,

@@ -50,8 +50,9 @@
 //!   ([`Encoder::gather`]): every encoder in it is ordered by the queue's
 //!   `MTLFence`, and a command buffer after one whose last encoder updated
 //!   it waits for the fence. A command buffer is cut only where the CPU
-//!   must see a result (a fence signal, a value others wait for, host
-//!   work), before a GPU wait or a wait held on the CPU, or at the work
+//!   must see a result (a fence signal or value write someone waits for
+//!   now: a held FIFO front or a title thread on the CPU; host work),
+//!   before a GPU wait or a wait held on the CPU, or at the work
 //!   budgets (estimated GPU time well under the fuse, groups, ring);
 //!   [`Cut`] counts why. Several are in flight per queue, bounded by their
 //!   estimated GPU time ([`Config::in_flight_ns`]).
@@ -477,12 +478,13 @@ impl Segment {
             Work::None | Work::Host(_) => 0,
         }
     }
-    /// Whether the command buffer ends after this segment because the CPU
-    /// must see what it did: a fence signal (title threads wait for it on
-    /// the CPU, and while the queue has writes out it is given by the
-    /// completion thread) or a bottom-of-pipe write of a value others wait
-    /// for. Writes of no such value (recycling, reports) are done when the
-    /// command buffer completes, a little later: nothing waits for them.
+    /// Whether the command buffer may have to end after this segment because
+    /// the CPU must see what it did: a fence signal (title threads may wait
+    /// for it on the CPU, and while the queue has writes out it is given by
+    /// the completion thread) or a bottom-of-pipe write of a value others
+    /// may wait for; it ends only if someone waits now
+    /// ([`Encoder::must_cut`]). Writes of no such value (recycling,
+    /// reports) are done when the command buffer completes.
     /// Every encoder of a command buffer is ordered by the queue's fence, so
     /// closures and compute passes share command buffers in order (P1:
     /// about 1,200 command buffers a 3D frame did 50-100 µs of GPU work each
@@ -622,6 +624,15 @@ pub struct Stats {
     pub segments: u64,
     /// Command buffers cut, by why ([`Cut`]).
     pub cuts: [u64; 9],
+    /// Command buffers with GPU work by measured GPU time: under 1, 4, 16,
+    /// 64, 250 ms, and over 250 ms.
+    pub cb_gpu_hist: [u64; 6],
+    /// The longest measured.
+    pub cb_gpu_max_ns: u64,
+    /// Their estimates and measured GPU times, summed: how far the cost
+    /// model is off.
+    pub cb_est_ns: u64,
+    pub cb_gpu_ns: u64,
     /// Highest number in flight seen, per queue.
     pub max_in_flight: Vec<u32>,
     /// Fence waits put on the GPU.
@@ -767,14 +778,16 @@ type LedgerKey = (Option<usize>, u64, &'static str, &'static str);
 /// its kind, its last tracked writer), how its waits passed.
 type GraphKey = (Option<usize>, u64, &'static str, Writer);
 
-/// [`GraphKey`]'s counts, in [`GRAPH_NAMES`] order.
-type GraphRow = [u64; 5];
+/// [`GraphKey`]'s counts, in [`GRAPH_NAMES`] order, then the summed time
+/// its waits were held on the CPU (ns).
+type GraphRow = [u64; 7];
 
 /// Met on the CPU at the first look; put on the GPU (a tracked write or
 /// signal committed, not yet completed); held, then met by a tracked
 /// producer; held, then met by memory changing with no tracked producer;
-/// held because the tag event stood at the value but memory did not.
-const GRAPH_NAMES: [&str; 5] = ["met", "gpu", "held_tracked", "held_untracked", "stale"];
+/// held because the tag event stood at the value but memory did not;
+/// held until its tracked producer was committed, then put on the GPU.
+const GRAPH_NAMES: [&str; 6] = ["met", "gpu", "held_tracked", "held_untracked", "stale", "held_gpu"];
 
 #[derive(Default)]
 struct Ledger {
@@ -787,11 +800,13 @@ struct Ledger {
 impl Ledger {
     /// One wait into the wait graph (bounded: past 256 keys the rest sum
     /// into one overflow row).
-    fn note_graph(&mut self, mut key: GraphKey, col: usize) {
+    fn note_graph(&mut self, mut key: GraphKey, col: usize, held_ns: u64) {
         if self.graph.len() >= 256 && !self.graph.contains_key(&key) {
             key = (None, 0, "overflow", Writer::None);
         }
-        self.graph.entry(key).or_default()[col] += 1;
+        let row = self.graph.entry(key).or_default();
+        row[col] += 1;
+        row[6] += held_ns;
     }
 }
 
@@ -1097,7 +1112,8 @@ impl Inner {
     fn wait_graph(&self) -> String {
         let l = lock(&self.ledger);
         let mut rows: Vec<_> = l.graph.iter().collect();
-        rows.sort_by_key(|((src, id, kind, w), r)| (std::cmp::Reverse(r.iter().sum::<u64>()), *src, *id, *kind, w.name()));
+        // The most held time first, then the most waits.
+        rows.sort_by_key(|((src, id, kind, w), r)| (std::cmp::Reverse(r[6]), std::cmp::Reverse(r[..6].iter().sum::<u64>()), *src, *id, *kind, w.name()));
         let mut out = format!("edges={}", rows.len());
         for ((src, id, kind, writer), r) in rows.iter().take(64) {
             out.push_str(&format!(" [{} <- {} {kind}:{id:#x}", src.map_or("-".into(), |s| format!("{s:#x}")), writer.name()));
@@ -1105,6 +1121,9 @@ impl Inner {
                 if *n > 0 {
                     out.push_str(&format!(" {name}={n}"));
                 }
+            }
+            if r[6] > 0 {
+                out.push_str(&format!(" held_ms={}", r[6] / 1_000_000));
             }
             out.push(']');
         }
@@ -1211,6 +1230,14 @@ impl Inner {
             {
                 let mut st = lock(&self.stats);
                 st.gpu_ns[q] += gpu;
+                if flight.has_work {
+                    let ms = gpu / 1_000_000;
+                    let b = [1, 4, 16, 64, 250].iter().position(|&lim| ms < lim).unwrap_or(5);
+                    st.cb_gpu_hist[b] += 1;
+                    st.cb_gpu_max_ns = st.cb_gpu_max_ns.max(gpu);
+                    st.cb_est_ns += flight.cb_estimate_ns;
+                    st.cb_gpu_ns += gpu;
+                }
                 if st.intervals.len() >= 4096 {
                     st.intervals.pop_front();
                 }
@@ -2120,13 +2147,14 @@ impl Encoder {
             .collect();
         let mut ledger = lock(&self.inner.ledger);
         for (key, col) in keys {
-            ledger.note_graph(key, col);
+            ledger.note_graph(key, col, 0);
         }
     }
 
     /// The front of FIFO `i` of queue `q` is not held (any more): a hold
-    /// that was open ends in the ledger, and counts as a wait met.
-    fn note_unheld(&mut self, q: QueueId, i: usize) {
+    /// that was open ends in the ledger, and counts as a wait met (`gpu`:
+    /// it goes on as a GPU wait, its tracked producer now committed).
+    fn note_unheld(&mut self, q: QueueId, i: usize, gpu: bool) {
         let lane = &mut self.lanes[q][i];
         if !lane.held {
             return;
@@ -2139,9 +2167,9 @@ impl Encoder {
         // by a write the timeline tracks, or by the title's CPU or a shader.
         let tracked = h.key.1 == "fence" || lock(&self.inner.tags).get(&h.key.0).is_some_and(|t| t.enqueued >= h.value);
         let writer = self.inner.writer(h.key.1, h.key.0);
-        let col = if h.stale { 4 } else if tracked { 2 } else { 3 };
-        ledger.note_graph((h.source, h.key.0, h.key.1, writer), col);
+        let col = if gpu { 5 } else if h.stale { 4 } else if tracked { 2 } else { 3 };
         let ns = h.since.elapsed().as_nanos() as u64;
+        ledger.note_graph((h.source, h.key.0, h.key.1, writer), col, ns);
         let presents = self.inner.presents.load(Ordering::Relaxed).saturating_sub(h.present);
         // Bounded: past 4096 keys (fences come and go at new addresses)
         // the rest sum into one overflow row.
@@ -2419,7 +2447,7 @@ impl Encoder {
                 cause.get_or_insert(Blocked::Held);
                 continue;
             };
-            self.note_unheld(q, i);
+            self.note_unheld(q, i, !gpu_waits.is_empty());
             if !cfg.sync
                 && (in_flight >= cfg.max_in_flight
                     || (in_flight > 0 && in_flight_ns + front_estimate.min(cfg.in_flight_ns) > cfg.in_flight_ns))
@@ -2737,7 +2765,7 @@ impl Encoder {
         let mut lanes_of = vec![i];
         let mut lane = i;
         let cut = loop {
-            if segs.last().expect("one").ends_cb() {
+            if self.must_cut(segs.last().expect("one")) {
                 break Cut::Observe;
             }
             if segs.len() >= cfg.max_segments_per_cb {
@@ -2785,11 +2813,39 @@ impl Encoder {
             groups += g;
             estimate += next.estimate_ns;
             // A held front of another FIFO that can run now: its hold ends.
-            self.note_unheld(q, lane);
+            self.note_unheld(q, lane, false);
             segs.push(self.lanes[q][lane].fifo.pop_front().expect("front exists"));
             lanes_of.push(lane);
         };
         (segs, lanes_of, cut)
+    }
+
+    /// Whether the command buffer must end after `s` because someone waits
+    /// for what it does now ([`Segment::ends_cb`]): a FIFO front held at a
+    /// wait on the CPU that its signal or value write meets, or a title
+    /// thread waiting on the CPU for its fence ([`Hooks::cpu_fence_waits`]).
+    /// Otherwise its signals and writes are given when the command buffer
+    /// completes, a budget's worth of GPU time later at most; a wait that
+    /// comes after its commit becomes a GPU wait.
+    fn must_cut(&self, s: &Segment) -> bool {
+        if !s.ends_cb() {
+            return false;
+        }
+        let meets = |w: &Wait| match w {
+            Wait::Fence { fence, value } => s.signals.iter().any(|&(f, v)| f == *fence && v >= *value),
+            Wait::Tag { tag, value, ge, .. } => {
+                s.writes.iter().any(|wr| wr.tag.is_some_and(|(t, v)| t == *tag && (!*ge || v >= *value)))
+            }
+        };
+        let held = self.lanes.iter().flatten().filter(|l| l.held).filter_map(|l| l.fifo.front());
+        if held.flat_map(|f| f.waits.iter()).any(meets) {
+            return true;
+        }
+        if s.signals.is_empty() {
+            return false;
+        }
+        let cpu = (self.inner.hooks.cpu_fence_waits)();
+        s.signals.iter().any(|&(f, v)| cpu.iter().any(|&(cf, cv)| cf == f && v >= cv))
     }
 
     /// Signals and tag writes of a command buffer just committed may now be

@@ -1023,8 +1023,8 @@ fn in_flight_budget_blocks_the_encoder_only() {
     let t = g.timeline(Config { max_in_flight: 2, ..cfg(false) });
     let start = Instant::now();
     for i in 0..10u32 {
-        // A value write each: a command buffer each.
-        t.submit(0, vec![Segment::new("spin", Work::Compute(vec![g.spin_item(&spin, 0, i)])).write(Some((0x7d1, u64::from(i) + 1)), || {})]).unwrap();
+        // Over the command buffer budget each: a command buffer each.
+        t.submit(0, vec![Segment::new("spin", Work::Compute(vec![g.spin_item(&spin, 0, i)])).write(None, || {}).estimate(30_000_000)]).unwrap();
     }
     let submitted = start.elapsed();
     assert!(t.drain(SECOND).unwrap(), "everything ran");
@@ -1161,8 +1161,8 @@ fn fault_fuse_stops_after_one() {
     let t = Timeline::new(g.device.clone(), Config { fuse_ns: 1, max_in_flight: 1, ..cfg(false) }, hooks).unwrap();
     let log: Log = Default::default();
     t.submit(0, vec![
-        // A value write: the command buffer ends after it.
-        Segment::new("one", Work::Compute(vec![g.add(1, 0, 1)])).write(Some((0x7d0, 1)), logger(&log, 0, 1)),
+        // Over the command buffer budget: alone.
+        Segment::new("one", Work::Compute(vec![g.add(1, 0, 1)])).write(None, logger(&log, 0, 1)).estimate(30_000_000),
         Segment::new("two", Work::Compute(vec![g.add(2, 0, 1)])).write(None, logger(&log, 0, 2)),
     ])
     .unwrap();
@@ -1701,12 +1701,16 @@ fn small_command_buffer_beside_a_full_gpu() {
     let spin = g.spin(1_000_000);
     let q0 = g.device.new_queue(4).unwrap();
     let q1 = g.device.new_queue(4).unwrap();
+    // The spin kernel writes one word per thread from `dst` on: a buffer of
+    // its own big enough for 65,535 groups (`Gpu::buf` holds 4,096 words:
+    // the writes past it faulted the GPU).
+    let (spin_buf, _) = g.device.shared_buffer_untracked_mapped(&vec![0u8; (65_536 * SPIN_THREADS as usize + 512) * 4]).unwrap();
     let big = |groups: u64| {
         let cb = q0.command_buffer().unwrap();
         let a = args(256, 3, MUL);
         cb.compute(&[
             crate::Compute::Pipeline { pipeline: &spin.pso, threads_per_group: [SPIN_THREADS, 1, 1] },
-            crate::Compute::Buffer { buffer: &g.buf, offset: 0, index: 0 },
+            crate::Compute::Buffer { buffer: &spin_buf, offset: 0, index: 0 },
             crate::Compute::Bytes { bytes: &a, index: 1 },
             // All groups write the same 32 words (the value does not matter).
             crate::Compute::Dispatch { groups: [groups, 1, 1] },
@@ -2695,7 +2699,7 @@ fn a_value_lowered_by_an_untracked_write_is_held_on_the_cpu() {
     let ledger = t.ledger();
     assert!(ledger.contains("stale=1") && ledger.contains("open=0"), "{ledger}");
     let graph = t.wait_graph();
-    assert!(graph.contains("[0xa <- q1:0xb memory:0x7b0 stale=1]"), "{graph}");
+    assert!(graph.contains("[0xa <- q1:0xb memory:0x7b0 stale=1 held_ms="), "{graph}");
     assert!(t.stopped().is_none());
 }
 
@@ -2734,8 +2738,8 @@ fn wait_graph_names_writers() {
     // The reader went to the GPU, found it met, or (looked at before the
     // producer was committed) was held until the tracked write came: the
     // writer is named either way.
-    assert!(["gpu=1]", "met=1]", "held_tracked=1]"].iter().any(|how| graph.contains(&format!("[0xa <- q1:0xb memory:0x7b1 {how}"))), "{graph}");
-    assert!(graph.contains("[0xa <- cpu fence:0xf0 held_tracked=1]"), "{graph}");
+    assert!(["gpu=1]", "met=1]", "held_tracked=1 ", "held_gpu=1 "].iter().any(|how| graph.contains(&format!("[0xa <- q1:0xb memory:0x7b1 {how}"))), "{graph}");
+    assert!(graph.contains("[0xa <- cpu fence:0xf0 held_tracked=1 held_ms="), "{graph}");
 }
 
 /// Batching: a wait whose value comes from a tracked bottom-of-pipe write
@@ -2820,7 +2824,7 @@ fn a_cpu_written_value_still_holds_on_the_cpu() {
     let s = t.stats();
     assert_eq!((s.gpu_tag_waits, s.cpu_held, s.stale_label_holds), (0, 1, 0), "{s:?}");
     let graph = t.wait_graph();
-    assert!(graph.contains("[0xa <- - memory:0x7c1 held_untracked=1]"), "{graph}");
+    assert!(graph.contains("[0xa <- - memory:0x7c1 held_untracked=1 held_ms="), "{graph}");
 }
 
 /// Batching keeps the order of bottom-of-pipe writes and never moves work
@@ -2948,4 +2952,46 @@ fn fuse_trips_on_a_slow_batched_command_buffer() {
     assert!(r.is_err() && reason.contains("over the fuse"), "{r:?} {reason}");
     let s = t.stats();
     assert_eq!((s.committed[0], s.segments), (1, 8), "{s:?}");
+}
+
+/// A signal or value write ends its command buffer only when someone waits
+/// for it now: alone, a signal and a value write share one command buffer
+/// with what follows; with a front held at a wait for the value on the
+/// other queue, the command buffer ends right after the write (and the
+/// reader runs after it, in order).
+#[test]
+#[ignore = "requires Metal"]
+fn signals_and_writes_cut_only_for_a_waiter() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    g.set(700, 1);
+    let t = g.timeline(cfg(false));
+    let memory = Arc::new(AtomicU64::new(0));
+    let chain = |base: u32, memory: &Arc<AtomicU64>| {
+        let mw = memory.clone();
+        vec![
+            Segment::new("signals", Work::Compute(vec![g.add(base + 1, base, 1)])).signal(F0, 1),
+            Segment::new("writes", Work::Compute(vec![g.add(base + 2, base + 1, 1)])).write(Some((0x7e0, 5)), move || mw.store(5, Ordering::Release)),
+            Segment::new("after", Work::Compute(vec![g.add(base + 3, base + 2, 1)])),
+        ]
+    };
+    t.submit(0, chain(700, &memory)).unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    assert_eq!(g.get(703), 4);
+    let s = t.stats();
+    assert_eq!((s.committed[0], s.segments), (1, 3), "nobody waited: one command buffer: {s:?}");
+    // A reader on the other queue held at the value first.
+    let t = g.timeline(cfg(false));
+    let memory = Arc::new(AtomicU64::new(0));
+    g.set(710, 1);
+    let m = memory.clone();
+    t.submit(1, vec![Segment::new("reader", Work::Compute(vec![g.add(720, 712, 0)])).wait_tag(0x7e0, 5, true, Arc::new(move || m.load(Ordering::Acquire) >= 5))]).unwrap();
+    let d = t.drain_frame(SECOND).unwrap();
+    assert!(!d.done, "{d:?}");
+    t.submit(0, chain(710, &memory)).unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    assert_eq!((g.get(713), g.get(720)), (4, 3), "the reader saw the writer's result");
+    let s = t.stats();
+    assert_eq!(s.committed[0], 2, "cut after the write the reader waits for: {s:?}");
+    assert!(s.cuts[Cut::Observe as usize] >= 1, "{s:?}");
 }

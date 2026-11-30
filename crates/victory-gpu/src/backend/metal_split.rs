@@ -326,6 +326,11 @@ pub(crate) struct Timeline {
     pub(crate) cuts: [u64; 9],
     /// Waits put on the GPU (fence and memory).
     pub(crate) gpu_waits: u64,
+    /// Command buffers by measured GPU time (under 1, 4, 16, 64, 250 ms,
+    /// over), and their estimates and measured times summed.
+    pub(crate) cb_gpu_hist: [u64; 6],
+    pub(crate) cb_est_ns: u64,
+    pub(crate) cb_gpu_ns: u64,
     /// Segments held at a wait on the CPU (S3a: per frame in the line).
     pub(crate) cpu_held: u64,
     /// FIFO fronts held at waits at presents.
@@ -352,6 +357,9 @@ impl Timeline {
             segments: d(self.segments, before.segments),
             cuts: std::array::from_fn(|i| d(self.cuts[i], before.cuts[i])),
             gpu_waits: d(self.gpu_waits, before.gpu_waits),
+            cb_gpu_hist: std::array::from_fn(|i| d(self.cb_gpu_hist[i], before.cb_gpu_hist[i])),
+            cb_est_ns: d(self.cb_est_ns, before.cb_est_ns),
+            cb_gpu_ns: d(self.cb_gpu_ns, before.cb_gpu_ns),
             cpu_held: d(self.cpu_held, before.cpu_held),
             fronts_held: d(self.fronts_held, before.fronts_held),
             carried_over: d(self.carried_over, before.carried_over),
@@ -375,6 +383,11 @@ impl Timeline {
             self.cuts[i] += o.cuts[i];
         }
         self.gpu_waits += o.gpu_waits;
+        for (a, b) in self.cb_gpu_hist.iter_mut().zip(o.cb_gpu_hist) {
+            *a += b;
+        }
+        self.cb_est_ns += o.cb_est_ns;
+        self.cb_gpu_ns += o.cb_gpu_ns;
         self.cpu_held += o.cpu_held;
         self.fronts_held += o.fronts_held;
         self.carried_over += o.carried_over;
@@ -515,6 +528,13 @@ impl Frame {
         for (c, name) in CUTS.iter().enumerate() {
             let _ = write!(s, " cut_{name}={}", tl.cuts[c]);
         }
+        let h = &tl.cb_gpu_hist;
+        let _ = write!(
+            s,
+            " cb_gpu_lt1ms={} cb_gpu_lt4ms={} cb_gpu_lt16ms={} cb_gpu_lt64ms={} cb_gpu_lt250ms={} cb_gpu_ge250ms={} cb_est_over_gpu={:.2}",
+            h[0], h[1], h[2], h[3], h[4], h[5],
+            tl.cb_est_ns as f64 / tl.cb_gpu_ns.max(1) as f64
+        );
         let r = &self.t.res;
         let _ = write!(
             s,
@@ -796,6 +816,7 @@ mod tests {
             "cbs_per_frame=0.0 segs_per_cb=0.00 gpu_waits=0 ",
             "cut_observe=0 ",
             "cut_drained=0 ",
+            "cb_gpu_ge250ms=0 cb_est_over_gpu=0.00",
             "res_n=0",
         ] {
             assert!(line.contains(want), "{want} not in {line}");

@@ -1024,7 +1024,11 @@ impl MetalBackend {
             if timed {
                 LAST_S.store(now_s, std::sync::atomic::Ordering::Relaxed);
             }
-            if timed || st.spans >= (last * 2).max(64) || st.spans >= last + 2048 || (st.capped > 0 && last != u64::MAX && st.spans == last) {
+            // Saturating: `last` is u64::MAX once a capped count was logged,
+            // and `last + 2048` wrapped to 2047 there: the line went out at
+            // every encode (37,000 lines in run m26, ~600 a second, each
+            // walking the mirrors on the encoder thread).
+            if timed || st.spans >= last.saturating_mul(2).max(64) || st.spans >= last.saturating_add(2048) || (st.capped > 0 && last != u64::MAX && st.spans == last) {
                 LOGGED.store(if st.capped > 0 && st.spans == last { u64::MAX } else { st.spans }, std::sync::atomic::Ordering::Relaxed);
                 let stale_uses = victory_metal::chunks::STALE_USES.load(std::sync::atomic::Ordering::Relaxed);
                 let mirrors = super::metal_mirrors::summary(&self.chunks());

@@ -1311,3 +1311,55 @@ pub(crate) fn log(frames: f64) {
         );
     }
 }
+
+/// List-call time by call site (the title list method that recorded):
+/// (file, line) -> (ns, calls), gathered per thread and added to the
+/// totals every few ms, logged every 64 presents ([`record_sites`]).
+type Site = (&'static str, u32);
+static SITE_TOTALS: Mutex<Vec<(Site, u64, u64)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// This thread's site times not yet in `SITE_TOTALS`, and their sum.
+    static SITES: std::cell::RefCell<(u64, Vec<(Site, u64, u64)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+fn add_site(into: &mut Vec<(Site, u64, u64)>, site: Site, ns: u64, calls: u64) {
+    match into.iter_mut().find(|e| e.0 == site) {
+        Some(e) => {
+            e.1 += ns;
+            e.2 += calls;
+        }
+        None => into.push((site, ns, calls)),
+    }
+}
+
+/// One list call at `site` took `ns`.
+pub(crate) fn recorded_at(site: &'static std::panic::Location<'static>, ns: u64) {
+    let site = (site.file(), site.line());
+    SITES.with_borrow_mut(|(unsent, mine)| {
+        add_site(mine, site, ns, 1);
+        *unsent += ns;
+        if *unsent < 4_000_000 {
+            return;
+        }
+        *unsent = 0;
+        let mut all = SITE_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+        for (s, n, c) in mine.drain(..) {
+            add_site(&mut all, s, n, c);
+        }
+    });
+}
+
+/// The list-call sites with the most time since the last call (at most
+/// 12: file:line=ms/calls), and the total ms; the totals start over.
+pub(crate) fn record_sites() -> String {
+    let mut all = std::mem::take(&mut *SITE_TOTALS.lock().unwrap_or_else(|e| e.into_inner()));
+    all.sort_by_key(|e| std::cmp::Reverse(e.1));
+    let total: u64 = all.iter().map(|e| e.1).sum();
+    let mut out = format!("total_ms={}", total / 1_000_000);
+    for ((file, line), ns, calls) in all.iter().take(12) {
+        let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        out.push_str(&format!(" {file}:{line}={}ms/{calls}", ns / 1_000_000));
+    }
+    out
+}

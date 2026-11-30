@@ -221,15 +221,6 @@ impl Guard {
     }
 }
 
-/// The packing guard's budget for a command buffer that holds `ops`, when
-/// one of them is a learned (packed) indirect operation ([`cost`]); 0
-/// otherwise. The timeline keeps it for the whole command buffer it batches
-/// them into (`exec::Segment::cap_ns`).
-pub(super) fn pack_cap(ops: &[Arc<MetalOp>]) -> u64 {
-    let g = guard();
-    if g.on && ops.iter().any(|op| cost(op).1) { g.pack_ns } else { 0 }
-}
-
 /// Command buffers of the old path whose encoders were ordered by a fence
 /// (all of them: Metal does not order a command buffer's encoders over
 /// untracked memory unless both are compute passes; PACK-C measurements:
@@ -342,6 +333,92 @@ fn estimate(op: &MetalOp) -> Option<u64> {
     Some(cost(op).0)
 }
 
+/// The smallest timeline estimate of an operation with a known cost: a
+/// command buffer of a few short operations costs tens of us, not 100 us
+/// each (m26: 3D command buffers ran 0.7 ms on average against estimates
+/// of about 25 ms; `cut_time` made 300-420 command buffers a frame).
+const TIMELINE_FLOOR_NS: u64 = 20_000;
+
+/// Per direct-draw pipeline (its `cost_ns` cell's address): the longest
+/// GPU time per operation of a command buffer that held only direct draws
+/// (each of its pipelines is charged the average). Caps the per-input
+/// estimate, which a short draw of the pipeline (a full-screen triangle)
+/// makes huge for its long draws.
+static DRAW_OP_NS: std::sync::Mutex<Option<HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+fn draw_op_ns(cell: &AtomicU64) -> Option<u64> {
+    DRAW_OP_NS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(std::ptr::from_ref(cell) as usize)).copied()
+}
+
+fn learn_draw_ops(ops: &[Arc<MetalOp>], ns: u64) {
+    if ops.is_empty() || !ops.iter().all(|op| matches!(&**op, MetalOp::Draw(d) if !matches!(d.kind, DrawKind::Indirect { .. }))) {
+        return;
+    }
+    let per_op = ns / ops.len() as u64;
+    let mut map = DRAW_OP_NS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    for op in ops {
+        if let Some((cell, _)) = profile(op) {
+            let e = map.entry(std::ptr::from_ref(cell) as usize).or_default();
+            *e = (*e).max(per_op);
+        }
+    }
+}
+
+/// An operation's estimate for the execution timeline's batching
+/// (`exec::Segment::estimate_ns`), and whether it is a learned indirect
+/// operation (the packing guard's budget then holds for its whole command
+/// buffer). Chunks and render passes are still cut by [`cost`]: this only
+/// says how many segments share a command buffer.
+/// * Indirect operations, draws included: the packing guard's estimate from
+///   their solo times (alone until seen twice; heavy ones alone).
+/// * Clears, copies, resolves, readbacks: twice the longest solo time.
+/// * Direct operations: per-input cost times inputs; direct draws at most
+///   four times their pipeline's longest time per draw.
+/// * At least [`TIMELINE_FLOOR_NS`]; unknown costs take the whole window
+///   (alone).
+pub(super) fn timeline_cost(op: &MetalOp) -> (u64, bool) {
+    if learn_mode() == Learn::Off {
+        return cost(op);
+    }
+    if let Some(key) = solo_key(op) {
+        if indirect(op) {
+            let ns = solo_estimate_with(key, true, guard());
+            return (ns, ns < WINDOW_NS);
+        }
+        return solo_of(key)
+            .filter(|s| s.max_ns != 0 && !s.heavy)
+            .map_or((WINDOW_NS, false), |s| (s.max_ns.saturating_mul(2).max(TIMELINE_FLOOR_NS), false));
+    }
+    let Some((cell, units)) = profile(op) else { return (WINDOW_NS, false) };
+    let measured = cell.load(Ordering::Relaxed);
+    if measured == 0 {
+        return (WINDOW_NS, false);
+    }
+    let mut ns = units.saturating_mul(measured).max(TIMELINE_FLOOR_NS);
+    if matches!(op, MetalOp::Draw(_))
+        && let Some(per_op) = draw_op_ns(cell)
+    {
+        ns = ns.min(per_op.saturating_mul(4).max(TIMELINE_FLOOR_NS));
+    }
+    (ns, false)
+}
+
+/// [`timeline_cost`] of `ops`, summed, and the command buffer cap their
+/// segment carries (the guard's packed budget if one is a learned indirect
+/// operation, else 0).
+pub(super) fn timeline_estimate(ops: &[Arc<MetalOp>]) -> (u64, u64) {
+    if ops.is_empty() {
+        return (WINDOW_NS, 0);
+    }
+    let g = guard();
+    let (ns, packed) = ops.iter().fold((0u64, false), |(n, p), op| {
+        let (c, q) = timeline_cost(op);
+        (n.saturating_add(c), p || q)
+    });
+    (ns, if packed && g.on { g.pack_ns } else { 0 })
+}
+
 pub(super) fn reservation(ops: &[Arc<MetalOp>]) -> u64 {
     // `VICTORY_METAL_COUNT_WATCH` (diagnostic, off): loop bounds read as the command buffer is planned.
     super::count_watch::note_encode(ops);
@@ -381,6 +458,7 @@ pub(super) fn observe(ops: &[Arc<MetalOp>], seen: victory_metal::exec::Observed)
         return;
     }
     super::pass_merge::observe(ops, ns);
+    learn_draw_ops(ops, ns);
     if ns >= LOG_NS {
         static LINES: AtomicU64 = AtomicU64::new(0);
         if LINES.fetch_add(1, Ordering::Relaxed) < 100 {
@@ -445,7 +523,7 @@ fn observe_shared(ops: &[Arc<MetalOp>], ns: u64, estimate_ns: u64) {
         }
     }
     let g = guard();
-    if g.on && ops.iter().any(|op| cost(op).1) && g.overran(estimate_ns, ns) {
+    if g.on && ops.iter().any(|op| timeline_cost(op).1) && g.overran(estimate_ns, ns) {
         let mut newly = 0;
         for op in ops.iter().filter(|op| indirect(op)) {
             if let Some(key) = solo_key(op) {
