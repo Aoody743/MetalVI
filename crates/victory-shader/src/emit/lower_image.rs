@@ -329,8 +329,10 @@ impl<'a> Lower<'a> {
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
             let h = self.handle(site, src, false, props)?;
+            // Level 0, not an undefined one, for a writable image: see
+            // `descriptor_words`.
             let mip = if uav {
-                self.s.m.undef(self.s.t.i32)
+                self.s.m.i32(0)
             } else {
                 addr_val(self, 0)?
             };
