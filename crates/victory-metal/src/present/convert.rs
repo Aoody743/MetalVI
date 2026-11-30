@@ -1,4 +1,5 @@
 use super::{Drawable, MetalLayer};
+use crate::fx::{SpatialPresent, SpatialSize};
 use crate::render::{ColorAttachment, ColorDesc, Render, RenderPipeline, RenderPipelineDesc};
 use crate::texture::Texture;
 use crate::{CommandBuffer, Device, Error, Object, Pool, Result, sys};
@@ -25,6 +26,11 @@ impl Default for PresentOptions {
 
 /// Converts SDR or scRGB source textures into an SDR sRGB drawable.
 pub struct PresentConverter {
+    planes: PlaneRenderer,
+    spatial: Option<SpatialPresent>,
+}
+
+struct PlaneRenderer {
     device: Device,
     library: Object,
     /// By drawable format (BGRA8Unorm, its sRGB twin): the opaque draw, then
@@ -34,10 +40,14 @@ pub struct PresentConverter {
 
 impl PresentConverter {
     pub fn new(device: &Device) -> Result<Self> {
+        let enable_spatial = std::env::var_os("VICTORY_METALFX_SPATIAL").is_some_and(|v| v == "1");
         Ok(Self {
-            device: device.clone(),
-            library: device.library_msl(include_str!("convert.metal"))?,
-            pipelines: [None, None, None, None],
+            planes: PlaneRenderer {
+                device: device.clone(),
+                library: device.library_msl(include_str!("convert.metal"))?,
+                pipelines: [None, None, None, None],
+            },
+            spatial: enable_spatial.then(SpatialPresent::default),
         })
     }
 
@@ -85,7 +95,27 @@ impl PresentConverter {
         dst: &Texture,
         options: PresentOptions,
     ) -> Result<()> {
-        self.encode(cb, src, source_dxgi, dst, options, false)
+        if let Some(spatial) = &mut self.spatial
+            && let Some(size) =
+                SpatialSize::fit([src.width(), src.height()], [dst.width(), dst.height()])
+            && let Some(scaler) = spatial.scaler(&self.planes.device, size)
+        {
+            // MetalFX's perceptual mode expects encoded SDR; convert at scene
+            // resolution, then aspect-fit the scaled scene before any UI draw.
+            self.planes
+                .encode(cb, src, source_dxgi, &scaler.input, options, false)?;
+            scaler.encode(cb);
+            return self.planes.encode(
+                cb,
+                &scaler.output,
+                87, // DXGI_FORMAT_B8G8R8A8_UNORM
+                dst,
+                PresentOptions::default(),
+                false,
+            );
+        }
+        self.planes
+            .encode(cb, src, source_dxgi, dst, options, false)
     }
 
     /// Encodes an overlay plane over what `dst` holds (after [`Self::draw`]
@@ -100,9 +130,11 @@ impl PresentConverter {
         dst: &Texture,
         options: PresentOptions,
     ) -> Result<()> {
-        self.encode(cb, src, source_dxgi, dst, options, true)
+        self.planes.encode(cb, src, source_dxgi, dst, options, true)
     }
+}
 
+impl PlaneRenderer {
     fn encode(
         &mut self,
         cb: &CommandBuffer,

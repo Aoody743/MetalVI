@@ -22,6 +22,7 @@ pub mod msc;
 pub mod native;
 pub mod events;
 pub mod exec;
+mod fx;
 pub mod indirect;
 pub mod ir;
 pub mod sampler;

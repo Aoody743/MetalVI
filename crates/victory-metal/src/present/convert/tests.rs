@@ -293,3 +293,127 @@ fn wine_overlay_plane_blends_over_the_scene() {
     }
     println!("overlay plane: 64 pixels match");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires native victorymetal, MetalFX, and VICTORY_METALFX_SPATIAL=1"]
+fn native_metalfx_720p_to_1440p_preserves_overlay_and_bars() {
+    use crate::texture::TextureDescriptor;
+
+    let _pool = Pool::new();
+    let device = Device::first().unwrap();
+    let queue = device.new_queue(4).unwrap();
+    let mut converter = PresentConverter::new(&device).unwrap();
+    let upload = |width: u32, height: u32, row: Vec<u8>| {
+        let texture = device
+            .new_texture(&TextureDescriptor {
+                width,
+                height,
+                pixel_format: Format::WMTPixelFormatRGBA8Unorm,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(row.len(), (width * 4) as usize);
+        let mut bytes = row.repeat(height as usize);
+        // SAFETY: the shared texture isn't in use and bytes spans the upload region.
+        unsafe {
+            sys::MTLTexture_replaceRegion(
+                texture.handle(),
+                sys::WMTOrigin { x: 0, y: 0, z: 0 },
+                sys::WMTSize {
+                    width: width.into(),
+                    height: height.into(),
+                    depth: 1,
+                },
+                0,
+                0,
+                sys::WMTMemoryPointer {
+                    ptr: bytes.as_mut_ptr().cast(),
+                },
+                u64::from(width) * 4,
+                0,
+            );
+        }
+        texture
+    };
+    let scene = upload(1280, 720, [128, 0, 0, 255].repeat(1280));
+    let ui = upload(
+        2560,
+        1440,
+        [[0, 0, 0, 0].repeat(1280), [0, 64, 0, 128].repeat(1280)].concat(),
+    );
+    let target = device
+        .new_texture(&TextureDescriptor {
+            width: 2560,
+            height: 1600,
+            pixel_format: Format::WMTPixelFormatBGRA8Unorm,
+            usage: sys::WMTTextureUsage::WMTTextureUsageRenderTarget,
+            ..Default::default()
+        })
+        .unwrap();
+    let cb = queue.command_buffer().unwrap();
+    converter
+        .draw(
+            &cb,
+            &scene,
+            28,
+            &target,
+            PresentOptions {
+                unorm_is_linear: true,
+                ..PresentOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        converter
+            .spatial
+            .as_ref()
+            .and_then(SpatialPresent::active_size),
+        Some(SpatialSize {
+            input: [1280, 720],
+            output: [2560, 1440],
+        }),
+        "must actually use MetalFX rather than the ordinary present pass"
+    );
+    converter
+        .overlay(&cb, &ui, 28, &target, PresentOptions::default())
+        .unwrap();
+    cb.commit();
+    cb.wait().unwrap();
+
+    let encoded_red = transfer(128.0 / 255.0);
+    let blended_red = ((u16::from(encoded_red) * 127 + 127) / 255) as u8;
+    for (x, y, want) in [
+        (640, 800, [0, 0, encoded_red, 255]),
+        (1920, 800, [0, 64, blended_red, 255]),
+        (1920, 40, [0, 0, 0, 255]),
+        (1920, 1560, [0, 0, 0, 255]),
+    ] {
+        let mut raw = [0u8; 4];
+        // SAFETY: the GPU is done and raw holds one BGRA8 pixel of the shared target.
+        unsafe {
+            sys::MTLTexture_getBytes(
+                target.handle(),
+                sys::WMTOrigin { x, y, z: 0 },
+                sys::WMTSize { width: 1, height: 1, depth: 1 },
+                0,
+                0,
+                sys::WMTMemoryPointer {
+                    ptr: raw.as_mut_ptr().cast(),
+                },
+                4,
+                0,
+            );
+        }
+        let tolerance = if y == 800 { 3 } else { 0 };
+        assert_eq!(raw[3], 255);
+        assert!(
+            raw[..3]
+                .iter()
+                .zip(want)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= tolerance),
+            "({x}, {y}): got {raw:?}, want {want:?}",
+        );
+    }
+    println!("MetalFX 1280x720 -> 2560x1440: scene transfer, UI blend, and both bars verified");
+}

@@ -1686,6 +1686,7 @@ _MTLDevice_newSpatialScaler(void *obj) {
   desc.inputHeight = info->input_height;
   desc.outputWidth = info->output_width;
   desc.outputHeight = info->output_height;
+  desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
   params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:(id<MTLDevice>)params->device];
   [desc release];
   return STATUS_SUCCESS;
@@ -1723,6 +1724,8 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
   id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)params->scaler;
   scaler.colorTexture = (id<MTLTexture>)params->color;
   scaler.outputTexture = (id<MTLTexture>)params->output;
+  scaler.inputContentWidth = scaler.inputWidth;
+  scaler.inputContentHeight = scaler.inputHeight;
   scaler.fence = (id<MTLFence>)params->fence;
   [scaler encodeToCommandBuffer:cmdbuf];
   return STATUS_SUCCESS;
