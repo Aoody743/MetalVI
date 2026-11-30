@@ -2338,7 +2338,8 @@ fn twin_uav(
             }
             _ => {}
         }
-        if plane != 1 && !matches!(desc.Format.0, 22 | 47) {
+        // G8 stencil views: 22, 47 and the console's 120 (X16_TYPELESS_G8_UINT).
+        if plane != 1 && !matches!(desc.Format.0, 22 | 47 | 120) {
             return None;
         }
         desc.Format.0 = 62;

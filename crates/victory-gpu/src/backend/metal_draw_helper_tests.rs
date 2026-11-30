@@ -544,4 +544,29 @@ fn depth_and_stencil_views_read_their_planes() {
     assert_eq!(f32::from_bits(read(&depth, srv(21, 0))[0]), 0.25, "view 21 reads depth");
     assert_eq!(read(&stencil, srv(22, 1)), [43, 43], "view 22 (plane 1) reads stencil in red and green");
     assert_eq!(read(&stencil, srv(22, 0))[1], 43, "view 22 reads stencil whatever the plane says");
+
+    // The console's D16_UNORM_S8_UINT (118, made Depth32Float_Stencil8 here):
+    // 119 (R16_UNORM_X8_TYPELESS) reads depth, 120 (X16_TYPELESS_G8_UINT)
+    // stencil in green, as the title's opaque GI tiling reads it.
+    let mut t118 = t;
+    t118.desc.format = 118;
+    let t = &t118;
+    let read = |pipeline: &victory_metal::ComputePipeline, words: [u32; 10]| -> [u32; 2] {
+        let (view, _) = make_texture_entry(t, Some(&words), false).expect("a view");
+        let view = Texture::from_object(view);
+        let (out, mapped) = device.shared_buffer_mapped(&[0u8; 8]).unwrap();
+        let cb = queue.command_buffer().unwrap();
+        cb.compute(&[
+            Compute::Pipeline { pipeline, threads_per_group: [1, 1, 1] },
+            Compute::Texture { texture: &view, index: 0 },
+            Compute::Buffer { buffer: &out, offset: 0, index: 0 },
+            Compute::Dispatch { groups: [1, 1, 1] },
+        ]).unwrap();
+        cb.commit();
+        cb.wait().unwrap();
+        // SAFETY: 8 bytes the GPU wrote and is done with.
+        unsafe { [mapped.cast::<u32>().read(), mapped.cast::<u32>().add(1).read()] }
+    };
+    assert_eq!(f32::from_bits(read(&depth, srv(119, 0))[0]), 0.25, "view 119 reads depth");
+    assert_eq!(read(&stencil, srv(120, 0))[1], 43, "view 120 reads stencil in green");
 }
