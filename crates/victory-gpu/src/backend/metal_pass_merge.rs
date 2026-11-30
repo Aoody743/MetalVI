@@ -43,14 +43,16 @@
 //!   fuse; the clamp, the loop budget and the fuse do not change.
 //!
 //! Merging only extends a command buffer past the estimate cut; nothing that
-//! shared a command buffer before is cut apart, and with the switch off
-//! nothing changes.
+//! shared a command buffer before is cut apart. The barrier and depth-read
+//! rules ([`PassState`]) also end render passes inside any command buffer
+//! (`run_batch`), merged run or not: before 2026-11-30 they held only for
+//! runs merged past the cut.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::MetalOp;
-use crate::backend::metal_draw::{DrawKind, MetalClear, Targets};
+use crate::backend::metal_draw::{DrawKind, MetalClear, MetalDraw, Targets};
 
 /// Draws per merged run by default (`VICTORY_METAL_PASS_MERGE_DRAWS`, 2..=1024).
 pub(crate) const DEFAULT_DRAWS: usize = 64;
@@ -185,35 +187,91 @@ pub(crate) fn group_capped(ops: &[Arc<MetalOp>], cap: usize) -> Group {
             _ => return Group::NONE,
         }
     }
-    let mut draws = 0;
-    let (mut depth_written, mut stencil_written) = (false, false);
+    let mut pass = PassState::default();
     let mut stop = Stop::Other;
     for o in &ops[clears..] {
         let MetalOp::Draw(d) = &**o else { break };
         if !d.targets.same(t) {
             break;
         }
-        if draws >= cap {
+        if pass.draws >= cap {
             stop = Stop::Cap;
             break;
         }
-        if draws > 0 && d.after_barrier {
-            stop = Stop::Barrier;
+        if let Some(s) = pass.stop(d) {
+            stop = s;
             break;
         }
-        if t.depth.is_some() && ((depth_written && !d.pso.depth_write) || (stencil_written && !d.pso.stencil_write)) {
-            stop = Stop::DepthRead;
-            break;
-        }
-        depth_written |= d.pso.depth_write;
-        stencil_written |= d.pso.stencil_write && t.stencil;
-        draws += 1;
+        pass.add(d);
     }
-    let len = clears + draws;
+    let len = clears + pass.draws;
     if len < 2 {
         return Group::NONE;
     }
     Group { len, clears, stop }
+}
+
+/// What the draws of one render pass have done so far, for whether the
+/// next draw to the same targets may join that pass. The rule of
+/// [`group_capped`], and of `run_batch`'s encoding of every render pass:
+/// before, `run_batch` put every same-target draw of a command buffer into
+/// one pass and checked only runs merged past the estimate cut, so a draw
+/// that samples the depth (or stencil) an earlier draw of its pass wrote
+/// read what the attachment held before the pass (Metal stores an
+/// attachment, and gives its depth companion and stencil twin what was
+/// written, only after the pass), and a draw recorded after a title barrier
+/// was not ordered after the earlier draws' shader writes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PassState {
+    pub(crate) draws: usize,
+    depth_written: bool,
+    stencil_written: bool,
+}
+
+impl PassState {
+    /// Why draw `d` (to the pass's targets) may not join the pass, if so:
+    /// it was recorded after a title barrier, a console pipeline sync or a
+    /// memory wait ([`Stop::Barrier`]; not the pass's first draw), or it
+    /// does not write the depth (stencil) an earlier draw of the pass
+    /// wrote, so it may sample it ([`Stop::DepthRead`]).
+    pub(crate) fn stop(&self, d: &MetalDraw) -> Option<Stop> {
+        if self.draws > 0 && d.after_barrier {
+            return Some(Stop::Barrier);
+        }
+        if d.targets.depth.is_some() && ((self.depth_written && !d.pso.depth_write) || (self.stencil_written && !d.pso.stencil_write)) {
+            return Some(Stop::DepthRead);
+        }
+        None
+    }
+
+    /// Draw `d` joins the pass.
+    pub(crate) fn add(&mut self, d: &MetalDraw) {
+        self.depth_written |= d.pso.depth_write;
+        self.stencil_written |= d.pso.stencil_write && d.targets.stencil;
+        self.draws += 1;
+    }
+}
+
+/// Render passes `run_batch` ended inside a command buffer by
+/// [`PassState::stop`]: at a draw after a barrier, at a draw that may read
+/// the depth or stencil written before it.
+pub(crate) static SPLITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `run_batch` ended a render pass for `stop` (logged at powers of two).
+pub(crate) fn note_split(stop: Stop) {
+    let k = match stop {
+        Stop::Barrier => 0,
+        Stop::DepthRead => 1,
+        Stop::Other | Stop::Cap => return,
+    };
+    let n = SPLITS[k].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            at_barrier = SPLITS[0].load(Ordering::Relaxed),
+            at_depth_read = SPLITS[1].load(Ordering::Relaxed),
+            "Metal: render passes ended inside a command buffer (a draw after a barrier, a draw that may read the depth or stencil its pass wrote)"
+        );
+    }
 }
 
 /// [`group_capped`] at the current [`cap`].
