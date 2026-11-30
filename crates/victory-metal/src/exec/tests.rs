@@ -2668,3 +2668,89 @@ fn settle_returns_once_committed_and_marks_order_a_later_command_buffer() {
     assert!(after.wait_until_signaled(1, 2000), "the present never ran");
     assert!(t.drain(SECOND).unwrap());
 }
+
+/// A memory value a tracked write brought to 5 (the tag event stands at 5),
+/// then lowered by a write the timeline does not see (the title's CPU, a
+/// shader). A `>=5` wait must stay held on the CPU, not go to the GPU on the
+/// event already at 5 (it passed at once, before this frame's producer);
+/// the next tracked write of 5 releases it.
+#[test]
+#[ignore = "requires Metal"]
+fn a_value_lowered_by_an_untracked_write_is_held_on_the_cpu() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    g.set(0, 4);
+    let t = g.timeline(cfg(false));
+    let memory = Arc::new(AtomicU64::new(0));
+    let mw = memory.clone();
+    let mut first = Segment::new("producer, last frame", Work::Compute(vec![g.add(3, 0, 0)]))
+        .write(Some((0x7b0, 5)), move || mw.store(5, Ordering::Release));
+    first.source_queue = Some(0xb);
+    t.submit(1, vec![first]).unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    // Untracked: the title resets the value.
+    memory.store(0, Ordering::Release);
+    let m = memory.clone();
+    let mut reader = Segment::new("reader", Work::Compute(vec![g.add(1, 0, 1)]))
+        .wait_tag(0x7b0, 5, true, Arc::new(move || m.load(Ordering::Acquire) >= 5));
+    reader.source_queue = Some(0xa);
+    t.submit(0, vec![reader]).unwrap();
+    let d = t.drain_frame(SECOND).unwrap();
+    assert!(!d.done && d.held == [(0, Some(0xa))], "held, not passed on the GPU: {d:?}");
+    std::thread::sleep(Duration::from_millis(20));
+    let s = t.stats();
+    assert_eq!((s.committed[0], s.gpu_tag_waits, s.stale_label_holds), (0, 0, 1), "{s:?}");
+    assert_eq!(g.get(1), 0);
+    // This frame's producer.
+    let mw = memory.clone();
+    let mut second = Segment::new("producer", Work::Compute(vec![g.add(3, 0, 0)]))
+        .write(Some((0x7b0, 5)), move || mw.store(5, Ordering::Release));
+    second.source_queue = Some(0xb);
+    t.submit(1, vec![second]).unwrap();
+    assert!(t.drain(SECOND).unwrap(), "the new write released it");
+    assert_eq!(g.get(1), 5);
+    let ledger = t.ledger();
+    assert!(ledger.contains("stale=1") && ledger.contains("open=0"), "{ledger}");
+    let graph = t.wait_graph();
+    assert!(graph.contains("[0xa <- q1:0xb memory:0x7b0 stale=1]"), "{graph}");
+    assert!(t.stopped().is_none());
+}
+
+/// The wait graph names who wrote what each title queue waited for and how
+/// the waits passed: on the GPU behind a committed write, met at once, held
+/// for a CPU signal.
+#[test]
+#[ignore = "requires Metal"]
+fn wait_graph_names_writers() {
+    let _pool = Pool::new();
+    let g = Gpu::new();
+    g.set(0, 1);
+    let spin = g.spin(1_000_000);
+    let t = g.timeline(cfg(false));
+    let memory = Arc::new(AtomicU64::new(0));
+    let mw = memory.clone();
+    let mut producer = Segment::new("producer", Work::Compute(vec![g.spin_item(&spin, 64, 3), ComputeItem::Barrier, g.spin_item(&spin, 64, 4), ComputeItem::Barrier, g.add(1, 0, 1)]))
+        .write(Some((0x7b1, 5)), move || mw.store(5, Ordering::Release));
+    producer.source_queue = Some(0xb);
+    t.submit(1, vec![producer]).unwrap();
+    let m = memory.clone();
+    let mut reader = Segment::new("reader", Work::Compute(vec![g.add(2, 1, 10)]))
+        .wait_tag(0x7b1, 5, true, Arc::new(move || m.load(Ordering::Acquire) >= 5));
+    reader.source_queue = Some(0xa);
+    t.submit(0, vec![reader]).unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    assert_eq!(g.get(2), 12);
+    let mut held = Segment::new("fence reader", Work::Compute(vec![g.add(4, 0, 1)])).wait_fence(F0, 2);
+    held.source_queue = Some(0xa);
+    t.submit(0, vec![held]).unwrap();
+    assert!(!t.drain(SECOND).unwrap());
+    t.cpu_signal(F0, 2).unwrap();
+    assert!(t.drain(SECOND).unwrap());
+    let graph = t.wait_graph();
+    println!("graph: {graph}");
+    // The reader went to the GPU, found it met, or (looked at before the
+    // producer was committed) was held until the tracked write came: the
+    // writer is named either way.
+    assert!(["gpu=1]", "met=1]", "held_tracked=1]"].iter().any(|how| graph.contains(&format!("[0xa <- q1:0xb memory:0x7b1 {how}"))), "{graph}");
+    assert!(graph.contains("[0xa <- cpu fence:0xf0 held_tracked=1]"), "{graph}");
+}
