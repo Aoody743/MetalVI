@@ -220,13 +220,6 @@ impl DepthSync {
     }
 }
 
-/// `VICTORY_METAL_STENCIL_TWIN=0`: no twins (shaders write the
-/// depth-stencil texture itself, which Metal does not allow).
-pub(crate) fn stencil_twin_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_STENCIL_TWIN").as_deref() != Ok("0"))
-}
-
 const TWIN_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -334,12 +327,13 @@ pub(crate) struct StencilTwin {
 
 impl StencilTwin {
     /// Whether a texture of description `desc` made in format `pixel` gets
-    /// twins: depth and unordered access both, single-sampled 2D.
+    /// twins: depth and unordered access both, single-sampled 2D (always:
+    /// without twins shaders write the depth-stencil texture itself, which
+    /// Metal does not allow).
     pub(crate) fn wanted(desc: &ResourceDesc, pixel: P) -> bool {
         const DEPTH_AND_UNORDERED: u32 = 6;
         const TEXTURE_3D: u32 = 4;
-        stencil_twin_on()
-            && pixel == P::WMTPixelFormatDepth32Float_Stencil8
+        pixel == P::WMTPixelFormatDepth32Float_Stencil8
             && desc.flags & DEPTH_AND_UNORDERED == DEPTH_AND_UNORDERED
             && desc.sample_count <= 1
             && desc.dimension != TEXTURE_3D

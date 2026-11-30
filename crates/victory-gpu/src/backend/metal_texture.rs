@@ -916,8 +916,7 @@ pub(in crate::backend) fn make_texture_entry(t: &MetalTexture, words: Option<&[u
             let format = view_format_plane(t, w[0], plane);
             // D3D's G8 stencil views (22, 47) read stencil in green; Metal's
             // stencil formats give it in red: copy red to green.
-            let green_stencil = stencil_views()
-                && matches!(format, WMTPixelFormat::WMTPixelFormatX32_Stencil8 | WMTPixelFormat::WMTPixelFormatX24_Stencil8)
+            let green_stencil = matches!(format, WMTPixelFormat::WMTPixelFormatX32_Stencil8 | WMTPixelFormat::WMTPixelFormatX24_Stencil8)
                 && matches!(w[0], 22 | 47);
             let swizzle = if green_stencil { stencil_in_green() } else { v.swizzle };
             (format, v.type_, v.levels, v.slices, swizzle, v.min_lod, green_stencil)
@@ -1078,13 +1077,6 @@ pub(crate) fn view_format(t: &MetalTexture, wanted: u32) -> WMTPixelFormat {
     view_format_plane(t, wanted, 0)
 }
 
-/// `VICTORY_METAL_STENCIL_VIEWS=0`: the old stencil-view rule (21, 47, 62),
-/// which swapped the planes of 32-bit depth/stencil views.
-pub(crate) fn stencil_views() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_STENCIL_VIEWS").as_deref() != Ok("0"))
-}
-
 /// Whether a view of a depth/stencil texture in DXGI format `wanted`, plane
 /// `plane`, reads the stencil plane. DXGI 21 (R32_FLOAT_X8X24_TYPELESS) and
 /// 46 (R24_UNORM_X8_TYPELESS) read depth; 22 (X32_TYPELESS_G8X24_UINT), 47
@@ -1094,9 +1086,6 @@ pub(crate) fn stencil_views() -> bool {
 /// from depth read stencil-as-float (~0: sky with reversed Z) and the
 /// material class read depth bits (depth-probe-scan-20261128).
 pub(crate) fn reads_stencil(wanted: u32, plane: u32) -> bool {
-    if !stencil_views() {
-        return matches!(wanted, 62 | 47 | 21);
-    }
     matches!(wanted, 22 | 47 | 62) || plane == 1
 }
 
@@ -1111,7 +1100,7 @@ pub(crate) fn view_format_plane(t: &MetalTexture, wanted: u32, plane: u32) -> WM
     if own.is_some_and(|o| o.depth_stencil) || is_depth_pixel(t.pixel.0) {
         return match (reads_stencil(wanted, plane), t.pixel) {
             (true, WMTPixelFormat::WMTPixelFormatDepth32Float_Stencil8) => WMTPixelFormat::WMTPixelFormatX32_Stencil8,
-            (true, WMTPixelFormat::WMTPixelFormatDepth24Unorm_Stencil8) if stencil_views() => WMTPixelFormat::WMTPixelFormatX24_Stencil8,
+            (true, WMTPixelFormat::WMTPixelFormatDepth24Unorm_Stencil8) => WMTPixelFormat::WMTPixelFormatX24_Stencil8,
             _ => t.pixel,
         };
     }
