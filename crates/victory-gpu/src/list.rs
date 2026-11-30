@@ -115,6 +115,10 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    /// Stage-A setting-method records (REPORT §3.3 / §3.9): one per list,
+    /// preallocated, reset with the list. The recording thread owns the put
+    /// cursor; the submit thread decodes the whole block back, so no lock.
+    records: crate::record::RecordArea,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
@@ -684,6 +688,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        records: crate::record::RecordArea::new(),
         #[cfg(windows)]
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
@@ -754,6 +759,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // The records go back to the empty buffer like the uploads (REPORT §3.9
+    // lifecycle): the list recording starts from a clean area.
+    // SAFETY: the title passes one of our lists, and neither records into it
+    // nor submits it during its reset.
+    unsafe { &mut *this.cast_mut().cast::<List>() }.records.reset();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
