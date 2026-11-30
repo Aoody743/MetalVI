@@ -7,6 +7,8 @@ mod census;
 mod inspect;
 mod run;
 mod shader;
+// The host D3D12/DXIL shader tools; the native macOS host has none yet.
+#[cfg(windows)]
 mod translate;
 
 use std::path::PathBuf;
@@ -67,6 +69,7 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    #[cfg(windows)]
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -85,6 +88,7 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    #[cfg(windows)]
     /// Translate the shaders of a title's archives into the cache and make
     /// their compute pipelines (or Metal `.vmsc` files with `--metal` /
     /// `VICTORY_METAL=compute`), so that a run finds them there.
@@ -163,6 +167,7 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        #[cfg(windows)]
         Command::Translate {
             paths,
             validate,
@@ -180,6 +185,7 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        #[cfg(windows)]
         Command::Warm {
             paths,
             jobs,
