@@ -15,27 +15,24 @@
 //! with 0 (as the wave scratch is read, `scratch_load`): the device's own
 //! value, at the cost of an atomic per read. Only those loads: a loop
 //! without an atomic, or one whose atomics go to another buffer, keeps its
-//! plain reads. `VICTORY_COHERENT_LOOP_LOADS=0` turns it off (A/B only).
+//! plain reads. Always on: the opt-out switch was removed once the game ran
+//! with it (2026-11-30, run3-s0val-1130), since it was not part of the
+//! shader cache key and so could not A/B against a warm cache anyway.
 
 use super::*;
 use crate::ir::Block;
 
-/// 0: unset (the switch decides), 1: off, 2: on.
+/// 0: unset (on), 1: off, 2: on.
 static SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Whether loads in atomic loops are read coherently: as
-/// [`set_coherent_loop_loads`] said, else on unless `VICTORY_COHERENT_LOOP_LOADS=0`.
+/// Whether loads in atomic loops are read coherently: on unless a test said
+/// otherwise through [`set_coherent_loop_loads`].
 pub(super) fn on() -> bool {
-    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match SET.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => *ENV.get_or_init(|| std::env::var_os("VICTORY_COHERENT_LOOP_LOADS").is_none_or(|v| v != "0")),
-    }
+    SET.load(std::sync::atomic::Ordering::Relaxed) != 1
 }
 
-/// Overrides the switch for later translations (A/B tests: the old and the
-/// new lowering in one process).
+/// Turns the coherent reads off or on for later translations. Tests only:
+/// the GPU repro compares the old and the new lowering in one process.
 pub fn set_coherent_loop_loads(on: bool) {
     SET.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
