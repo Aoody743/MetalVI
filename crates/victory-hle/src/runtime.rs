@@ -211,6 +211,13 @@ pub fn use_console_timers() {
     }
 }
 
+/// The native title's import resolver, shared by the binder and forwarded
+/// `GetProcAddress` lookups so both use the launch's host pass-through policy
+/// (from LakshanSivakumar/Native-Victory-macOS 2681728, GPL-3.0).
+#[cfg(target_os = "macos")]
+pub static NATIVE_TITLE_RESOLVER: std::sync::OnceLock<crate::HleResolver> =
+    std::sync::OnceLock::new();
+
 #[cfg(test)]
 mod tests {
     use super::*;

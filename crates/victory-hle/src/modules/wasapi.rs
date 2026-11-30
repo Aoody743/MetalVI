@@ -9,6 +9,10 @@
 //! stops at the title screen), and the rest of the host's sound is
 //! untouched. Any other value, or unset: `CoCreateInstance` is the host's
 //! own call with nothing changed.
+//!
+//! On the native macOS host the audio objects are `host_posix`'s, which ask
+//! [`muted`] themselves (`host_posix::wasapi`), so nothing is registered.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -44,7 +48,7 @@ mod slot {
     pub const RELEASE_BUFFER: usize = 4; // IAudioRenderClient, of 5
 }
 
-fn muted() -> bool {
+pub(crate) fn muted() -> bool {
     static MUTED: OnceLock<bool> = OnceLock::new();
     *MUTED.get_or_init(|| parse(&std::env::var("VICTORY_AUDIO_VOLUME").unwrap_or_default()))
 }

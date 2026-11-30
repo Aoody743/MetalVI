@@ -23,7 +23,10 @@ use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::SetLastError;
+#[cfg(not(windows))]
+use crate::host_posix::SetLastError;
 
 use crate::modules::files::host;
 use crate::{HleExport, HleModule, hle_export};
@@ -761,6 +764,7 @@ pub extern "system" fn WinHttpConnect(
     {
         once("HTTP connection blocked", format!("{name}:{port}"));
         // SAFETY: no pointers.
+        #[allow(unused_unsafe)] // safe fns of `host_posix` on macOS
         unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
         return std::ptr::null_mut();
     }
@@ -814,6 +818,7 @@ fn no_auto_proxy() -> u32 {
 
 pub extern "system" fn WinHttpDetectAutoProxyConfigUrl(_flags: u32, _url: *mut *mut u16) -> i32 {
     // SAFETY: no pointers.
+    #[allow(unused_unsafe)] // safe fns of `host_posix` on macOS
     unsafe { SetLastError(no_auto_proxy()) };
     0
 }
@@ -825,6 +830,7 @@ pub extern "system" fn WinHttpGetProxyForUrl(
     _info: *mut c_void,
 ) -> i32 {
     // SAFETY: no pointers.
+    #[allow(unused_unsafe)] // safe fns of `host_posix` on macOS
     unsafe { SetLastError(no_auto_proxy()) };
     0
 }
@@ -912,6 +918,8 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    // Most of these call the host's Windows DLLs.
+    #![cfg_attr(not(windows), allow(unused))]
     use super::*;
     use victory_pe::ImportSymbol;
 
@@ -927,6 +935,7 @@ mod tests {
     const AWAY: [u8; 4] = [192, 0, 2, 1];
     const HOME: [u8; 4] = [127, 0, 0, 1];
 
+    #[cfg(windows)]
     #[test]
     fn only_loopback_is_reachable() {
         // Also starts Winsock for the raw calls below.
@@ -1056,7 +1065,10 @@ mod tests {
         // WinHTTP.
         assert!(WinHttpConnect(null, name.as_ptr(), 443, 0).is_null());
         // SAFETY: no arguments.
+        #[cfg(windows)]
         let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        #[cfg(not(windows))]
+        let error = crate::host_posix::GetLastError();
         assert_eq!(error, ERROR_WINHTTP_CANNOT_CONNECT);
         assert_eq!(
             WinHttpGetProxyForUrlEx(null, name.as_ptr(), std::ptr::null(), 0),

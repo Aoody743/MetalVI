@@ -81,6 +81,25 @@ fn title_path(module: *mut c_void) -> Option<String> {
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
 /// the buffer size.
+/// The title's out buffer of `size` elements (empty for null).
+#[cfg(not(windows))]
+fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() {
+        return &mut [];
+    }
+    // SAFETY: the title passes a buffer of `size` elements.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
+}
+
+/// A function of ours as title code may call it: on the native macOS host
+/// through a bridge stub; elsewhere the address itself.
+#[cfg(not(windows))]
+fn title_callable(address: usize) -> *mut c_void {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let address = crate::host_posix::fake_dll::bridged(address).unwrap_or(0);
+    address as *mut c_void
+}
+
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
     let Some(room) = out.len().checked_sub(1) else {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -269,10 +288,8 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
-            type Filter = extern "system" fn(*const c_void) -> i32;
             // SAFETY: the title registered this filter.
-            let filter: Filter = unsafe { std::mem::transmute(filter) };
-            filter(info)
+            unsafe { crate::title::call(filter, &[info as u64]) as u32 as i32 }
         }
     }
 }
@@ -349,6 +366,8 @@ fn refuse(file: &str) {
 }
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+#[cfg(not(windows))]
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 pub(crate) fn module() -> HleModule {
     HleModule {
@@ -527,49 +546,134 @@ mod host {
     }
 }
 
+// The native macOS host's (MetalVI L3, from LakshanSivakumar/Native-Victory-macOS
+// 2681728 `modules/kernel.rs`, GPL-3.0): system DLLs are `host_posix`'s fake
+// module handles; elsewhere off Windows, nothing.
 #[cfg(not(windows))]
 mod host {
     use std::ffi::c_void;
 
-    pub(super) fn get_module_handle_w(_: *const u16) -> *mut c_void {
+    /// The system DLLs we serve (kernel32, the API sets, ucrt, ...) have no
+    /// image here: they get a fake module handle, see `host_posix::fake_dll`.
+    fn system_dll(name: &str) -> *mut c_void {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if let Some(handle) = crate::host_posix::fake_dll::handle(name) {
+            return handle;
+        }
+        let _ = name;
+        set_last_error(super::ERROR_MOD_NOT_FOUND);
         std::ptr::null_mut()
     }
 
-    pub(super) fn get_module_handle_a(_: *const u8) -> *mut c_void {
+    pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
+        system_dll(&super::wide(name))
+    }
+
+    pub(super) fn get_module_handle_a(name: *const u8) -> *mut c_void {
+        system_dll(&super::narrow(name))
+    }
+
+    pub(super) fn load_library_ex_a(name: *const u8, _: *mut c_void, _: u32) -> *mut c_void {
+        if name.is_null() {
+            set_last_error(super::ERROR_MOD_NOT_FOUND);
+            return std::ptr::null_mut();
+        }
+        system_dll(&super::narrow(name))
+    }
+
+    pub(super) fn load_library_ex_w(name: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
+        if name.is_null() {
+            set_last_error(super::ERROR_MOD_NOT_FOUND);
+            return std::ptr::null_mut();
+        }
+        system_dll(&super::wide(name))
+    }
+
+    /// `C:\Windows\System32\<name>` for a fake module handle.
+    fn system_path(_module: *mut c_void) -> Option<Vec<u16>> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        return crate::host_posix::fake_dll::path(_module);
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        None
+    }
+
+    pub(super) fn get_module_file_name_w(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
+        match system_path(module) {
+            Some(path) => super::copy_truncated(&path, super::title_buffer(out, size)),
+            None => 0,
+        }
+    }
+
+    pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
+        match system_path(module) {
+            Some(path) => {
+                let path: Vec<u8> = String::from_utf16_lossy(&path).into_bytes();
+                super::copy_truncated(&path, super::title_buffer(out, size))
+            }
+            None => 0,
+        }
+    }
+
+    pub(super) fn set_last_error(_code: u32) {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        crate::host_posix::SetLastError(_code);
+    }
+
+    /// Exports of the title's own DLLs (the native host maps them itself).
+    pub(super) fn get_proc_address(_module: *mut c_void, _name: *const u8) -> *mut c_void {
+        #[cfg(target_os = "macos")]
+        {
+            let symbol = if (_name as usize) < 0x1_0000 {
+                victory_pe::ImportSymbol::Ordinal(_name as usize as u16)
+            } else {
+                victory_pe::ImportSymbol::Name {
+                    hint: 0,
+                    name: super::narrow(_name),
+                }
+            };
+            if let Some(dll) = victory_loader::native::dll::find_base(_module as usize) {
+                use victory_loader::{Provenance, Resolution};
+                let resolver = crate::runtime::NATIVE_TITLE_RESOLVER.get_or_init(Default::default);
+                return match dll.resolve_export(&symbol, resolver) {
+                    Resolution::Found {
+                        address,
+                        provenance: Provenance::Title,
+                    } => address as *mut c_void,
+                    Resolution::Found { address, .. } => super::title_callable(address),
+                    Resolution::Missing => {
+                        set_last_error(super::ERROR_PROC_NOT_FOUND);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(found) = crate::host_posix::fake_dll::proc_address(_module, symbol) {
+                return found;
+            }
+        }
         std::ptr::null_mut()
     }
 
-    pub(super) fn load_library_ex_a(_: *const u8, _: *mut c_void, _: u32) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    pub(super) fn get_module_file_name_w(_: *mut c_void, _: *mut u16, _: u32) -> u32 {
+    pub(super) fn free_library(_module: *mut c_void) -> i32 {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        return i32::from(crate::host_posix::fake_dll::is_fake(_module));
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
         0
     }
 
-    pub(super) fn get_module_file_name_a(_: *mut c_void, _: *mut u8, _: u32) -> u32 {
-        0
-    }
-
-    pub(super) fn set_last_error(_: u32) {}
-
-    pub(super) fn load_library_ex_w(_: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    pub(super) fn get_proc_address(_: *mut c_void, _: *const u8) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    pub(super) fn free_library(_: *mut c_void) -> i32 {
-        0
-    }
-
-    pub(super) fn disable_thread_library_calls(_: *mut c_void) -> i32 {
+    pub(super) fn disable_thread_library_calls(_module: *mut c_void) -> i32 {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            victory_loader::native::disable_thread_calls(_module as usize);
+            1
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
         0
     }
 
     pub(super) fn exit(code: i32) -> ! {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        crate::host_posix::ucrt::run_exit_handlers();
         std::process::exit(code)
     }
 
@@ -590,6 +694,7 @@ mod host {
     pub(super) fn callers() -> String {
         String::new()
     }
+
 }
 
 #[cfg(test)]
@@ -597,6 +702,8 @@ mod tests {
     use super::*;
 
     #[test]
+    // The title names its images with Windows paths.
+    #[cfg(windows)]
     fn title_images_report_their_original_path() {
         let base = 0x7000_0000_0000;
         runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
@@ -615,6 +722,7 @@ mod tests {
         assert_eq!(&small, &[b'C', b':', b'\\', 0]);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }
@@ -655,6 +763,8 @@ mod tests {
     }
 
     #[test]
+    // The title names its images with Windows paths.
+    #[cfg(windows)]
     fn title_dlls_and_pseudo_modules_are_found_by_name() {
         let base = 0x7100_0000_0000usize;
         runtime::set_image_path(base, std::path::Path::new(r"C:\title\Mapped.dll"));

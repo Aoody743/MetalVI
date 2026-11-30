@@ -16,8 +16,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use opus_pure::OpusDecoder;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+// The native macOS host's own events (MetalVI L3): the title waits on the
+// handle through `host_posix`'s `WaitForSingleObject`.
+#[cfg(not(windows))]
+use crate::host_posix::{CloseHandle, CreateEventW, SetEvent};
+#[cfg(not(windows))]
+#[allow(clippy::upper_case_acronyms)]
+type HANDLE = *mut std::ffi::c_void;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -175,6 +184,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         if !self.event.is_null() {
             // SAFETY: our event created in `XApuConnect`.
+            #[allow(unused_unsafe)] // safe fns of `host_posix` on macOS
             unsafe { CloseHandle(self.event) };
         }
         // SAFETY: allocated in `XApuConnect` with this layout.
@@ -234,6 +244,7 @@ pub extern "system" fn XApuConnect(
     }
     let event = if input.options & RESULT_EVENT != 0 {
         // SAFETY: plain auto-reset event, no name.
+        #[allow(unused_unsafe)] // safe fns of `host_posix` on macOS
         unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) }
     } else {
         std::ptr::null_mut()
@@ -386,6 +397,7 @@ fn apu_worker(inner: Arc<Inner>) {
         }
         if signal {
             // SAFETY: our event, kept alive until worker exits.
+            #[allow(unused_unsafe)] // safe fns of `host_posix` on macOS
             unsafe { SetEvent(inner.event) };
         }
     }

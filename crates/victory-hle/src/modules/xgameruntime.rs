@@ -70,9 +70,12 @@ impl std::fmt::Display for Guid {
 /// method table. Ours are static, so reference counting is a no-op.
 #[repr(C)]
 pub struct Object {
-    vtable: *const *const (),
+    /// Atomic because [`Object::expose`] swaps it for a bridged copy on the
+    /// native macOS host.
+    vtable: std::sync::atomic::AtomicPtr<*const ()>,
     /// Named in the log when a title calls a method we lack.
     area: &'static str,
+    slots: usize,
 }
 
 // SAFETY: the table is a static array of function addresses.
@@ -81,9 +84,20 @@ unsafe impl Sync for Object {}
 impl Object {
     pub const fn new<const N: usize>(area: &'static str, methods: &'static Methods<N>) -> Object {
         Object {
-            vtable: methods.0.as_ptr(),
+            vtable: std::sync::atomic::AtomicPtr::new(methods.0.as_ptr().cast_mut()),
             area,
+            slots: N,
         }
+    }
+
+    /// The pointer to give the title for this object: the object's own
+    /// address, its method table first made callable from title code (on the
+    /// native macOS host; elsewhere nothing changes, see `title::expose`).
+    pub fn expose(&self) -> *mut c_void {
+        // SAFETY: an object of ours; its first word is the table pointer.
+        unsafe { crate::title::expose(self, self.slots, self.area) }
+            .cast_mut()
+            .cast()
     }
 }
 
@@ -177,7 +191,14 @@ pub fn token() -> u64 {
 pub(crate) fn method<F: Copy>(object: &Object, slot: usize) -> F {
     // SAFETY: the caller names the slot's signature; tables cover the slots
     // tests use.
-    unsafe { std::mem::transmute_copy(&*object.vtable.add(slot / 8)) }
+    unsafe {
+        std::mem::transmute_copy(
+            &*object
+                .vtable
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .add(slot / 8),
+        )
+    }
 }
 
 pub extern "system" fn XGameRuntimeInitialize() -> HRESULT {
@@ -249,7 +270,7 @@ pub extern "system" fn QueryApiImpl(
         && !out.is_null()
     {
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write((object as *const Object).cast_mut().cast()) };
+        unsafe { out.write(object.expose()) };
         return S_OK;
     }
     let mut queried = QUERIED.lock().unwrap_or_else(|e| e.into_inner());

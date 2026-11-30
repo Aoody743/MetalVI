@@ -12,9 +12,27 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 mod host;
+/// The Windows APIs a title shares with PC, on POSIX: the native macOS host
+/// (x86-64, under Rosetta). From LakshanSivakumar/Native-Victory-macOS.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+mod host_posix;
 pub mod modules;
+pub(crate) mod title;
+/// What the native macOS run path needs of the POSIX host: the drive table.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub mod posix {
+    pub use crate::host_posix::files::{mount, mount_at};
+    pub use crate::host_posix::ucrt::set_command_line;
+
+    /// Signals a title event handle (what a fence completion does for `SetEventOnCompletion`).
+    pub fn set_event(handle: usize) {
+        crate::host_posix::SetEvent(handle as *mut std::ffi::c_void);
+    }
+}
 mod registry;
 pub mod runtime;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+mod win32_errors;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

@@ -18,6 +18,7 @@
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 pub(crate) mod backend;
+pub mod clock;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
