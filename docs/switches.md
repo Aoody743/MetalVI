@@ -439,6 +439,17 @@
 | `VICTORY_SAVE_STOP` | 诊断 | 未设置：走 else 分支（提前返回，功能不启用） [let Ok/Some else] | In a child process of the crash test, stops for good at the step `VICTORY_SAVE_STOP` names and says so. | crates/victory-hle/src/modules/xgamesave.rs:960 | direct |
 | `VICTORY_SAVE_CHILD` | 诊断 | 未设置：走 else 分支（提前返回，功能不启用） [tuple else] | Run by the crash test in a child process; does nothing otherwise. | crates/victory-hle/src/modules/xgamesave.rs:1012 | direct |
 | `VICTORY_SAVE_OP` | 诊断 | 未设置：走 else 分支（提前返回，功能不启用） [tuple else] | Run by the crash test in a child process; does nothing otherwise. | crates/victory-hle/src/modules/xgamesave.rs:1012 | direct |
+| `VICTORY_DUMP_THREADS` | 诊断 | 未设置：功能不启用（L3 手工补录） | `VICTORY_DUMP_THREADS=<seconds>`: after that long (0: at the first breakpoint or unhandled access violation), log what every title thread is doing (native macOS host, L3). | crates/victory-loader/src/native/dump.rs:19 | direct |
+| `VICTORY_WATCH_MEM` | 诊断 | 未设置：功能不启用（L3 手工补录） | `VICTORY_WATCH_MEM=<hex address>`: every second, log the qwords of the 4 KiB around it that changed (data only; native host). | crates/victory-loader/src/native/dump.rs:30 | direct |
+| `VICTORY_DUMP_MEM` | 诊断 | 未设置：功能不启用（L3 手工补录） | With `VICTORY_DUMP_THREADS`: `<hex address>,<qwords>` logged in the dump (native host). | crates/victory-loader/src/native/dump.rs:109 | direct |
+| `VICTORY_FIND_QWORD` | 诊断 | 未设置：功能不启用（L3 手工补录） | With `VICTORY_DUMP_THREADS`: every resident qword equal to one of the values is logged (native host). | crates/victory-loader/src/native/dump.rs:118 | direct |
+| `VICTORY_DUMP_REGS` | 诊断 | 未设置：关闭（变量存在则开启）（L3 手工补录） | With `VICTORY_DUMP_THREADS`: also each thread's registers (native host). | crates/victory-loader/src/native/dump.rs:343 | direct |
+| `VICTORY_DUMP_STACK` | 诊断 | 未设置：关闭（变量存在则开启）（L3 手工补录） | With `VICTORY_DUMP_THREADS`: also raw stack words when the unwound chain is short (native host). | crates/victory-loader/src/native/dump.rs:362 | direct |
+| `VICTORY_PEEK` | 诊断 | 未设置：功能不启用（L3 手工补录） | `VICTORY_PEEK=rva,rva,...`: at a first-chance exception, log those qwords of the faulting image (native host). | crates/victory-loader/src/native/seh/dispatch.rs:405 | direct |
+| `VICTORY_PROFILE` | 诊断 | 未设置：功能不启用（L3 手工补录） | `VICTORY_PROFILE=<seconds>`: every title-to-host call is timed and the table logged that often (native host). | crates/victory-loader/src/native/bridge.rs:344 | direct |
+| `VICTORY_TRACE_IMPORTS` | 诊断 | 未设置：关闭（变量存在且不为 0 则开启）（L3 手工补录） | Log every call of an import through the bridge (native host). | crates/victory-loader/src/native/bridge.rs:396 | direct |
+| `VICTORY_TRACE_FAILS` | 诊断 | 未设置：关闭（0）（L3 手工补录） | 1: log host methods returning a failing HRESULT, 2: every call (native host). | crates/victory-loader/src/native/bridge.rs:439 | direct |
+| `VICTORY_TRACE_CALLBACKS` | 诊断 | 未设置：关闭（变量存在则开启）（L3 手工补录） | Log host-to-title callbacks (native host). | crates/victory-loader/src/native/bridge.rs:812 | direct |
 | `VICTORY_INSN_PATCH` | 安全 | 未设置：开启（true） [map_or(true, ...)] | Padding runs taken (start, end). | crates/victory-loader/src/console_patch.rs:260 | direct |
 | `VICTORY_EXIT_CHILD` | 诊断 | 未设置：为真（变量存在则为假） [is_none()] | In a child process of the next test: ends the other threads but one kept thread, and checks that a busy thread stopped and the kept one did not. | crates/victory-loader/src/threads.rs:407 | direct |
 

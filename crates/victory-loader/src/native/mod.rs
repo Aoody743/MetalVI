@@ -24,6 +24,8 @@ mod bind;
 #[cfg(target_arch = "x86_64")]
 pub mod bridge;
 #[cfg(target_arch = "x86_64")]
+pub mod console;
+#[cfg(target_arch = "x86_64")]
 pub mod dump;
 #[cfg(target_arch = "x86_64")]
 mod run;

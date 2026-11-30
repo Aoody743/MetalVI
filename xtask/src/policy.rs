@@ -18,6 +18,9 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     // The Metal unixlib (native/victorymetal) and macOS helpers: our C and
     // Objective-C sources and dxmt's/Wine's LGPL ones, and build scripts.
     "c", "h", "m", "metal", "py",
+    // Module-definition files the native probe's import libraries are made
+    // from (tests/fixtures/native-probe): DLL and export names, text.
+    "def",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",

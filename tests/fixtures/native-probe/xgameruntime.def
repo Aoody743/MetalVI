@@ -1,0 +1,5 @@
+; From LakshanSivakumar/Native-Victory-macOS 2681728 tests/fixtures/native-probe/xgameruntime.def, GPL-3.0.
+LIBRARY xgameruntime.dll
+EXPORTS
+XGameRuntimeInitialize
+QueryApiImpl

@@ -455,7 +455,7 @@ pub(crate) fn jump(site: u64, len: usize, to: u64) -> Option<Vec<u8>> {
 
 /// The bytes of the executable section that holds `rva`, in the image
 /// file, and where `rva` is in them.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn code_at<'a>(info: &ImageInfo, file: &'a [u8], rva: u32) -> Option<(&'a [u8], usize)> {
     let s = info
         .sections
@@ -568,6 +568,116 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize
     unsafe {
         VirtualProtect(pool, SIZE, PAGE_EXECUTE_READ, &mut old);
         FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0);
+    }
+    patched
+}
+
+/// The stores of `file` that `wanted` picks, decoded (the masked kinds, and
+/// plain 256-bit stores named by RVA). The same selection as the Windows
+/// [`patch`].
+#[cfg(target_os = "macos")]
+fn stores_to_patch(info: &ImageInfo, file: &[u8], wanted: &Wanted) -> Vec<(u32, Store)> {
+    let mut stores: Vec<(u32, Store)> = masked_stores(info, file)
+        .into_iter()
+        .filter(|m| wanted.picks(m.rva))
+        .filter(|m| {
+            wanted.rvas.contains(&m.rva)
+                || matches!(m.kind, MaskedKind::Vpmaskmovd | MaskedKind::Vpmaskmovq | MaskedKind::Vmaskmovps | MaskedKind::Vmaskmovpd)
+        })
+        .filter_map(|m| {
+            let (code, at) = code_at(info, file, m.rva)?;
+            Some((m.rva, decode_store(code, at)?))
+        })
+        .collect();
+    for &rva in &wanted.rvas {
+        if stores.iter().any(|(r, _)| *r == rva) {
+            continue;
+        }
+        match code_at(info, file, rva).and_then(|(code, at)| decode_wide_move(code, at)) {
+            Some(store) => stores.push((rva, store)),
+            None => tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                "not a masked store or a plain 256-bit store; left as it is"
+            ),
+        }
+    }
+    stores
+}
+
+/// [`patch`] for the native macOS host (L3 N1): the same trampolines, in a
+/// pool from `victory_platform::mem` within rel32 reach of the image.
+/// Rosetta's read-modify-write of a masked store (see the top of this file)
+/// is the reason, so this runs for every image the native loader maps,
+/// before any title thread. Sites the mapping leaves read-only are opened
+/// for the write and restored.
+#[cfg(target_os = "macos")]
+pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize {
+    use victory_platform::mem::{self, Protect};
+    let stores = stores_to_patch(info, file, wanted);
+    if stores.is_empty() {
+        return 0;
+    }
+    const SIZE: usize = 1 << 20;
+    // The first free range from 2 GiB below the image up to 2 GiB above its
+    // start, less the image: every site reaches every trampoline with a
+    // rel32 jump. (Below 4 GiB a macOS process has page zero, so the
+    // Windows path's search below the image alone can come up empty.)
+    const REACH: usize = (1 << 31) - (1 << 24);
+    let base_at = base as usize;
+    let image_len = info.size_of_image as usize;
+    let lowest = base_at.saturating_sub(REACH - image_len.min(REACH / 2));
+    let highest = base_at + REACH - image_len.min(REACH / 2);
+    // SAFETY: a fresh reservation, committed at once.
+    let pool = unsafe {
+        mem::reserve_in(lowest, highest, SIZE, mem::page_size())
+            .and_then(|p| mem::commit(p, SIZE, Protect::READ_WRITE).map(|()| p))
+    }
+    .unwrap_or(std::ptr::null_mut());
+    if pool.is_null() {
+        tracing::warn!("no memory near the image for masked store trampolines");
+        return 0;
+    }
+    let page = mem::page_size();
+    let mut used = 0usize;
+    let mut patched = 0;
+    for (rva, store) in &stores {
+        let site = base + u64::from(*rva);
+        let at = pool as u64 + used as u64;
+        let (Some(code), Some(jump)) = (trampoline(store, site, at), jump(site, store.len, at))
+        else {
+            tracing::warn!(rva = format_args!("{rva:#x}"), "masked store out of reach");
+            continue;
+        };
+        if used + code.len() > SIZE {
+            break;
+        }
+        let first = site as usize & !(page - 1);
+        let span = (site as usize + jump.len()).next_multiple_of(page) - first;
+        let old = mem::query(site as usize).map(|r| r.protect);
+        let writable = old.is_some_and(|p| p.0 & Protect::READ_WRITE.0 == Protect::READ_WRITE.0);
+        // SAFETY: our pool has room for the code; the site is the title's
+        // code, before any title thread runs, opened for the moment of the
+        // write when it is not writable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+            if !writable
+                && mem::protect(first as *mut u8, span, Protect::READ_WRITE_EXECUTE).is_err()
+            {
+                continue;
+            }
+            std::ptr::copy_nonoverlapping(jump.as_ptr(), site as *mut u8, jump.len());
+            if !writable && let Some(old) = old {
+                let _ = mem::protect(first as *mut u8, span, old);
+            }
+            mem::flush_icache(site as *mut u8, jump.len());
+        }
+        used = (used + code.len() + 15) & !15;
+        patched += 1;
+    }
+    // SAFETY: our pool.
+    unsafe {
+        let _ = mem::protect(pool, SIZE, Protect::READ_EXECUTE);
+        mem::flush_icache(pool, SIZE);
     }
     patched
 }

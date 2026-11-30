@@ -216,8 +216,6 @@ pub unsafe fn run_entry_with(
     victory_platform::watch::set_image(image.base(), image.len());
     super::dump::start();
     super::dump::start_mem_watch();
-    super::dump::start_hold_byte();
-    super::dump::start_write_trap();
     super::bridge::start_profile();
     let dlls = dlls.to_vec();
     let failure = std::sync::Arc::new(Mutex::new(None::<String>));

@@ -294,10 +294,18 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
     }
     ctx.set_from_thread_state(&thread_state);
     let rip = word(T_RIP);
-    if signal == SIGILL {
-        // SAFETY: rip is in the code that just trapped; 15 bytes is the
-        // longest instruction and the page after is mapped or the read faults
-        // like the instruction would have.
+    // SAFETY: rip is in the code that just trapped; 15 bytes is the longest
+    // instruction and the page after is mapped or the read faults like the
+    // instruction would have.
+    let console_site = signal == SIGILL
+        && super::super::console::wants_dispatch(rip as usize, unsafe {
+            std::slice::from_raw_parts(rip as *const u8, 15)
+        });
+    // A console-only instruction seen for the first time goes on to the
+    // dispatcher, which emulates it once and patches the site (MetalVI,
+    // `native::console`); the in-place emulation below is for the rest.
+    if signal == SIGILL && !console_site {
+        // SAFETY: as above.
         let code = unsafe { std::slice::from_raw_parts(rip as *const u8, 15) };
         if code.starts_with(&[0x0F, 0x01, 0xFC]) {
             // clzero (AMD, not in Rosetta): zeroes the cache line at rax.

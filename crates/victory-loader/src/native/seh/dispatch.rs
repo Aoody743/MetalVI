@@ -373,8 +373,10 @@ extern "C" fn raise_exception(
 /// # Safety
 /// `ctx` and `rec` stay valid until the thread is resumed.
 unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
+    // A console-only instruction (emulated once, its site patched) or a trap
+    // at a site being patched (MetalVI, `native::console`).
     // SAFETY: both are ours for this dispatch.
-    if unsafe { super::super::dump::write_trap(&*ctx, &*rec) } {
+    if unsafe { super::super::console::on_trap(&mut *ctx, (*rec).code) } {
         // SAFETY: forwarded from the caller.
         unsafe { resume(ctx) };
     }
@@ -689,6 +691,9 @@ const RAX: usize = super::context::RAX;
 
 /// The functions title code calls, as the host's System V ABI sees them
 /// (through the bridge), except the two that read the caller's registers.
+// Title-facing entry points: they take the title's pointers as Windows does
+// (bound by address, called from title code), so they are not `unsafe fn`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod api {
     use super::*;
 

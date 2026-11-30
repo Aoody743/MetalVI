@@ -1,0 +1,8 @@
+; From LakshanSivakumar/Native-Victory-macOS 2681728 tests/fixtures/native-probe/probe-winhttp.def, GPL-3.0.
+LIBRARY winhttp.dll
+EXPORTS
+WinHttpOpen
+WinHttpConnect
+WinHttpOpenRequest
+WinHttpSendRequest
+WinHttpCloseHandle

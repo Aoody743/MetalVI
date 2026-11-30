@@ -1,0 +1,9 @@
+; From LakshanSivakumar/Native-Victory-macOS 2681728 tests/fixtures/native-probe/victory-probe-host.def, GPL-3.0.
+; MetalVI added ProbeNothing (probe_rosetta.c).
+LIBRARY victory-probe-host.dll
+EXPORTS
+ProbeSum8
+ProbeScale
+ProbeCall
+ProbeNotImplemented
+ProbeNothing

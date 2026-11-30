@@ -60,7 +60,23 @@ impl NativeImage {
     /// Maps `bytes`, a PE32+ file. `base` forces the load address (to test
     /// relocation, or to place a DLL); by default the preferred base, then
     /// any free range if that is taken.
+    ///
+    /// Under Rosetta the AVX masked stores of the image's code are patched
+    /// to plain stores (`crate::masked`, MetalVI): Rosetta does them as a
+    /// read-modify-write of the whole vector, which loses other threads'
+    /// writes to the lanes the mask leaves off (`+0x4dac5bf`).
     pub fn map(bytes: &[u8], base: Option<usize>) -> Result<NativeImage> {
+        Self::map_inner(bytes, base, true)
+    }
+
+    /// [`map`](Self::map) without the masked-store patch: only for tests
+    /// that show what the patch prevents.
+    #[doc(hidden)]
+    pub fn map_without_patches(bytes: &[u8], base: Option<usize>) -> Result<NativeImage> {
+        Self::map_inner(bytes, base, false)
+    }
+
+    fn map_inner(bytes: &[u8], base: Option<usize>, patch: bool) -> Result<NativeImage> {
         let info = ImageInfo::parse(bytes)?;
         if info.size_of_image == 0 {
             bail!("image has zero SizeOfImage");
@@ -88,6 +104,9 @@ impl NativeImage {
             let _ = unsafe { mem::release(image.base as *mut u8, image.len) };
             return Err(err);
         }
+        if patch {
+            image.patch_masked_stores(bytes);
+        }
         let pdata = layout::data_directory_offset(bytes, dir::EXCEPTION).map(|at| {
             (
                 layout::read_u32(bytes, at).unwrap_or(0),
@@ -106,6 +125,25 @@ impl NativeImage {
     pub fn base(&self) -> usize {
         self.base
     }
+
+    /// Patches the masked stores (all, unless `VICTORY_PATCH_MASKED` names
+    /// others or `none`) while the mapping is still writable. Title code
+    /// runs under Rosetta only on an x86-64 host.
+    #[cfg(target_arch = "x86_64")]
+    fn patch_masked_stores(&self, bytes: &[u8]) {
+        use crate::masked;
+        let Some(which) = masked::choice(std::env::var("VICTORY_PATCH_MASKED").ok(), true) else {
+            return;
+        };
+        let wanted = masked::wanted_from(Some(&which));
+        let patched = masked::patch(self.base as u64, &self.info, bytes, &wanted);
+        if patched > 0 {
+            tracing::info!(patched, base = format_args!("{:#x}", self.base), "masked stores patched to plain stores");
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn patch_masked_stores(&self, _bytes: &[u8]) {}
 
     pub fn len(&self) -> usize {
         self.len

@@ -1,0 +1,6 @@
+; From LakshanSivakumar/Native-Victory-macOS 2681728 tests/fixtures/native-probe/probe-mfplat.def, GPL-3.0.
+LIBRARY mfplat.dll
+EXPORTS
+MFStartup
+MFShutdown
+MFCreateSourceResolver

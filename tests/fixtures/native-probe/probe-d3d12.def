@@ -1,0 +1,4 @@
+; From LakshanSivakumar/Native-Victory-macOS 2681728 tests/fixtures/native-probe/probe-d3d12.def, GPL-3.0.
+LIBRARY d3d12_xs.dll
+EXPORTS
+D3D12XboxCreateDevice

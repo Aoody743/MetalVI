@@ -13,12 +13,15 @@
 //! The machine-code generation below the Windows glue is pure: inputs are instruction bytes,
 //! register numbers or addresses, outputs are `Vec<u8>`, with no process state, so the F3
 //! harness can include this file and run the encoders natively.
+//!
+//! The same glue runs on the native macOS host (L3 N1, `native::console`): only the memory
+//! calls in `write` and `trampoline` differ, through `victory_platform::mem`.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::collections::HashSet;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::{Mutex, OnceLock};
 
 // =====================================================================================
@@ -231,22 +234,22 @@ pub fn insertq_body(dst: Reg, src: Reg, len: u8, idx: u8) -> Vec<u8> {
 // Windows-only glue: process state, executable memory, the patch-once bookkeeping.
 // =====================================================================================
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use super::decode::ConsoleOnly;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static SITES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 /// Sites that could not be patched: emulated every time, not tried again.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static NOPATCH: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static STATE: Mutex<Arena> = Mutex::new(Arena { next: 0, end: 0, pads: Vec::new() });
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) static PATCHED: AtomicU64 = AtomicU64::new(0);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Arena {
     next: usize,
     end: usize,
@@ -254,7 +257,7 @@ struct Arena {
     pads: Vec<(usize, usize)>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_INSN_PATCH").map_or(true, |v| v != "0"))
@@ -262,7 +265,7 @@ pub(crate) fn enabled() -> bool {
 
 /// A trap at `rip` (an illegal instruction there, or a breakpoint just after it) at a site
 /// patched or being patched: the new `rip` to run again from.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn retry_at(rip: usize, breakpoint: bool) -> Option<usize> {
     let sites = SITES.lock().ok()?;
     let sites = sites.as_ref()?;
@@ -293,8 +296,29 @@ fn write(at: usize, bytes: &[u8]) {
     }
 }
 
+/// [`write`] on the native macOS host (L3 N1): the page opened read-write-execute for the
+/// write and given its protection back.
+#[cfg(target_os = "macos")]
+fn write(at: usize, bytes: &[u8]) {
+    use victory_platform::mem::{self, Protect};
+    let page = mem::page_size();
+    let first = at & !(page - 1);
+    let span = (at + bytes.len()).next_multiple_of(page) - first;
+    let Some(old) = mem::query(at).map(|r| r.protect) else { return };
+    // SAFETY: code bytes of a site we decoded, made writable for the write and restored.
+    unsafe {
+        if mem::protect(first as *mut u8, span, Protect::READ_WRITE_EXECUTE).is_ok() {
+            for (i, &b) in bytes.iter().enumerate() {
+                std::ptr::write_volatile((at + i) as *mut u8, b);
+            }
+            let _ = mem::protect(first as *mut u8, span, old);
+            mem::flush_icache(at as *mut u8, bytes.len());
+        }
+    }
+}
+
 /// Replaces the `new.len()` bytes at `site`: first byte `int3`, then the rest, then the first.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn replace(site: usize, new: &[u8]) {
     write(site, &[0xCC]);
     if new.len() > 1 {
@@ -336,9 +360,42 @@ fn trampoline(arena: &mut Arena, near: usize, n: usize) -> Option<usize> {
     Some(at)
 }
 
+/// Room for `n` bytes of trampoline within ±2 GiB of `near` (native macOS host).
+#[cfg(target_os = "macos")]
+fn trampoline(arena: &mut Arena, near: usize, n: usize) -> Option<usize> {
+    use victory_platform::mem::{self, Protect};
+    let fits = |at: usize| (at as i64 - near as i64).abs() < (1 << 31) - (1 << 20);
+    if arena.next == 0 || arena.next + n > arena.end || !fits(arena.next) {
+        const SIZE: usize = 1 << 20;
+        let base = near & !0xFFFF;
+        let mut got = 0usize;
+        for k in 1..2000usize {
+            for hint in [base.wrapping_sub(k * SIZE), base + k * SIZE] {
+                // SAFETY: a fixed-address allocation fails rather than replaces.
+                let p = unsafe { mem::alloc(Some(hint), SIZE, Protect::READ_WRITE_EXECUTE) }.map_or(0, |p| p as usize);
+                if p != 0 && fits(p) {
+                    got = p;
+                    break;
+                }
+            }
+            if got != 0 {
+                break;
+            }
+        }
+        if got == 0 {
+            return None;
+        }
+        arena.next = got;
+        arena.end = got + SIZE;
+    }
+    let at = arena.next;
+    arena.next += (n + 15) & !15;
+    Some(at)
+}
+
 /// A run of ≥ 5 `int3` within a short jump of `from_end` that is function padding (after a
 /// `ret` or a jump, or longer than any immediate), not yet taken.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn padding(arena: &Arena, from_end: usize) -> Option<usize> {
     let lo = from_end.saturating_sub(128);
     let hi = from_end + 127;
@@ -376,7 +433,7 @@ fn padding(arena: &Arena, from_end: usize) -> Option<usize> {
 
 /// Patches the site just emulated, so it does not trap again. `len`: the bytes of the
 /// instruction to replace (for a clzero loop, the clzero alone).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn patch(site: usize, what: ConsoleOnly, len: usize, code: &[u8]) {
     if !enabled() {
         return;
@@ -456,7 +513,7 @@ pub(crate) fn patch(site: usize, what: ConsoleOnly, len: usize, code: &[u8]) {
 }
 
 /// `site` → `jmp short pad`; pad → `jmp trampoline`; trampoline = `body`; `jmp site+len`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn via_padding(site: usize, len: usize, body: Vec<u8>) -> bool {
     let mut arena = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(pad) = padding(&arena, site + 2) else { return false };
@@ -475,7 +532,7 @@ fn via_padding(site: usize, len: usize, body: Vec<u8>) -> bool {
 }
 
 /// `site` (`len` ≥ 5 bytes) → `jmp trampoline`; trampoline = `body`; `jmp site+len`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn via_jump(site: usize, len: usize, body: Vec<u8>) -> bool {
     if len < 5 {
         return false;

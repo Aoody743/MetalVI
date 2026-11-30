@@ -1,0 +1,11 @@
+; From LakshanSivakumar/Native-Victory-macOS 2681728 tests/fixtures/native-probe/ucrt-math.def, GPL-3.0.
+LIBRARY api-ms-win-crt-math-l1-1-0.dll
+EXPORTS
+sqrt
+pow
+fmod
+ldexp
+frexp
+floorf
+sinf
+_finite
