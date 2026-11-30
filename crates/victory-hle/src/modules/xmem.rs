@@ -502,8 +502,12 @@ fn alias_remove(base: usize) {
 /// `victory_metal::chunks::Alias`). Takes [`ALIASES`] only.
 pub fn physical_alias(va: u64, len: u64) -> Option<u64> {
     let (va, len) = (usize::try_from(va).ok()?, usize::try_from(len).ok()?);
-    let end = va.checked_add(len)?;
     let views = ALIASES.read().unwrap_or_else(|e| e.into_inner());
+    alias_in(&views, va, len).map(|at| at as u64)
+}
+
+fn alias_in(views: &BTreeMap<usize, AliasView>, va: usize, len: usize) -> Option<usize> {
+    let end = va.checked_add(len)?;
     let (&start, first) = views.range(..=va).next_back()?;
     if va >= start + first.len || first.persistent == 0 {
         return None;
@@ -511,15 +515,18 @@ pub fn physical_alias(va: u64, len: u64) -> Option<u64> {
     let offset = first.index * PAGE + (va - start);
     // On through views that show the next pages of the same section.
     let (mut covered, mut next) = (start + first.len, first.index + first.len / PAGE);
-    while covered < end {
-        let (&s, v) = views.range(covered..).next()?;
-        if s != covered || v.section != first.section || v.index != next {
-            return None;
+    if covered < end {
+        let mut following = views.range(covered..);
+        while covered < end {
+            let (&s, v) = following.next()?;
+            if s != covered || v.section != first.section || v.index != next {
+                return None;
+            }
+            covered += v.len;
+            next += v.len / PAGE;
         }
-        covered += v.len;
-        next += v.len / PAGE;
     }
-    (offset + len <= first.persistent_len).then(|| (first.persistent + offset) as u64)
+    (offset + len <= first.persistent_len).then(|| first.persistent + offset)
 }
 
 /// The most bytes and pieces one mirror maps ([`physical_mirror`]).
@@ -716,12 +723,14 @@ pub fn physical_mirror(va: u64, len: u64) -> Option<(u64, u64, u64)> {
     let (start, runs, owners) = {
         let views = ALIASES.read().unwrap_or_else(|e| e.into_inner());
         let (&start, first) = views.range(..=va).next_back()?;
-        if va >= start + first.len {
+        let first_end = start + first.len;
+        if va >= first_end || end <= first_end {
             return None;
         }
         let mut runs: Vec<(usize, usize, usize)> = Vec::new();
         let mut owners: Vec<std::sync::Weak<Section>> = Vec::new();
         let (mut at, mut view) = (start, first);
+        let mut following = views.range(first_end..);
         loop {
             let pages = view.len / PAGE;
             match runs.last_mut() {
@@ -739,7 +748,7 @@ pub fn physical_mirror(va: u64, len: u64) -> Option<(u64, u64, u64)> {
             if covered - start > MIRROR_MAX_BYTES || runs.len() > MIRROR_MAX_PIECES {
                 return None;
             }
-            let (&s, v) = views.range(covered..).next()?;
+            let (&s, v) = following.next()?;
             if s != covered {
                 return None; // a gap: not all physical memory
             }
@@ -2069,6 +2078,28 @@ mod tests {
         // SAFETY: our own reservation is empty.
         assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn alias_lookup_crosses_adjacent_views_and_stops_at_a_gap() {
+        let start = 16 * PAGE;
+        let persistent = 32 * PAGE;
+        let views = [0, 1, 2, 4].into_iter().map(|index| {
+            (start + index * PAGE, AliasView {
+                len: PAGE,
+                section: 1,
+                owner: std::sync::Weak::new(),
+                index,
+                persistent,
+                persistent_len: 5 * PAGE,
+            })
+        }).collect();
+        assert_eq!(alias_in(&views, start, 1), Some(persistent));
+        assert_eq!(
+            alias_in(&views, start + PAGE - 8, PAGE + 16),
+            Some(persistent + PAGE - 8)
+        );
+        assert_eq!(alias_in(&views, start, 3 * PAGE + 1), None);
     }
 
     /// A title range across views of pages that do not follow on gets a
