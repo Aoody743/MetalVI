@@ -1627,6 +1627,10 @@ struct Lane {
     fifo: VecDeque<Segment>,
     /// The front was held at a wait on the CPU when last looked at.
     held: bool,
+    /// When a held front was last looked at: while other FIFOs of its queue
+    /// can run, it is looked at again only every [`HELD_POLL`] (each look
+    /// may read title memory through the kernel).
+    looked: Instant,
 }
 
 /// The encoder thread's state.
@@ -1723,7 +1727,7 @@ impl Encoder {
             let i = match lanes.iter().position(|l| l.key == s.source_queue) {
                 Some(i) => i,
                 None => {
-                    lanes.push(Lane { key: s.source_queue, fifo: VecDeque::new(), held: false });
+                    lanes.push(Lane { key: s.source_queue, fifo: VecDeque::new(), held: false, looked: Instant::now() });
                     lanes.len() - 1
                 }
             };
@@ -1949,7 +1953,13 @@ impl Encoder {
         let tracked = h.key.1 == "fence" || lock(&self.inner.tags).get(&h.key.0).is_some_and(|t| t.enqueued >= h.value);
         let ns = h.since.elapsed().as_nanos() as u64;
         let presents = self.inner.presents.load(Ordering::Relaxed).saturating_sub(h.present);
-        let row = ledger.rows.entry((h.source, h.key.0, h.key.1, h.key.2)).or_default();
+        // Bounded: past 4096 keys (fences come and go at new addresses)
+        // the rest sum into one overflow row.
+        let mut key = (h.source, h.key.0, h.key.1, h.key.2);
+        if ledger.rows.len() >= 4096 && !ledger.rows.contains_key(&key) {
+            key = (None, 0, "overflow", "");
+        }
+        let row = ledger.rows.entry(key).or_default();
         row.holds += 1;
         if tracked { row.tracked += 1 } else { row.untracked += 1 }
         row.presents_max = row.presents_max.max(presents);
@@ -2192,11 +2202,18 @@ impl Encoder {
         // Why nothing ran: a budget, ring or host cause over a held one.
         let mut cause: Option<Blocked> = None;
         let mut chosen = None;
-        for k in 0..lanes {
-            let i = (self.next[q] + k) % lanes;
+        // Round robin from `next`; FIFOs held when looked at less than
+        // `HELD_POLL` ago last (only looked at if no other can run).
+        let now = Instant::now();
+        let (fresh, recent): (Vec<usize>, Vec<usize>) = (0..lanes)
+            .map(|k| (self.next[q] + k) % lanes)
+            .filter(|&i| !self.lanes[q][i].fifo.is_empty())
+            .partition(|&i| !self.lanes[q][i].held || now.saturating_duration_since(self.lanes[q][i].looked) >= HELD_POLL);
+        for i in fresh.into_iter().chain(recent) {
             let Some(front) = self.lanes[q][i].fifo.front() else { continue };
             let (front_estimate, front_host) = (front.estimate_ns, matches!(front.work, Work::Host(_)));
             let Some(gpu_waits) = self.runnable(front) else {
+                self.lanes[q][i].looked = Instant::now();
                 self.note_held(q, i);
                 cause.get_or_insert(Blocked::Held);
                 continue;
