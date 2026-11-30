@@ -65,10 +65,7 @@ impl MetalBackend {
     /// alpha). Series S presents its UI as a second plane over a scene plane
     /// that is black in menus: showing only the first left the window black.
     /// False if it could not (the caller may present the D3D12 way).
-    /// `waits` (an asynchronous present, `metal_exec::present_async`): its
-    /// command buffer first waits on the GPU for each (event, value), and is
-    /// not waited for.
-    pub(crate) fn present_metal(&self, planes: &[This], waits: Option<&[(victory_metal::events::SharedEvent, u64)]>) -> bool {
+    pub(crate) fn present_metal(&self, planes: &[This]) -> bool {
         static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
         if self.stopped_endpoint("present") {
             return false;
@@ -118,9 +115,6 @@ impl MetalBackend {
         if let Some(conv) = p.converter.as_mut() {
             let dxgi = crate::resource::pc_format(source.desc.format);
             if let Ok(cb) = self.queue.command_buffer() {
-                for (event, value) in waits.unwrap_or(&[]) {
-                    cb.encode_wait(event, *value);
-                }
                 let drawn = conv.draw(&cb, &source.texture, dxgi, &target, Default::default()).and_then(|()| {
                     overlays.iter().try_for_each(|o| {
                         conv.overlay(&cb, &o.texture, crate::resource::pc_format(o.desc.format), &target, Default::default())
@@ -129,9 +123,6 @@ impl MetalBackend {
                 match drawn {
                     Ok(()) => {
                         cb.present(&drawable);
-                        if waits.is_some() {
-                            return super::metal::submit_unwaited(&cb, "present conversion").is_ok();
-                        }
                         return super::metal::submit_checked(&cb, &[], true, "present conversion").is_ok();
                     }
                     Err(e) => warn_once("colour conversion refused the source, plain blit instead", &e),
@@ -185,16 +176,10 @@ impl MetalBackend {
             },
         ];
         let Ok(cb) = self.queue.command_buffer() else { return fell_back("no command buffer") };
-        for (event, value) in waits.unwrap_or(&[]) {
-            cb.encode_wait(event, *value);
-        }
         if cb.render_pass_with(&pass, &steps).is_err() {
             return fell_back("the blit pass did not encode");
         }
         cb.present(&drawable);
-        if waits.is_some() {
-            return super::metal::submit_unwaited(&cb, "present blit").is_ok();
-        }
         super::metal::submit_checked(&cb, &[], true, "present blit").is_ok()
     }
 }
