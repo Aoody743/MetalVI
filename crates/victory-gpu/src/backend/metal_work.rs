@@ -106,25 +106,18 @@ struct Solo {
     heavy: bool,
 }
 
-/// Which solo operations learn their estimate: unset (default since the
-/// timeline batches command buffers, 2026-11-30) the fixed-cost kinds and
-/// indirect dispatches; `1` indirect draws too; `fixed` only the
+/// Which solo operations learn their estimate: `VICTORY_METAL_INDIRECT_LEARN=1`
+/// all of them; unset or `fixed` (default since 2026-11-29) only the
 /// fixed-cost kinds (clears, texture copies, resolves, readbacks, ambient),
 /// whose cost does not depend on GPU-written data; `0` none. Indirect
-/// operations learned without the [`Guard`] packed command buffers that
-/// ran 491-495 ms on the GPU (fuse, then a title assert: 11-29 runs learn3,
-/// learnclean-a); unlearned, each indirect dispatch ran alone (about half
-/// of the 1,000-1,600 command buffers a 3D frame, M4 trace). Learned
-/// indirect operations are packed only under the [`Guard`], and the
-/// timeline keeps its packed budget for the whole command buffer
-/// ([`pack_cap`]). Indirect draws stay unlearned by default: learned, a run
-/// of them on one target shares a render pass in `run_batch` with no check
-/// of a depth target sampled after being written (`pass_merge`'s stop).
+/// operations learned too packed command buffers that ran 491-495 ms on the
+/// GPU (fuse, then a title assert: 11-29 runs learn3, learnclean-a), while
+/// the fixed kinds alone made ~1,400 one-operation command buffers a second.
+/// Learned indirect operations are packed only under the [`Guard`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Learn {
     Off,
     Fixed,
-    Dispatches,
     All,
 }
 
@@ -140,9 +133,8 @@ fn learn_mode() -> Learn {
     static MODE: std::sync::OnceLock<Learn> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_METAL_INDIRECT_LEARN").as_deref() {
         Ok("1") => Learn::All,
-        Ok("fixed") => Learn::Fixed,
         Ok("0") => Learn::Off,
-        _ => Learn::Dispatches,
+        _ => Learn::Fixed,
     })
 }
 
@@ -221,20 +213,27 @@ impl Guard {
     }
 }
 
-/// The packing guard's budget for a command buffer that holds `ops`, when
-/// one of them is a learned (packed) indirect operation ([`cost`]); 0
-/// otherwise. The timeline keeps it for the whole command buffer it batches
-/// them into (`exec::Segment::cap_ns`).
-pub(super) fn pack_cap(ops: &[Arc<MetalOp>]) -> u64 {
-    let g = guard();
-    if g.on && ops.iter().any(|op| cost(op).1) { g.pack_ns } else { 0 }
+/// Whether the timeline's `run_batch` command buffers order their encoders
+/// by a fence (`victory_metal::CommandBuffer::serialize_encoders`):
+/// `VICTORY_METAL_ENCODER_FENCE=1` on, `0` off; unset: on when every solo
+/// kind learns (`VICTORY_METAL_INDIRECT_LEARN=1`). Metal does not order a
+/// command buffer's encoders over untracked memory unless both are compute
+/// passes (PACK-C measurements: render then compute, compute then render
+/// and render then render all ran out of order). Packed command buffers mix
+/// draws, clears, copies and dispatches; an indirect operation packed after
+/// a draw could read arguments not yet written. Before learning, every
+/// indirect operation began a command buffer of its own, after all earlier
+/// work completed.
+pub(super) fn encoder_fence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_METAL_ENCODER_FENCE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => learn_mode() == Learn::All,
+    })
 }
 
-/// Command buffers of the old path whose encoders were ordered by a fence
-/// (all of them: Metal does not order a command buffer's encoders over
-/// untracked memory unless both are compute passes; PACK-C measurements:
-/// render then compute, compute then render and render then render all ran
-/// out of order).
+/// Command buffers whose encoders were ordered by a fence.
 pub(super) static FENCED_BUFFERS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn guard() -> Guard {
@@ -280,7 +279,6 @@ fn solo_estimate(op: &MetalOp) -> Option<(u64, bool)> {
     let ind = indirect(op);
     let learns = match learn_mode() {
         Learn::All => true,
-        Learn::Dispatches => !ind || matches!(op, MetalOp::DispatchIndirect(_)),
         Learn::Fixed => !ind,
         Learn::Off => false,
     };
@@ -356,16 +354,7 @@ pub(super) fn reservation(ops: &[Arc<MetalOp>]) -> u64 {
 const LOG_NS: u64 = 100_000_000;
 pub(super) static OVERRUNS: AtomicU64 = AtomicU64::new(0);
 
-/// What a segment's command buffer measured: learned from only when the
-/// segment had it alone (`seen.shared == 1`); shared, the overrun guard
-/// still judges the whole command buffer against its estimate.
-pub(super) fn observe(ops: &[Arc<MetalOp>], seen: victory_metal::exec::Observed) {
-    let ns = seen.gpu_ns;
-    // (A failed command buffer is logged below whether shared or not.)
-    if seen.shared > 1 && ns != 0 {
-        observe_shared(ops, ns, seen.estimate_ns);
-        return;
-    }
+pub(super) fn observe(ops: &[Arc<MetalOp>], ns: u64) {
     // `VICTORY_METAL_COUNT_WATCH` (diagnostic, off): the same bounds read again.
     super::count_watch::note_complete(ops, ns);
     if ns == 0 {
@@ -427,39 +416,6 @@ pub(super) fn observe(ops: &[Arc<MetalOp>], seen: victory_metal::exec::Observed)
     if let Some(n) = units && ns != 0 { cost.store(ns.div_ceil(n), Ordering::Relaxed); }
 }
 
-/// A command buffer this segment's `ops` shared with others: if it holds a
-/// learned indirect operation and ran far over the estimate of the whole
-/// command buffer, every indirect operation in it runs alone from now on
-/// (each segment's observer makes its own heavy); long ones are logged. No
-/// time is learned (it is not these operations' own).
-fn observe_shared(ops: &[Arc<MetalOp>], ns: u64, estimate_ns: u64) {
-    super::count_watch::note_complete(ops, ns);
-    if ns == 0 {
-        return;
-    }
-    if ns >= LOG_NS {
-        static LINES: AtomicU64 = AtomicU64::new(0);
-        if LINES.fetch_add(1, Ordering::Relaxed) < 100 {
-            tracing::warn!(gpu_ns = ns, estimate_ns, ops = ops.len(), what = %super::inflight::describe(ops),
-                "Metal: long batched command buffer (these operations were in it)");
-        }
-    }
-    let g = guard();
-    if g.on && ops.iter().any(|op| cost(op).1) && g.overran(estimate_ns, ns) {
-        let mut newly = 0;
-        for op in ops.iter().filter(|op| indirect(op)) {
-            if let Some(key) = solo_key(op) {
-                newly += usize::from(make_heavy(key));
-            }
-        }
-        let total = OVERRUNS.fetch_add(1, Ordering::Relaxed) + 1;
-        if total <= 200 {
-            tracing::warn!(gpu_ns = ns, estimate_ns, ops = ops.len(), newly_heavy = newly, total, what = %super::inflight::describe(ops),
-                "Metal: batched command buffer over its estimate; its indirect operations run alone from now on");
-        }
-    }
-}
-
 /// GPU time against wall time, logged every 5 s: whether a slow stretch is
 /// the GPU's work or time spent elsewhere (encoding, waiting, the title).
 /// Wall time spent in `run_batch` (encoding, submitting, waiting).
@@ -501,6 +457,14 @@ pub(super) fn gpu_busy_as(gpu_ns: u64, ops: u64, first: Option<&'static str>) {
 pub(super) fn dispatch_segments_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_METAL_DISPATCH_SEGMENTS").as_deref() != Ok("0"))
+}
+
+/// Cut a bounded command buffer after every compute pass (as before
+/// 0056e07): the default again since 2026-11-28, for the reason given at
+/// `SOLO_MAX_NS`. `VICTORY_METAL_CUT_EVERY_PASS=0` cuts by dispatch count.
+pub(super) fn cut_every_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_CUT_EVERY_PASS").as_deref() != Ok("0"))
 }
 
 /// An over-window operation runs alone. Replan after each completion so

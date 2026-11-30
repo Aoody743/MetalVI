@@ -490,7 +490,7 @@ fn complete_checked(
     diag::LAST_GPU_NS.store(gpu_ns, std::sync::atomic::Ordering::Relaxed);
     diag::GPU_NS_TOTAL.fetch_add(gpu_ns, std::sync::atomic::Ordering::Relaxed);
     diag::GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    work::observe(ops, victory_metal::exec::Observed { gpu_ns, estimate_ns: 0, shared: 1 });
+    work::observe(ops, gpu_ns);
     work::gpu_busy(gpu_ns, ops);
     if super::metal_split::on() {
         let (start, end) = cb.gpu_interval_ns();
@@ -1254,11 +1254,12 @@ impl MetalBackend {
             None => self.queue.command_buffer(),
         };
         let Ok(mut cb) = made else { return false };
-        // The old path's command buffers order their encoders by a fence,
-        // as the timeline's do: Metal does not order render passes over
+        // The old path's command buffers order their encoders by a fence
+        // too when the timeline's do (`work::encoder_fence`; PACK-C left
+        // this path out): Metal does not order render passes over
         // untracked memory within a command buffer.
         let fence_encoders = |cb: &victory_metal::CommandBuffer| -> bool {
-            if external {
+            if external || !work::encoder_fence() {
                 return true;
             }
             match victory_metal::events::Fence::new(&self.device) {
@@ -1434,9 +1435,7 @@ impl MetalBackend {
                     let mut in_pass = 0u32;
                     while let Some(MetalOp::Dispatch(c)) = ops.get(i).map(|o| &**o) {
                         // A pass of at most `pass_dispatches` (see `bounded`).
-                        // A bounded command buffer is cut after every
-                        // compute pass (see `SOLO_MAX_NS`).
-                        let cap = in_pass;
+                        let cap = if work::cut_every_pass() { in_pass } else { cb_dispatches.saturating_add(in_pass) };
                         if i == planned_end || cap >= pass_dispatches {
                             break;
                         }
@@ -2022,7 +2021,7 @@ impl MetalBackend {
                 // buffer of its own, after the resolve's and before the next.
                 Some("ambient order")
             } else if bounded && (cb_dispatches >= pass_dispatches
-                || matches!(*ops[group_start], MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_)))
+                || work::cut_every_pass() && matches!(*ops[group_start], MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_)))
             {
                 Some("compute pass")
             } else {

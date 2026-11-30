@@ -50,7 +50,7 @@ impl Setup {
         // One record: one group.
         let records = backend.device.shared_buffer(&[1u32, 1, 1].map(u32::to_le_bytes).concat()).unwrap();
         backend.chunks().residency().add(&[mem.handle(), records.handle()]);
-        let timeline = Timeline::new(backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }, Hooks::default()).unwrap();
+        let timeline = Timeline::new(backend.device.clone(), Config { max_segments_per_cb: 1, ..Config::default() }.chain_from_env(), Hooks::default()).unwrap();
         for q in 0..2 {
             timeline.queue(q).add_residency_set(backend.chunks().residency());
         }
@@ -193,10 +193,11 @@ fn learned_indirect_dispatches_pack_within_the_guard() {
     // Learned alone: estimates of at least 200 us, packed.
     let (est, packed) = work::cost(&ops[0]);
     assert!(packed && (g.min_ns..work::WINDOW_NS).contains(&est), "{est} {packed}");
+    let fenced = work::FENCED_BUFFERS.load(Ordering::Relaxed);
     let (planned, committed) = s.run(&ops);
     s.check(ops.len(), "packed round");
-    // (Every encoder of a timeline command buffer is ordered by its queue's
-    // fence: `exec::Encoder::step`.)
+    assert!(work::encoder_fence(), "on when every solo kind learns");
+    assert_eq!(work::FENCED_BUFFERS.load(Ordering::Relaxed) - fenced, planned.len() as u64, "every chunk's encoders fenced");
     println!("packed round: {} chunks {planned:?}, {committed} command buffers, estimate {est} ns", planned.len());
     assert!(planned.len() < first.len(), "learned ops share command buffers");
     assert_eq!(planned.iter().sum::<usize>(), ops.len());

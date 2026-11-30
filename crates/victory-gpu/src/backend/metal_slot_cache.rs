@@ -11,9 +11,10 @@
 //! heap released. Entries whose resolution was missing something are never
 //! clean, so they are retried every time, as before.
 //!
-//! On with the execution timeline's default. While a frame package is
-//! recorded, and in unit tests, the timeline stays off, and so does this
-//! cache: the record path is unchanged there.
+//! On with the execution timeline's default. `VICTORY_METAL_SLOT_CACHE=1`
+//! forces it on and `=0` forces it off. While a frame package is recorded,
+//! and in unit tests, the timeline stays off, and so does this cache: the
+//! record path is unchanged there.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,13 +25,34 @@ static CLEAN: Mutex<Option<HashMap<(usize, u32), (u64, u64)>>> = Mutex::new(None
 /// More than this many clean slots: start over (bounded memory).
 const MOST: usize = 1 << 20;
 
-/// On with the execution timeline's default (on since 2026-11-29, except
-/// while a frame package is recorded and in unit tests). This does not ask
-/// whether the timeline object started: the cache belongs to the record
-/// step.
+/// `VICTORY_METAL_SLOT_CACHE=1` forces the cache on and `=0` forces it off.
+/// Otherwise it follows the execution timeline's default (`timeline_default`:
+/// on since 2026-11-29, except while a frame package is recorded and in unit
+/// tests).
+fn enabled_for(slot_cache: Option<&str>, timeline_default: bool) -> bool {
+    match slot_cache {
+        Some("1") => true,
+        Some("0") => false,
+        _ => timeline_default,
+    }
+}
+
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !cfg!(test) && !super::metal::package::recording_requested())
+    *ON.get_or_init(|| {
+        let slot_cache = std::env::var("VICTORY_METAL_SLOT_CACHE");
+        // Same unset default as `metal_exec::on`. Checking `EXEC == "1"`
+        // left the cache off on a default run: the variable is unset, not
+        // "1", so every dispatch re-resolved slots the timeline path had
+        // already learned to skip. This does not ask whether the timeline
+        // object started. The cache belongs to the record step, and `=1`
+        // used to enable it even when the timeline could not start.
+        let timeline_default = !cfg!(test) && !super::metal::package::recording_requested();
+        enabled_for(
+            slot_cache.as_deref().ok(),
+            timeline_default,
+        )
+    })
 }
 
 /// The current generation (read before resolving, passed to [`mark`]).
@@ -102,6 +124,27 @@ pub(crate) fn root_extent(va: u64) -> (Option<(u64, u64)>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follows_the_timeline_default() {
+        // (slot cache, timeline default, cache on)
+        let cases = [
+            (None, true, true),
+            (None, false, false),
+            (Some("1"), false, true),
+            (Some("0"), true, false),
+            (Some(""), true, true),
+            (Some(""), false, false),
+            (Some("maybe"), true, true),
+        ];
+        for (slot_cache, timeline_default, want) in cases {
+            assert_eq!(
+                enabled_for(slot_cache, timeline_default),
+                want,
+                "slot={slot_cache:?} timeline_default={timeline_default}"
+            );
+        }
+    }
 
     #[test]
     fn slots_stop_being_clean_on_writes_and_staleness() {

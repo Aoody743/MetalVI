@@ -1023,8 +1023,7 @@ fn in_flight_budget_blocks_the_encoder_only() {
     let t = g.timeline(Config { max_in_flight: 2, ..cfg(false) });
     let start = Instant::now();
     for i in 0..10u32 {
-        // A value write each: a command buffer each.
-        t.submit(0, vec![Segment::new("spin", Work::Compute(vec![g.spin_item(&spin, 0, i)])).write(Some((0x7d1, u64::from(i) + 1)), || {})]).unwrap();
+        t.submit(0, vec![Segment::new("spin", Work::Compute(vec![g.spin_item(&spin, 0, i)])).write(None, || {})]).unwrap();
     }
     let submitted = start.elapsed();
     assert!(t.drain(SECOND).unwrap(), "everything ran");
@@ -1161,8 +1160,7 @@ fn fault_fuse_stops_after_one() {
     let t = Timeline::new(g.device.clone(), Config { fuse_ns: 1, max_in_flight: 1, ..cfg(false) }, hooks).unwrap();
     let log: Log = Default::default();
     t.submit(0, vec![
-        // A value write: the command buffer ends after it.
-        Segment::new("one", Work::Compute(vec![g.add(1, 0, 1)])).write(Some((0x7d0, 1)), logger(&log, 0, 1)),
+        Segment::new("one", Work::Compute(vec![g.add(1, 0, 1)])).write(None, logger(&log, 0, 1)),
         Segment::new("two", Work::Compute(vec![g.add(2, 0, 1)])).write(None, logger(&log, 0, 2)),
     ])
     .unwrap();
@@ -1371,18 +1369,20 @@ fn fault_outer_stop_releases_waiters() {
 fn fence_orders_command_buffers() {
     let _pool = Pool::new();
     let g = Gpu::new();
-    g.set(100, 5);
-    let t = g.timeline(Config { max_in_flight: 8, max_segments_per_cb: 1, ..cfg(false) });
-    let segs = (0..32u32).map(|i| Segment::new("link", Work::Compute(vec![g.add(101 + i, 100 + i, 1)]))).collect();
-    t.submit(0, segs).unwrap();
-    assert!(t.drain(SECOND).unwrap(), "everything ran");
-    for i in 0..=32u32 {
-        assert_eq!(g.get((100 + i) as usize), 5 + i, "link {i}");
+    for fence_chain in [true, false] {
+        g.set(100, 5);
+        let t = g.timeline(Config { fence_chain, max_in_flight: 8, max_segments_per_cb: 1, ..cfg(false) });
+        let segs = (0..32u32).map(|i| Segment::new("link", Work::Compute(vec![g.add(101 + i, 100 + i, 1)]))).collect();
+        t.submit(0, segs).unwrap();
+        assert!(t.drain(SECOND).unwrap(), "everything ran");
+        for i in 0..=32u32 {
+            assert_eq!(g.get((100 + i) as usize), 5 + i, "fence_chain {fence_chain}: link {i}");
+        }
+        let s = t.stats();
+        println!("fence_chain {fence_chain}: committed {:?} chain_waits_skipped {} max_in_flight {:?}", s.committed, s.chain_waits_skipped, s.max_in_flight);
+        assert_eq!(s.committed[0], 32);
+        assert_eq!(s.chain_waits_skipped, if fence_chain { 31 } else { 0 });
     }
-    let s = t.stats();
-    println!("committed {:?} chain_waits_skipped {} max_in_flight {:?}", s.committed, s.chain_waits_skipped, s.max_in_flight);
-    assert_eq!(s.committed[0], 32);
-    assert_eq!(s.chain_waits_skipped, 31);
 }
 
 /// `gpu_idle` returns once every command buffer committed before it has
@@ -2388,6 +2388,19 @@ fn forgotten_fence_starts_fresh() {
 }
 
 
+/// LAT-1: `VICTORY_METAL_FENCE_CHAIN` parses to `Config::fence_chain_all`,
+/// off unless `all` (or `1`).
+#[test]
+fn fence_chain_all_switch_parses() {
+    assert!(!Config::default().fence_chain_all);
+    assert!(!fence_chain_all_from(None));
+    assert!(!fence_chain_all_from(Some("")));
+    assert!(!fence_chain_all_from(Some("0")));
+    assert!(!fence_chain_all_from(Some("compute")));
+    assert!(fence_chain_all_from(Some("all")));
+    assert!(fence_chain_all_from(Some("1")));
+}
+
 /// Metal objects moved into `Work::Encode` closures (each used by one
 /// thread at a time).
 struct Owned<T>(T);
@@ -2492,20 +2505,20 @@ fn encode_step(p: &Arc<Owned<Passes>>, buf: &Buffer, step: Step) -> Segment {
     }) })
 }
 
-/// LAT-1: render, compute and blit command buffers of one queue, each
-/// reading what the one before wrote (untracked memory), run in order when
-/// chained by the queue's fence instead of the chain event; a signal-only
-/// command buffer after them still waits for all of them (its late chain
-/// event wait) before another queue's GPU wait lets a reader go.
+/// LAT-1 `fence_chain_all`: render, compute and blit command buffers of one
+/// queue, each reading what the one before wrote (untracked memory), run in
+/// order when chained by the queue's fence instead of the chain event; a
+/// signal-only command buffer after them still waits for all of them (its
+/// late chain event wait) before another queue's GPU wait lets a reader go.
 #[test]
 #[ignore = "requires Metal"]
-fn fence_chain_orders_mixed_command_buffers() {
+fn fence_chain_all_orders_mixed_command_buffers() {
     let _pool = Pool::new();
     let g = Gpu::new();
     let p = Passes::new(&g);
     const ROUNDS: u64 = 10;
-    {
-        let t = g.timeline(Config { max_in_flight: 8, max_segments_per_cb: 1, ..cfg(false) });
+    for all in [false, true] {
+        let t = g.timeline(Config { fence_chain_all: all, max_in_flight: 8, max_segments_per_cb: 1, ..cfg(false) });
         for round in 1..=ROUNDS {
             for i in [0, 1, 2, 5, 6] {
                 g.set(i, 0);
@@ -2517,18 +2530,22 @@ fn fence_chain_orders_mixed_command_buffers() {
             t.submit(1, vec![Segment::new("reader", Work::Compute(vec![g.add(6, 5, 0)])).wait_fence(F0, round)]).unwrap();
             assert!(t.drain(SECOND).unwrap(), "everything ran");
             let got = [0, 1, 2, 5, 6].map(|i| g.get(i));
-            assert_eq!(got, [32768, 16384, 16384, 32768, 32768], "round {round}: p[0], p[1], p[2], p[5], p[6]");
+            assert_eq!(got, [32768, 16384, 16384, 32768, 32768], "all {all}, round {round}: p[0], p[1], p[2], p[5], p[6]");
         }
         let s = t.stats();
         println!(
-            "fence chain: committed {:?} chain_waits_skipped {} chain_waits_late {} gpu_fence_waits {} cpu_held {} encoder_fences {}",
+            "fence_chain_all {all}: committed {:?} chain_waits_skipped {} chain_waits_late {} gpu_fence_waits {} cpu_held {} encoder_fences {}",
             s.committed, s.chain_waits_skipped, s.chain_waits_late, s.gpu_fence_waits, s.cpu_held, s.encoder_fences
         );
         assert!(t.stopped().is_none());
         assert_eq!(s.committed[0], 6 * ROUNDS);
-        // Steps 2-5 by the fence, the signal-only one late, every round.
-        assert!(s.chain_waits_skipped >= 5 * ROUNDS, "{}", s.chain_waits_skipped);
-        assert_eq!(s.chain_waits_late, ROUNDS);
+        if all {
+            // Steps 2-5 by the fence, the signal-only one late, every round.
+            assert!(s.chain_waits_skipped >= 5 * ROUNDS, "{}", s.chain_waits_skipped);
+            assert_eq!(s.chain_waits_late, ROUNDS);
+        } else {
+            assert_eq!(s.chain_waits_late, 0);
+        }
     }
 }
 
@@ -2543,7 +2560,7 @@ fn serialized_closures_and_signals_share_a_command_buffer() {
     let g = Gpu::new();
     let p = Passes::new(&g);
     const ROUNDS: u64 = 10;
-    let t = g.timeline(Config { max_in_flight: 8, max_segments_per_cb: 16, ..cfg(false) });
+    let t = g.timeline(Config { fence_chain_all: true, max_in_flight: 8, max_segments_per_cb: 16, ..cfg(false) });
     for round in 1..=ROUNDS {
         for i in [0, 1, 2, 5, 6] {
             g.set(i, 0);
@@ -2570,15 +2587,15 @@ fn serialized_closures_and_signals_share_a_command_buffer() {
 /// increment per command buffer: none lost).
 #[test]
 #[ignore = "requires Metal"]
-fn fence_chain_gaps_between_command_buffers() {
+fn fence_chain_all_gaps_between_command_buffers() {
     let _pool = Pool::new();
     let g = Gpu::new();
     let p = Passes::new(&g);
     const N: usize = 96;
     let mut p50s = Vec::new();
-    for all in [true, true] {
+    for all in [false, true, false, true] {
         g.set(10, 0);
-        let t = g.timeline(Config { max_in_flight: 16, max_segments_per_cb: 1, ..cfg(false) });
+        let t = g.timeline(Config { fence_chain_all: all, max_in_flight: 16, max_segments_per_cb: 1, ..cfg(false) });
         // The first command buffer spins so the others are committed behind it.
         let mut segs = vec![encode_step(&p, &g.buf, Step::Sum)];
         for i in 0..N {
@@ -2736,216 +2753,4 @@ fn wait_graph_names_writers() {
     // writer is named either way.
     assert!(["gpu=1]", "met=1]", "held_tracked=1]"].iter().any(|how| graph.contains(&format!("[0xa <- q1:0xb memory:0x7b1 {how}"))), "{graph}");
     assert!(graph.contains("[0xa <- cpu fence:0xf0 held_tracked=1]"), "{graph}");
-}
-
-/// Batching: a wait whose value comes from a tracked bottom-of-pipe write
-/// another queue has committed (not completed) is a GPU wait: the reader's
-/// command buffer is committed before the writer finished and still reads
-/// what the writer wrote. A few rounds; one must have needed the GPU wait.
-#[test]
-#[ignore = "requires Metal"]
-fn gpu_side_wait_orders_writer_and_reader_across_queues() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    let spin = g.spin(1_000_000);
-    let mut hows = Vec::new();
-    for round in 0..5u32 {
-        g.set(0, 3);
-        g.set(1, 0);
-        g.set(2, 0);
-        let t = g.timeline(cfg(false));
-        let memory = Arc::new(AtomicU64::new(0));
-        let mw = memory.clone();
-        let mut items = Vec::new();
-        for k in 0..6 {
-            items.push(g.spin_item(&spin, 64, 3 + k));
-            items.push(ComputeItem::Barrier);
-        }
-        items.push(g.add(1, 0, 1));
-        let mut writer = Segment::new("writer", Work::Compute(items)).write(Some((0x7c0, 5)), move || mw.store(5, Ordering::Release));
-        writer.source_queue = Some(0xb);
-        t.submit(1, vec![writer]).unwrap();
-        let start = Instant::now();
-        while t.stats().committed[1] == 0 && start.elapsed() < SECOND {
-            std::thread::yield_now();
-        }
-        let m = memory.clone();
-        let mut reader = Segment::new("reader", Work::Compute(vec![g.add(2, 1, 10)]))
-            .wait_tag(0x7c0, 5, true, Arc::new(move || m.load(Ordering::Acquire) >= 5));
-        reader.source_queue = Some(0xa);
-        t.submit(0, vec![reader]).unwrap();
-        assert!(t.drain(SECOND).unwrap(), "everything ran");
-        assert_eq!((g.get(1), g.get(2)), (4, 14), "round {round}: the reader saw the writer's result");
-        let s = t.stats();
-        let graph = t.wait_graph();
-        println!("round {round}: gpu_tag_waits={} cpu_held={} graph {graph}", s.gpu_tag_waits, s.cpu_held);
-        assert!(graph.contains("[0xa <- q1:0xb memory:0x7c0"), "{graph}");
-        assert!(t.stopped().is_none());
-        hows.push(s.gpu_tag_waits);
-        if s.gpu_tag_waits == 1 {
-            assert!(graph.contains("memory:0x7c0 gpu=1]"), "{graph}");
-            return;
-        }
-    }
-    panic!("no round needed a GPU wait: {hows:?}");
-}
-
-/// A value the title writes from the CPU (no tracked writer) still holds
-/// its reader on the CPU, never on the GPU; what is behind the reader in
-/// its FIFO waits too, and the wait graph names no writer.
-#[test]
-#[ignore = "requires Metal"]
-fn a_cpu_written_value_still_holds_on_the_cpu() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    g.set(0, 4);
-    let t = g.timeline(cfg(false));
-    let memory = Arc::new(AtomicU64::new(0));
-    let m = memory.clone();
-    let mut reader = Segment::new("reader", Work::Compute(vec![g.add(1, 0, 1)]))
-        .wait_tag(0x7c1, 9, true, Arc::new(move || m.load(Ordering::Acquire) >= 9));
-    reader.source_queue = Some(0xa);
-    let mut behind = Segment::new("behind", Work::Compute(vec![g.add(2, 1, 1)]));
-    behind.source_queue = Some(0xa);
-    t.submit(0, vec![reader, behind]).unwrap();
-    assert!(!t.drain(SECOND).unwrap(), "held");
-    assert_eq!(t.stats().committed[0], 0);
-    memory.store(9, Ordering::Release);
-    let start = Instant::now();
-    while t.stats().committed[0] == 0 && start.elapsed() < SECOND {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(t.drain(SECOND).unwrap());
-    assert_eq!((g.get(1), g.get(2)), (5, 6));
-    let s = t.stats();
-    assert_eq!((s.gpu_tag_waits, s.cpu_held, s.stale_label_holds), (0, 1, 0), "{s:?}");
-    let graph = t.wait_graph();
-    assert!(graph.contains("[0xa <- - memory:0x7c1 held_untracked=1]"), "{graph}");
-}
-
-/// Batching keeps the order of bottom-of-pipe writes and never moves work
-/// past a wait: five segments (each writes, none a value anyone waits for)
-/// share one command buffer, cut before the held wait; nothing behind the
-/// wait runs until it is met; then the rest runs, writes in order.
-#[test]
-#[ignore = "requires Metal"]
-fn batching_keeps_write_order_and_never_passes_a_wait() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    g.set(100, 1);
-    let log: Log = Default::default();
-    let t = g.timeline(cfg(false));
-    let mut segs = Vec::new();
-    for k in 0..5u32 {
-        segs.push(Segment::new("before", Work::Compute(vec![g.add(101 + k, 100 + k, 1)])).write(None, logger(&log, 0, k)).estimate(100_000));
-    }
-    segs.push(Segment::new("waits", Work::Compute(vec![g.add(106, 105, 1)])).wait_fence(F0, 1).write(None, logger(&log, 0, 5)));
-    for k in 6..9u32 {
-        segs.push(Segment::new("after", Work::Compute(vec![g.add(101 + k, 100 + k, 1)])).write(None, logger(&log, 0, k)).estimate(100_000));
-    }
-    t.submit(0, segs).unwrap();
-    let d = t.drain_frame(SECOND).unwrap();
-    assert!(!d.done && d.carried == 4, "{d:?}");
-    let s = t.stats();
-    assert_eq!(s.committed[0], 1, "the five before the wait in one command buffer: {s:?}");
-    assert_eq!((s.segments, s.cuts[Cut::Held as usize]), (5, 1), "{s:?}");
-    assert_eq!(*lock(&log), (0..5).map(|k| (0, k)).collect::<Vec<_>>());
-    assert_eq!(g.get(106), 0, "nothing past the wait ran");
-    t.cpu_signal(F0, 1).unwrap();
-    assert!(t.drain(SECOND).unwrap());
-    assert_eq!(*lock(&log), (0..9).map(|k| (0, k)).collect::<Vec<_>>(), "writes in submission order");
-    for k in 0..=9u32 {
-        assert_eq!(g.get(100 + k as usize), 1 + k, "chain link {k}");
-    }
-    let s = t.stats();
-    assert_eq!((s.committed[0], s.segments), (2, 9), "the wait and the three behind it in one more: {s:?}");
-}
-
-/// N small segments (estimates well under the budget, nothing the CPU
-/// must see) become at most ceil(N / k) command buffers with k segments a
-/// command buffer at most, in order; two title queues' FIFOs on one
-/// timeline queue share command buffers too.
-#[test]
-#[ignore = "requires Metal"]
-fn small_segments_share_command_buffers() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    const N: u32 = 40;
-    const K: usize = 16;
-    g.set(200, 7);
-    let t = g.timeline(Config { max_segments_per_cb: K, ..cfg(false) });
-    let segs = (0..N).map(|i| Segment::new("small", Work::Compute(vec![g.add(201 + i, 200 + i, 1)])).estimate(100_000)).collect();
-    t.submit(0, segs).unwrap();
-    assert!(t.drain(SECOND).unwrap());
-    for i in 0..=N {
-        assert_eq!(g.get((200 + i) as usize), 7 + i, "link {i}");
-    }
-    let s = t.stats();
-    println!("small: committed {:?} segments {} cuts {:?}", s.committed, s.segments, s.cuts);
-    assert!(s.committed[0] <= u64::from(N).div_ceil(K as u64), "{s:?}");
-    assert_eq!(s.segments, u64::from(N));
-    // Two FIFOs (title queues 0xa, 0xb) on queue 1, submitted together.
-    let t = g.timeline(cfg(false));
-    g.set(300, 1);
-    g.set(400, 1);
-    let mut segs = Vec::new();
-    for (key, base) in [(0xa, 300u32), (0xb, 400u32)] {
-        for i in 0..3 {
-            let mut s = Segment::new("fifo", Work::Compute(vec![g.add(base + 1 + i, base + i, 1)])).estimate(100_000);
-            s.source_queue = Some(key);
-            segs.push(s);
-        }
-    }
-    t.submit(1, segs).unwrap();
-    assert!(t.drain(SECOND).unwrap());
-    assert_eq!((g.get(303), g.get(403)), (4, 4));
-    let s = t.stats();
-    assert_eq!((s.committed[1], s.segments), (1, 6), "both FIFOs in one command buffer: {s:?}");
-}
-
-/// A segment estimated over the command buffer budget (an unknown-cost or
-/// heavy indirect operation: the whole window) runs alone; a segment with
-/// a packing cap keeps the command buffer it joins under that cap.
-#[test]
-#[ignore = "requires Metal"]
-fn a_heavy_segment_runs_alone() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    g.set(500, 0);
-    let t = g.timeline(cfg(false));
-    let est = [100_000u64, 100_000, 50_000_000, 100_000, 100_000];
-    let segs = est.iter().enumerate().map(|(i, &e)| Segment::new("op", Work::Compute(vec![g.add(501 + i as u32, 500 + i as u32, 1)])).estimate(e)).collect();
-    t.submit(0, segs).unwrap();
-    assert!(t.drain(SECOND).unwrap());
-    assert_eq!(g.get(505), 5);
-    let s = t.stats();
-    assert_eq!((s.committed[0], s.cuts[Cut::Time as usize]), (3, 2), "small, small | heavy | small, small: {s:?}");
-    // A packed segment (cap 1 ms) among 0.4 ms ones: two of them fit.
-    let t = g.timeline(cfg(false));
-    let mut segs: Vec<Segment> = (0..4u32).map(|i| Segment::new("op", Work::Compute(vec![g.add(601 + i, 600 + i, 1)])).estimate(400_000)).collect();
-    segs[1].cap_ns = 1_000_000;
-    t.submit(0, segs).unwrap();
-    assert!(t.drain(SECOND).unwrap());
-    let s = t.stats();
-    assert_eq!(s.committed[0], 2, "a+packed | b+c (b would take the first over the packed cap): {s:?}");
-}
-
-/// The fuse still bounds a batched command buffer: eight ~1 ms spin
-/// segments estimated at 10 us each share one command buffer, which runs
-/// far past a 1 ms fuse (over four times it: a stop naming it).
-#[test]
-#[ignore = "requires Metal"]
-fn fuse_trips_on_a_slow_batched_command_buffer() {
-    let _pool = Pool::new();
-    let g = Gpu::new();
-    let spin = g.spin(1_000_000);
-    let t = g.timeline(Config { fuse_ns: 1_000_000, ..cfg(false) });
-    let segs = (0..8u32).map(|k| Segment::new("slow", Work::Compute(vec![g.spin_item(&spin, 64, k)])).estimate(10_000)).collect();
-    t.submit(0, segs).unwrap();
-    let r = t.drain(SECOND);
-    let reason = t.stopped().unwrap_or_default();
-    println!("fuse: {r:?} reason {reason}");
-    assert!(r.is_err() && reason.contains("over the fuse"), "{r:?} {reason}");
-    let s = t.stats();
-    assert_eq!((s.committed[0], s.segments), (1, 8), "{s:?}");
 }
