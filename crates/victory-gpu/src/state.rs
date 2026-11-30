@@ -30,3 +30,20 @@ pub(crate) struct IndexView {
     pub(crate) size: u32,
     pub(crate) format: u32,
 }
+
+/// The key of a draw's binding for the alone-textures pass: its pipeline,
+/// kind and every descriptor table root (slot and handle); the tables'
+/// handles are absolute, so the heaps need no part of their own. Pure hashing
+/// over [`Root`] values, no host list, Metal or Windows dependency.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn alone_binding_key(pipeline: usize, compute: bool, roots: &[Root]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (pipeline, compute).hash(&mut h);
+    for (slot, root) in roots.iter().enumerate() {
+        if let Root::Table(table) = root {
+            (slot, *table).hash(&mut h);
+        }
+    }
+    h.finish()
+}
