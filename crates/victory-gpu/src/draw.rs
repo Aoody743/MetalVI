@@ -26,7 +26,9 @@ use crate::pipeline::host::HostPipeline;
 
 // Portable by-value records live in [`crate::state`]; re-exported here so the
 // existing `crate::draw::{Root, VertexView, IndexView}` paths keep working.
-pub(crate) use crate::state::{alone_binding_key, IndexView, Rect, Root, VertexView, Viewport};
+pub(crate) use crate::state::{
+    alone_binding_key, IndexView, PortableState, Rect, Root, VertexView, Viewport,
+};
 
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
@@ -221,33 +223,15 @@ pub(crate) struct State {
     bound_depth: Option<usize>,
     #[cfg(feature = "diagnostics")]
     bound_depth_size: Option<(u64, u32)>,
-    pipeline: usize,
-    /// View heap, sampler heap.
-    heaps: [usize; 2],
-    graphics: Vec<Root>,
-    compute: Vec<Root>,
-    vertex: [VertexView; 32],
-    index: IndexView,
+    /// Host/Metal-independent values (pipeline, heaps, roots, vertex, index,
+    /// topology, target handles, viewports, scissors, blend, stencil, depth
+    /// bounds), forwarded to [`PortableState`] through `Deref`.
+    pure: PortableState,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
-    /// The title's primitive topology (the host's may differ).
-    topology: u32,
-    /// What the title set that goes straight onto the host list, kept for
-    /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
-    /// viewports, the scissors, the blend factor and the stencil reference.
-    topology_set: bool,
-    target_handles: Vec<u64>,
-    depth_handle: u64,
-    targets_set: bool,
-    viewports: Vec<Viewport>,
-    scissors: Vec<Rect>,
-    blend: Option<[f32; 4]>,
-    stencil: Option<u32>,
-    depth_bounds: Option<[f32; 2]>,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -278,6 +262,19 @@ impl Drop for State {
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+    }
+}
+
+impl std::ops::Deref for State {
+    type Target = PortableState;
+    fn deref(&self) -> &PortableState {
+        &self.pure
+    }
+}
+
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut PortableState {
+        &mut self.pure
     }
 }
 
