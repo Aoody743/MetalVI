@@ -11,11 +11,9 @@
 //! heap released. Entries whose resolution was missing something are never
 //! clean, so they are retried every time, as before.
 //!
-//! On with the execution timeline. `VICTORY_METAL_SLOT_CACHE=1` forces it on
-//! and `=0` forces it off; otherwise it follows `VICTORY_METAL_EXEC`. That
-//! switch is on by default since 2026-11-29, including when it is unset, and
-//! off for `=0` or any other value. While a frame package is recorded, and in
-//! unit tests, an unset timeline stays off, and so does this cache: the
+//! On with the execution timeline's default. `VICTORY_METAL_SLOT_CACHE=1`
+//! forces it on and `=0` forces it off. While a frame package is recorded,
+//! and in unit tests, the timeline stays off, and so does this cache: the
 //! record path is unchanged there.
 
 use std::collections::HashMap;
@@ -28,19 +26,14 @@ static CLEAN: Mutex<Option<HashMap<(usize, u32), (u64, u64)>>> = Mutex::new(None
 const MOST: usize = 1 << 20;
 
 /// `VICTORY_METAL_SLOT_CACHE=1` forces the cache on and `=0` forces it off.
-/// Otherwise it follows the execution timeline's switch: on when
-/// `VICTORY_METAL_EXEC` is `1` or unset, off for any other value.
-/// `timeline_default` is that unset case (on since 2026-11-29, except while
-/// a frame package is recorded and in unit tests).
-fn enabled_for(slot_cache: Option<&str>, exec: Option<&str>, timeline_default: bool) -> bool {
+/// Otherwise it follows the execution timeline's default (`timeline_default`:
+/// on since 2026-11-29, except while a frame package is recorded and in unit
+/// tests).
+fn enabled_for(slot_cache: Option<&str>, timeline_default: bool) -> bool {
     match slot_cache {
         Some("1") => true,
         Some("0") => false,
-        _ => match exec {
-            Some("1") => true,
-            Some(v) if !v.is_empty() => false,
-            _ => timeline_default,
-        },
+        _ => timeline_default,
     }
 }
 
@@ -48,7 +41,6 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let slot_cache = std::env::var("VICTORY_METAL_SLOT_CACHE");
-        let exec = std::env::var("VICTORY_METAL_EXEC");
         // Same unset default as `metal_exec::on`. Checking `EXEC == "1"`
         // left the cache off on a default run: the variable is unset, not
         // "1", so every dispatch re-resolved slots the timeline path had
@@ -58,7 +50,6 @@ pub(crate) fn on() -> bool {
         let timeline_default = !cfg!(test) && !super::metal::package::recording_requested();
         enabled_for(
             slot_cache.as_deref().ok(),
-            exec.as_deref().ok(),
             timeline_default,
         )
     })
@@ -136,27 +127,21 @@ mod tests {
 
     #[test]
     fn follows_the_timeline_default() {
-        // (slot cache, exec, timeline default, cache on)
-        // Unset/unset with the timeline's default on is a default run since
-        // 2026-11-29. That case used to stay off, because only EXEC=1 counted.
+        // (slot cache, timeline default, cache on)
         let cases = [
-            (None, None, true, true),
-            (None, None, false, false),
-            (None, Some("1"), false, true),
-            (None, Some("0"), true, false),
-            (None, Some(""), true, true),
-            (None, Some("no"), true, false),
-            (Some("1"), Some("0"), false, true),
-            (Some("0"), Some("1"), true, false),
-            (Some("0"), None, true, false),
-            (Some(""), None, true, true),
-            (Some("maybe"), Some("1"), false, true),
+            (None, true, true),
+            (None, false, false),
+            (Some("1"), false, true),
+            (Some("0"), true, false),
+            (Some(""), true, true),
+            (Some(""), false, false),
+            (Some("maybe"), true, true),
         ];
-        for (slot_cache, exec, timeline_default, want) in cases {
+        for (slot_cache, timeline_default, want) in cases {
             assert_eq!(
-                enabled_for(slot_cache, exec, timeline_default),
+                enabled_for(slot_cache, timeline_default),
                 want,
-                "slot={slot_cache:?} exec={exec:?} timeline_default={timeline_default}"
+                "slot={slot_cache:?} timeline_default={timeline_default}"
             );
         }
     }

@@ -607,7 +607,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        // Stage 3 (`VICTORY_METAL_EXEC=1`): the execution timeline orders
+        // Stage 3 (the execution timeline, on by default): it orders
         // and runs it; this thread does not wait.
         if !this.is_null() && crate::backend::metal_exec::on() {
             crate::backend::metal_exec::execute(this as usize, queue(this).kind, lists);

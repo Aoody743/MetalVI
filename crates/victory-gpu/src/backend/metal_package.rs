@@ -848,7 +848,7 @@ impl FromRun {
 
 /// Whether a frame package recording is asked for (frame or seconds set):
 /// it needs the record step (`VICTORY_METAL_PREP` off) and the synchronous
-/// path (`VICTORY_METAL_EXEC=0`), which become the defaults then.
+/// path (not the execution timeline), which become the defaults then.
 pub(crate) fn recording_requested() -> bool {
     ["VICTORY_METAL_PACKAGE_FRAME", "VICTORY_METAL_PACKAGE_SECONDS"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
@@ -872,12 +872,6 @@ pub(crate) fn settings() -> Option<&'static Settings> {
         let cap = std::env::var("VICTORY_METAL_PACKAGE_CAP_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4096) << 20;
         let from_run = FromRun::parse(std::env::var("VICTORY_METAL_PACKAGE_FROM_RUN").ok().as_deref());
         tracing::warn!(frame, ?seconds, dir = %dir.display(), cap_mb = cap >> 20, ?from_run, "VICTORY_METAL_PACKAGE_FRAME/SECONDS: one frame's Metal work is recorded (slow frame)");
-        // The variable only: asking the timeline here could start it early.
-        if std::env::var("VICTORY_METAL_EXEC").as_deref() == Ok("1") {
-            // Its timeline encodes compute (and with timeline draws, the
-            // rest) without `queue::run_metal_checked`: those ops are missed.
-            tracing::warn!("VICTORY_METAL_PACKAGE_FRAME with VICTORY_METAL_EXEC=1: timeline-encoded ops are not recorded; record with EXEC=0");
-        }
         Some(Settings { frame, seconds, dir, cap, from_run })
     })
     .as_ref()

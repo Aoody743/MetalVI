@@ -1,7 +1,8 @@
 //! The stage 3 execution timeline (`victory_metal::exec`) behind the title's
 //! queues, for the Metal path with a null host GPU (`VICTORY_GPU_NULL=1`).
-//! Opt-in: `VICTORY_METAL_EXEC=1`. Off, nothing here runs and `queue.rs`
-//! behaves as before.
+//! On by default (since 2026-11-29); the synchronous path in `queue.rs`
+//! remains for frame package recording, unit tests and hosts without the
+//! null GPU or Metal.
 //!
 //! What it changes when on:
 //! * `ExecuteCommandLists` only queues: each part of a submission (as
@@ -46,18 +47,14 @@ use crate::object::This;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Unset: on since 2026-11-29 (validated in game with the
-        // independent preparation: no fuse or hang over 240 s runs, ~18%
-        // faster 3D frames), except while a frame package is recorded (the
-        // timeline's encoding bypasses the recorder) and in unit tests.
-        let wanted = match std::env::var("VICTORY_METAL_EXEC").as_deref() {
-            Ok("1") => true,
-            Ok(v) if !v.is_empty() => false,
-            _ => !cfg!(test) && !super::metal::package::recording_requested(),
-        };
+        // On since 2026-11-29 (validated in game with the independent
+        // preparation: no fuse or hang over 240 s runs, ~18% faster 3D
+        // frames), except while a frame package is recorded (the timeline's
+        // encoding bypasses the recorder) and in unit tests.
+        let wanted = !cfg!(test) && !super::metal::package::recording_requested();
         let on = wanted && crate::host::null_gpu() && super::metal::backend().is_some() && timeline().is_some();
         if on {
-            tracing::warn!("Metal: queues run on the execution timeline (VICTORY_METAL_EXEC=0 for the synchronous path)");
+            tracing::warn!("Metal: queues run on the execution timeline");
         }
         on
     })
