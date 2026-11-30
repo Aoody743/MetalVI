@@ -140,9 +140,19 @@ mod imp {
     }
 }
 
+/// No Windows underneath: on macOS (x86-64 hosts) the shared APIs are
+/// `host_posix`'s, elsewhere there is no pass-through.
 #[cfg(not(windows))]
 mod imp {
     pub(super) fn resolve(_dll: &str, _symbol: &victory_pe::ImportSymbol) -> Option<usize> {
-        None
+        // Ordinals look up `#n`, as in the HLE registry.
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            crate::host_posix::lookup(_dll, &_symbol.to_string())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            None
+        }
     }
 }

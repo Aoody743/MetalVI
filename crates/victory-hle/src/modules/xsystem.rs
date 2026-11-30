@@ -133,13 +133,22 @@ static ANALYTICS_VTABLE: Methods<4> = Methods([
 /// The device type is not a runtime call: code linked into the title reads
 /// `ConsoleMode` from this key (`RegOpenKeyW`, `RegQueryValueExW`) and
 /// takes a missing value for a PC.
+/// What the title's code maps to each model's device type.
+pub(crate) fn console_mode(console: victory_gpu::console::Console) -> u32 {
+    use victory_gpu::console::Console;
+    match console {
+        Console::SeriesX => 0x64,
+        Console::SeriesS => 0x60,
+    }
+}
+
 #[cfg(windows)]
 mod device_type {
     #![allow(non_snake_case)]
 
     use std::ffi::c_void;
 
-    use victory_gpu::console::{self, Console};
+    use victory_gpu::console;
 
     use crate::modules::files::host;
     use crate::{HleModule, hle_export};
@@ -160,13 +169,7 @@ mod device_type {
         (&raw const OEM).cast_mut().cast()
     }
 
-    /// What the title's code maps to each model's device type.
-    pub(super) fn console_mode(console: Console) -> u32 {
-        match console {
-            Console::SeriesX => 0x64,
-            Console::SeriesS => 0x60,
-        }
-    }
+    use super::console_mode;
 
     fn is(text: *const u16, expected: &str) -> bool {
         if text.is_null() {
@@ -283,6 +286,7 @@ mod device_type {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use victory_gpu::console::Console;
 
         fn w(s: &str) -> Vec<u16> {
             s.encode_utf16().chain([0]).collect()

@@ -12,9 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
+#[cfg(windows)]
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
@@ -57,8 +61,10 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 }
 
 /// The window procedure a title window had before ours.
+#[cfg(windows)]
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+#[cfg(windows)]
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -85,6 +91,7 @@ pub extern "system" fn CreateWindowExW(
 }
 
 /// See [`CreateWindowExW`].
+#[cfg(windows)]
 pub extern "system" fn CreateWindowExA(
     ex_style: u32,
     class: PCSTR,
@@ -115,6 +122,7 @@ pub extern "system" fn CreateWindowExA(
 /// A top-level window larger than the work area is shrunk to fit, keeping
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches).
+#[cfg(windows)]
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
@@ -133,6 +141,7 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
 
 /// `width` x `height` scaled down to fit `area`, or unchanged if it fits
 /// (or is `CW_USEDEFAULT`).
+#[cfg(windows)]
 fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     let (aw, ah) = (area.right - area.left, area.bottom - area.top);
     if width <= 0 || height <= 0 || aw <= 0 || ah <= 0 || (width <= aw && height <= ah) {
@@ -149,6 +158,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Puts our procedure in front of the title's.
+#[cfg(windows)]
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
@@ -162,6 +172,7 @@ fn hook(hwnd: HWND) {
     }
 }
 
+#[cfg(windows)]
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -219,7 +230,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         for (_, routine, context) in suspend {
-            routine(1, context as *mut c_void);
+            // SAFETY: the title's suspend routine with its context (through
+            // the bridge on the native macOS host, a plain call elsewhere).
+            unsafe { crate::title::call(routine as usize, &[1, context as u64]) };
         }
         finish("title suspended");
     });
@@ -235,6 +248,7 @@ const RELAUNCHED_FROM: &str = "VICTORY_RELAUNCHED_FROM";
 
 /// Starts `victory` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
+#[cfg(windows)]
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
@@ -264,8 +278,39 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     }
 }
 
+/// [`relaunch`] on the native macOS host: the new process gets our pid.
+#[cfg(not(windows))]
+pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    let spawned = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .args(&args)
+            .env(RELAUNCHED_FROM, std::process::id().to_string())
+            .spawn()
+    });
+    match spawned {
+        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunched"),
+        Err(e) => tracing::warn!(%e, "relaunch failed; the title just ends"),
+    }
+}
+
+/// [`wait_for_previous`] on the native macOS host: polls the previous pid.
+#[cfg(not(windows))]
+pub fn wait_for_previous() {
+    let Some(pid) = std::env::var(RELAUNCHED_FROM).ok().and_then(|p| p.parse::<i32>().ok()) else {
+        return;
+    };
+    // SAFETY: removing our own variable before any other thread reads it.
+    unsafe { std::env::remove_var(RELAUNCHED_FROM) };
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    // SAFETY: signal 0 only asks whether the process exists.
+    while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// In a relaunched `victory`: waits (30 s at most) for the process it
 /// replaces to be gone, so the two never share the title's files.
+#[cfg(windows)]
 pub fn wait_for_previous() {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -290,7 +335,11 @@ fn end() {
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
+    #[cfg(windows)]
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    // SAFETY: as above, with no exit handlers (as TerminateProcess).
+    #[cfg(not(windows))]
+    unsafe { libc::_exit(0) };
 }
 
 pub(crate) fn module() -> HleModule {
@@ -303,7 +352,11 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(RegisterAppStateChangeNotification),
             hle_export!(UnregisterAppStateChangeNotification),
+            // The title's window on the native macOS host comes with its
+            // window layer (later); `host_posix` answers these until then.
+            #[cfg(windows)]
             hle_export!(CreateWindowExW),
+            #[cfg(windows)]
             hle_export!(CreateWindowExA),
         ],
     }
@@ -332,6 +385,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn oversized_windows_shrink_to_the_screen() {
         let area = RECT {
             left: 0,
@@ -348,6 +402,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn hooked_windows_still_reach_the_title_procedure() {
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
@@ -383,6 +438,7 @@ mod tests {
 
     /// Stands in for a title's procedure: notes system commands and acts
     /// on none of them (no menu loop, no minimising).
+    #[cfg(windows)]
     extern "system" fn recording(
         hwnd: HWND,
         message: u32,
@@ -398,6 +454,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn the_keyboard_menu_never_reaches_the_title() {
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(

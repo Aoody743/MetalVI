@@ -601,7 +601,9 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
             last_modified: *last_modified,
             needs_sync: false,
         };
-        if !callback(&info, context) {
+        // SAFETY: the title's callback (through the bridge on the native
+        // macOS host, a plain call elsewhere).
+        if unsafe { crate::title::call(callback as usize, &[&raw const info as u64, context as u64]) } as u8 == 0 {
             break;
         }
     }
@@ -748,7 +750,9 @@ extern "system" fn enumerate_blobs(
             name: name.as_ptr(),
             size: size as u32,
         };
-        if !callback(&info, context) {
+        // SAFETY: the title's callback (through the bridge on the native
+        // macOS host, a plain call elsewhere).
+        if unsafe { crate::title::call(callback as usize, &[&raw const info as u64, context as u64]) } as u8 == 0 {
             break;
         }
     }

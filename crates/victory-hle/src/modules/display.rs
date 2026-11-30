@@ -4,6 +4,7 @@
 
 use std::ffi::{c_char, c_void};
 
+#[cfg_attr(not(windows), allow(unused_imports))]
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
 };

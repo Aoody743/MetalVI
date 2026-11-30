@@ -8,7 +8,7 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
 pub mod apu;
 pub mod audio;
 pub mod d3d12x;
@@ -18,18 +18,21 @@ pub mod dsp;
 pub mod dstorage;
 #[cfg(windows)]
 pub mod files;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[path = "files_posix.rs"]
+pub mod files;
 pub mod gameinput;
 pub mod kernel;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
 pub mod lifecycle;
 #[cfg(windows)]
 pub mod media;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
 pub mod net;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
 pub mod wasapi;
 pub mod xg;
 pub mod xgame;
@@ -56,7 +59,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         dsp::module(),
         xg::module(),
     ];
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
     all.push(apu::module());
     #[cfg(windows)]
     all.push(media::module());
@@ -64,9 +67,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(dstorage::module());
     #[cfg(windows)]
     all.push(files::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
     all.push(lifecycle::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
     all.push(net::module());
     #[cfg(windows)]
     all.push(xmem::module());

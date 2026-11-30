@@ -174,9 +174,12 @@ static VTABLE: Methods<8> = Methods([
 
 #[cfg(test)]
 mod tests {
+    // Most of these call the host's Windows DLLs.
+    #![cfg_attr(not(windows), allow(unused))]
     use super::*;
     use crate::modules::xgameruntime::method;
 
+    #[cfg(windows)]
     #[test]
     fn serves_a_drive_over_the_title_folder_and_its_quota() {
         type Size = extern "system" fn(This, *mut usize) -> HRESULT;
