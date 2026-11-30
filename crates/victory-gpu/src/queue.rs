@@ -130,51 +130,22 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
-/// and every submission runs when it is made (as before).
-#[cfg(windows)]
-fn waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
-}
-
-/// Whether a submission is held list by list: the lists before the first
-/// one whose wait for a memory value is not met run at once, and each list
-/// that waits is held with the lists after it, behind its own waits.
-/// Holding a submission whole made the title's queues wait for each other:
-/// a graphics submission was held for a value a compute list writes, and
-/// that compute list for a value an earlier list of the same graphics
-/// submission writes. Nothing moved until the present forced it, and the
-/// title reached its present only after waiting about 2.5 s, every frame
-/// (runs 27-30: 2.4-2.9 s from the last submission to the present call,
-/// 13-32 ms before waits were honoured; the frame's main graphics
-/// submissions, 88 lists, ran forced, the compute lists before them).
-/// On by default; `VICTORY_SPLIT_WAITS=0` holds whole submissions, as
-/// before.
-#[cfg(windows)]
-fn split() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_WAITS").is_none_or(|v| v != "0"))
-}
-
-/// Whether a list is cut into host lists at its waits for memory values
-/// (`crate::list::cut`), and a queue runs a submission part by part: it
-/// stands at each wait until the value is in memory, with everything
-/// recorded before the wait run and its bottom-of-pipe writes done, as on
-/// the console. Held list by list ([`split`]) a wait still held its whole
-/// list: the title's lists are chains of jobs, each behind a wait for a
-/// value another queue's list writes in the middle of its own chain
-/// (frame 858 of run 33: a compute list of 433 commands with 13 waits;
-/// graphics lists of the form "341 dispatches, wait, draws"), so two lists
-/// each waited for a write behind the other's wait and only the present
-/// moved them, in the wrong order.
-/// On by default where waits are honoured list by list;
-/// `VICTORY_CUT_WAITS=0` holds whole lists, as before.
-#[cfg(windows)]
-pub(crate) fn cuts() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
-}
+// Queues wait for fences, and a list is cut into host lists at its waits
+// for memory values (`crate::list::cut`): a queue runs a submission part by
+// part, standing at each wait until the value is in memory, with everything
+// recorded before the wait run and its bottom-of-pipe writes done, as on the
+// console. The older forms are gone (running every submission at once,
+// holding whole submissions, holding whole lists). Held whole, a submission
+// made the title's queues wait for each other: a graphics submission was held
+// for a value a compute list writes, and that compute list for a value an
+// earlier list of the same graphics submission writes, so nothing moved until
+// the present forced it (runs 27-30: 2.4-2.9 s from the last submission to
+// the present call). Held list by list, a wait still held its whole list: the
+// title's lists are chains of jobs, each behind a wait for a value another
+// queue's list writes in the middle of its own chain (frame 858 of run 33: a
+// compute list of 433 commands with 13 waits; graphics lists of the form "341
+// dispatches, wait, draws"), so two lists each waited for a write behind the
+// other's wait and only the present moved them, in the wrong order.
 
 /// Whether a present runs what queues still hold (on by default: a wait
 /// is not kept across frames). `VICTORY_WAIT_FORCE=0` keeps it held: for
@@ -186,7 +157,7 @@ fn forces() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_FORCE").is_none_or(|v| v != "0"))
 }
 
-/// A submission to a queue whose lists are cut at their waits ([`cuts`]).
+/// A submission to a queue: its lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
 /// holds nothing; the rest goes behind what the queue holds, part by part
 /// (`crate::list::detach_parts`): the waits of a part, then its host
@@ -269,88 +240,6 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false);
-}
-
-/// A submission to a queue that honours waits, list by list ([`split`]).
-/// shortcut: a wait still holds its whole list, not only the commands
-/// after it; and lists named twice among those held stay in one piece.
-#[cfg(windows)]
-fn submit_split(this: This, lists: &[This]) {
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    let by = crate::list::waits_by_list(lists);
-    // Behind what the queue already holds, nothing runs now.
-    let cut = if lock(&queue(this).held).is_empty() {
-        (0..lists.len())
-            .find(|&i| by[i].iter().any(|w| !w.met()))
-            .unwrap_or(lists.len())
-    } else {
-        0
-    };
-    #[cfg(feature = "diagnostics")]
-    crate::capture::op(this as usize, || {
-        let named: Vec<String> = lists
-            .iter()
-            .map(|&l| match crate::list::host_list(l) {
-                Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
-                None => format!("title {l:?}"),
-            })
-            .collect();
-        format!(
-            "SUBMIT queue kind {:?} held {} lists {named:?} (the first {cut} run at once)",
-            Some(queue(this).kind),
-            cut < lists.len()
-        )
-    });
-    if cut > 0 {
-        let now: Vec<_> = lists[..cut]
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
-        host.execute(&now);
-    }
-    if cut < lists.len() {
-        static SEEN: AtomicU64 = AtomicU64::new(0);
-        if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::info!(
-                kind = queue(this).kind,
-                lists = lists.len(),
-                run_at_once = cut,
-                waits = ?by[cut],
-                "lists of a submission are held for a memory value"
-            );
-        }
-        let rest = &lists[cut..];
-        // A list's host side can be taken once.
-        let twice = rest.iter().enumerate().any(|(i, l)| rest[..i].contains(l));
-        let mut pieces: Vec<Held> = Vec::new();
-        let mut from = cut;
-        while from < lists.len() {
-            // Up to the next list that waits for anything (met or not: it
-            // is looked at again when its turn comes).
-            let to = if twice {
-                lists.len()
-            } else {
-                (from + 1..lists.len())
-                    .find(|&i| !by[i].is_empty())
-                    .unwrap_or(lists.len())
-            };
-            let waits: Vec<crate::list::ValueWait> = by[from..to].concat();
-            pieces.extend(waits.into_iter().map(Held::Value));
-            let (taken, order) = crate::list::detach(&lists[from..to]);
-            pieces.push(Held::Run(taken, order, metal_ops(&lists[from..to])));
-            from = to;
-        }
-        lock(&queue(this).held).extend(pieces);
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
-    }
-    // What ran may be what another queue waits for, and what was just held
-    // may be free to run already.
     release_held(false);
 }
 
@@ -618,29 +507,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if !this.is_null() {
             crate::backend::metal_split::executed(this as usize, queue(this).kind, lists.len(), 0);
         }
-        if cuts() && !this.is_null() {
+        if !this.is_null() {
             submit_cut(this, lists);
             return;
-        }
-        if waits() && split() && !this.is_null() {
-            submit_split(this, lists);
-            return;
-        }
-        // A list that waits for a memory value not there yet: the queue
-        // holds the submission, as it does behind a fence.
-        if waits() && !this.is_null() {
-            let unmet = crate::list::unmet_waits(lists);
-            if !unmet.is_empty() {
-                static SEEN: AtomicU64 = AtomicU64::new(0);
-                if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                    tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
-                }
-                lock(&queue(this).held).extend(unmet.into_iter().map(Held::Value));
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
         }
         let ops = metal_ops(lists);
         let mut pending = Some(ops);
@@ -821,7 +690,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         let behind = {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
-            if behind && waits() {
+            if behind {
                 // SAFETY: the title's fence argument, held during this call.
                 let kept = unsafe { crate::fence::FenceRef::new(fence) };
                 held.push(Held::Wait(kept, value));
@@ -835,12 +704,11 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                     kind = queue(this).kind,
                     now,
                     value,
-                    held = waits(),
                     "a queue waits for a fence not reached yet"
                 );
             }
         }
-        if behind && waits() {
+        if behind {
             {
                 let mut waiting = lock(&WAITING);
                 if !waiting.contains(&(this as usize)) {

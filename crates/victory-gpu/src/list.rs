@@ -763,12 +763,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
-    // A wait recorded and never submitted goes with the recording.
-    #[cfg(windows)]
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(list, _)| list != this as usize);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -2238,52 +2232,6 @@ impl ValueWait {
     }
 }
 
-/// The waits lists recorded since their last reset, by list.
-#[cfg(windows)]
-static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
-
-/// The waits of the submitted `lists` that are not met yet (taken from
-/// them): what the console's GPU would stop at. The title orders work
-/// between its queues this way (the title: the compute queue's
-/// lighting passes wait for a value the graphics queue's depth pass writes
-/// at the bottom of the pipe; run at once, they read a cleared depth
-/// buffer and nothing was lit).
-/// shortcut: a wait holds its whole list (and submission) back, not only
-/// the commands after it.
-#[cfg(windows)]
-pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
-    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut unmet = Vec::new();
-    waits.retain(|&(list, wait)| {
-        if !lists.iter().any(|&l| l as usize == list) {
-            return true;
-        }
-        if !wait.met() {
-            unmet.push(wait);
-        }
-        false
-    });
-    unmet
-}
-
-/// The waits each of the submitted `lists` recorded (taken from them),
-/// met or not, at the list's first place in the submission.
-#[cfg(windows)]
-pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
-    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut by = vec![Vec::new(); lists.len()];
-    waits.retain(|&(list, wait)| {
-        match lists.iter().position(|&l| l as usize == list) {
-            Some(i) => {
-                by[i].push(wait);
-                false
-            }
-            None => true,
-        }
-    });
-    by
-}
-
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
     #[cfg(windows)]
     {
@@ -2316,14 +2264,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         }
         metal_draws_ordered(this, crate::draw::DrawOrder::Wait);
         // The list is cut here, and the wait stands before what follows.
-        if crate::queue::cuts() {
-            cut(this, wait);
-            return;
-        }
-        VALUE_WAITS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((this as usize, wait));
+        cut(this, wait);
     }
     #[cfg(not(windows))]
     let _ = (this, address, comparison, reference, wide);
@@ -2410,9 +2351,7 @@ fn value_written(this: This, address: u64, value: u64) {
             });
         }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WRITES").is_some_and(|v| v == "1"))
-            || !crate::queue::cuts()
-        {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WRITES").is_some_and(|v| v == "1")) {
             return;
         }
         // SAFETY: the title passes one of our lists; a list is recorded by
