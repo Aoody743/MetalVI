@@ -15,7 +15,7 @@ blake3.workspace = true
 victory-platform.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 [[bin]]
 name = "victory-metal-smoke"
