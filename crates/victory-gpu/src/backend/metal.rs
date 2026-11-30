@@ -61,60 +61,22 @@ pub(crate) fn texture_fill_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_METAL_TEXTURES").map_or(true, |v| v != "nofill"))
 }
 
-/// Submissions run on Metal so far (the fence for retired wrappers).
-static SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The runtime remapped title memory `[at, at + len)`: the no-copy buffers
-/// over it show the pages that were there (F26). They are retired, and let
-/// go once the next submission has run (lists recorded before hold them);
-/// the next use wraps the new pages.
+/// Counts mapping changes. Recorded Metal lists can still contain old GPU
+/// addresses, so the post-map notification cannot safely re-wrap memory.
 pub(crate) fn title_memory_remapped(at: u64, len: u64) {
-    // Off unless VICTORY_METAL_REWRAP=1: re-wrapping left the old no-copy
-    // buffer resident (until its fence) while a new one over the same pages
-    // was added, and that panicked the kernel (IOGPUGroupMemory.cpp:220,
-    // 2026-11-26). Until the old wrapper is gone before the new one is made,
-    // wrappers keep showing the pages they were made over.
-    // Counted either way, for the log: how often the title remaps.
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 && std::env::var("VICTORY_METAL_REWRAP").is_ok_and(|v| v == "1") {
+        tracing::warn!("VICTORY_METAL_REWRAP is disabled; pre-remap GPU quiescence is not wired up");
+    }
     if n.is_power_of_two() {
         tracing::info!(calls = n, at = format_args!("{at:#x}"), len, "Metal: title memory remapped");
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    if mode() != Mode::Compute || !*ON.get_or_init(|| std::env::var("VICTORY_METAL_REWRAP").is_ok_and(|v| v == "1")) {
-        return;
-    }
-    // Only noted here: callers hold their own locks (xmem's while it maps
-    // and unmaps), and the chunks lock is held around calls that take
-    // others, so taking it here could deadlock. `MetalBackend::chunks`
-    // applies what is noted before anyone uses a wrapper.
-    REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
-    REMAPS_PENDING.store(true, std::sync::atomic::Ordering::Release);
 }
 
-static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-static REMAPS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 impl MetalBackend {
-    /// The no-copy wrappers, with remaps noted since the last look applied
-    /// (their wrappers retired until the next submission has run).
+    /// The no-copy wrappers of title memory.
     pub(crate) fn chunks(&self) -> std::sync::MutexGuard<'_, Chunks> {
-        if REMAPS_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            let ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
-            if !ranges.is_empty() {
-                // Typed buffer views made over the old wrappers.
-                self.typed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|&(va, bytes, _), _| ranges.iter().all(|&(at, len)| va + bytes <= at || at + len <= va));
-                let fence = SUBMITTED.load(std::sync::atomic::Ordering::Acquire) + 1;
-                let mut chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-                for (at, len) in ranges {
-                    chunks.remapped(at, len, fence);
-                }
-                return chunks;
-            }
-        }
         self.chunks.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -201,6 +163,13 @@ pub(crate) struct MetalCmd {
     pub(crate) tables: Vec<(u32, DescriptorEntry)>,
 }
 
+/// What a title list records for Metal, in its order.
+pub(crate) enum MetalOp {
+    Dispatch(MetalCmd),
+    Draw(super::metal_draw::MetalDraw),
+    Clear(super::metal_draw::MetalClear),
+}
+
 /// Memory for the one-view tables of a submission (resident, GPU reads it
 /// in place); reused from the start by every submission, which is safe
 /// because a submission is waited for before the next one runs.
@@ -239,6 +208,12 @@ pub(crate) struct MetalBackend {
     sampler_states: Mutex<HashMap<[u32; 11], victory_metal::sampler::SamplerState>>,
     /// The GPU detile kernels, compiled on first use (`None`: they failed).
     detiler: OnceLock<Option<super::metal_detile::Detiler>>,
+    /// Graphics pipelines by title pipeline object (`None`: refused).
+    pub(crate) graphics: Mutex<HashMap<usize, Option<Arc<super::metal_draw::MetalGraphics>>>>,
+    /// Depth-stencil states by description.
+    pub(crate) depth_stencils: Mutex<HashMap<victory_metal::render::DepthStencilDesc, victory_metal::render::DepthStencilState>>,
+    /// Render target views in another pixel format, by (resource, format).
+    pub(crate) target_views: Mutex<HashMap<(usize, u32), victory_metal::texture::Texture>>,
 }
 
 /// A title view heap as Metal Shader Converter descriptor entries, in
@@ -253,9 +228,19 @@ pub(crate) struct MetalHeap {
 // The entries are only written under the heaps lock.
 unsafe impl Send for MetalHeap {}
 
+static BACKEND: OnceLock<Option<MetalBackend>> = OnceLock::new();
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stall_locks() -> impl Iterator<Item = (&'static str, usize)> {
+    // A stall may occur while the backend is starting. Do not wait for it.
+    BACKEND.get().and_then(Option::as_ref).into_iter().flat_map(|b| [
+        ("metal.chunks", std::ptr::from_ref(&b.chunks) as usize),
+        ("metal.typed", std::ptr::from_ref(&b.typed) as usize),
+    ])
+}
+
 /// The backend, made on first use when [`mode`] is not `Off`.
 pub(crate) fn backend() -> Option<&'static MetalBackend> {
-    static BACKEND: OnceLock<Option<MetalBackend>> = OnceLock::new();
     BACKEND
         .get_or_init(|| {
             if mode() == Mode::Off {
@@ -295,6 +280,9 @@ impl MetalBackend {
             samplers: Mutex::new(HashMap::new()),
             sampler_states: Mutex::new(HashMap::new()),
             detiler: OnceLock::new(),
+            graphics: Mutex::new(HashMap::new()),
+            depth_stencils: Mutex::new(HashMap::new()),
+            target_views: Mutex::new(HashMap::new()),
             ring: Mutex::new(None),
             textures: Mutex::new(HashMap::new()),
             views: Mutex::new(HashMap::new()),
@@ -317,72 +305,236 @@ impl MetalBackend {
         made
     }
 
-    /// Runs the dispatches of one submission in order in one command buffer
-    /// (a buffer barrier between dispatches) and waits for it: the title's
-    /// fences may be signalled after this returns. False if it failed.
-    pub(crate) fn run(&self, cmds: &[Arc<MetalCmd>]) -> bool {
-        use victory_metal::{Compute, msc};
-        if cmds.is_empty() {
+    /// Runs what one submission recorded, in order, in one command buffer
+    /// (dispatches in compute passes with a barrier between them, runs of
+    /// draws to the same targets in one render pass each, clears as passes
+    /// of their own) and waits for it: the title's fences may be signalled
+    /// after this returns. False if it failed.
+    pub(crate) fn run(&self, ops: &[Arc<MetalOp>]) -> bool {
+        use super::metal_draw::{DrawKind, STAGE_VERTEX, draw_params, stage_buffer};
+        use victory_metal::render::{PassColor, PassDepth, Render, RenderPass};
+        use victory_metal::{Compute, msc, sys};
+        if ops.is_empty() {
             return true;
         }
         let _pool = victory_metal::Pool::new();
         let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-        let need: usize = cmds.iter().map(|c| c.tables.len()).sum();
+        // Ring space: the one-view tables' entries, then the bytes draws
+        // bind (top levels, draw arguments, index type), 256-aligned.
+        let entry = size_of::<DescriptorEntry>();
+        let mut tables = 0usize;
+        let mut blob = 0usize;
+        for op in ops {
+            match &**op {
+                MetalOp::Dispatch(c) => tables += c.tables.len(),
+                MetalOp::Draw(d) => {
+                    for s in &d.stages {
+                        tables += s.tables.len();
+                        blob += s.top.len().next_multiple_of(256);
+                    }
+                    blob += 512;
+                }
+                MetalOp::Clear(_) => {}
+            }
+        }
+        let need = tables + blob.div_ceil(entry) + 256 / entry + 1;
         if ring.as_ref().is_none_or(|r| r.capacity < need) {
             *ring = self.new_ring(need.max(1 << 16));
         }
-        // The top-level bytes of each dispatch, with its tables' addresses.
-        let mut tops: Vec<Vec<u8>> = Vec::with_capacity(cmds.len());
-        let mut next = 0usize;
-        for c in cmds {
-            let mut top = c.top.clone();
-            if let Some(r) = ring.as_ref() {
-                for &(at, entry) in &c.tables {
-                    // SAFETY: next < capacity (sized above); the GPU is idle
-                    // (the previous submission was waited for).
-                    unsafe { r.entries.add(next).write(entry) };
-                    let gpu = r.buffer.gpu_address + (next * size_of::<DescriptorEntry>()) as u64;
-                    let at = at as usize;
-                    if at + 8 <= top.len() {
-                        top[at..at + 8].copy_from_slice(&gpu.to_le_bytes());
-                    }
-                    next += 1;
+        let Some(r) = ring.as_ref() else { return false };
+        let base = r.entries.cast::<u8>();
+        let mut next_entry = 0usize;
+        let mut next_byte = (tables * entry).next_multiple_of(256);
+        // Writes `top` with its tables' addresses: (bytes, ring offset if
+        // put in the ring).
+        let mut patch = |top: &[u8], tabs: &[(u32, DescriptorEntry)]| -> Vec<u8> {
+            let mut top = top.to_vec();
+            for &(at, e) in tabs {
+                // SAFETY: next_entry < capacity (sized above); the GPU is
+                // idle (the previous submission was waited for).
+                unsafe { r.entries.add(next_entry).write(e) };
+                let gpu = r.buffer.gpu_address + (next_entry * entry) as u64;
+                let at = at as usize;
+                if at + 8 <= top.len() {
+                    top[at..at + 8].copy_from_slice(&gpu.to_le_bytes());
+                }
+                next_entry += 1;
+            }
+            top
+        };
+        let mut put = |bytes: &[u8]| -> u64 {
+            let at = next_byte;
+            // SAFETY: inside the ring (sized above).
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(at), bytes.len()) };
+            next_byte = (at + bytes.len()).next_multiple_of(256);
+            at as u64
+        };
+        // Per op: dispatch top bytes, or per draw its stages' top offsets
+        // and its draw-argument / index-type offsets.
+        let mut dispatch_tops: Vec<Vec<u8>> = Vec::with_capacity(ops.len());
+        let mut draw_offsets: Vec<(Vec<u64>, u64, u64)> = Vec::with_capacity(ops.len());
+        for op in ops {
+            match &**op {
+                MetalOp::Dispatch(c) => {
+                    dispatch_tops.push(patch(&c.top, &c.tables));
+                    draw_offsets.push((Vec::new(), 0, 0));
+                }
+                MetalOp::Draw(d) => {
+                    let tops = d.stages.iter().map(|s| { let t = patch(&s.top, &s.tables); put(&t) }).collect();
+                    let (args, index_type) = draw_params(&d.kind);
+                    let args: Vec<u8> = args.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let a = put(&args);
+                    let u = put(&index_type.to_le_bytes());
+                    dispatch_tops.push(Vec::new());
+                    draw_offsets.push((tops, a, u));
+                }
+                MetalOp::Clear(_) => {
+                    dispatch_tops.push(Vec::new());
+                    draw_offsets.push((Vec::new(), 0, 0));
                 }
             }
-            tops.push(top);
         }
         let Ok(cb) = self.queue.command_buffer() else { return false };
-        let mut steps = Vec::with_capacity(cmds.len() * 5);
-        for (i, c) in cmds.iter().enumerate() {
-            if i > 0 {
-                steps.push(Compute::Barrier);
+        let load = sys::WMTLoadAction::WMTLoadActionLoad;
+        let store = sys::WMTStoreAction::WMTStoreActionStore;
+        let mut i = 0;
+        let mut ok = true;
+        while i < ops.len() && ok {
+            match &*ops[i] {
+                MetalOp::Dispatch(_) => {
+                    let mut steps = Vec::new();
+                    while let Some(MetalOp::Dispatch(c)) = ops.get(i).map(|o| &**o) {
+                        if !steps.is_empty() {
+                            steps.push(Compute::Barrier);
+                        }
+                        steps.push(Compute::Pipeline { pipeline: &c.pso.pso, threads_per_group: c.pso.threadgroup });
+                        if let Some(b) = &c.heap {
+                            steps.push(Compute::Buffer { buffer: b, offset: 0, index: msc::DESCRIPTOR_HEAP_BIND_POINT });
+                        }
+                        if let Some(b) = &c.sampler_heap {
+                            steps.push(Compute::Buffer { buffer: b, offset: 0, index: msc::SAMPLER_HEAP_BIND_POINT });
+                        }
+                        if !dispatch_tops[i].is_empty() {
+                            steps.push(Compute::Bytes { bytes: &dispatch_tops[i], index: msc::ARGUMENT_BUFFER_BIND_POINT });
+                        }
+                        steps.push(Compute::Dispatch { groups: c.groups });
+                        i += 1;
+                    }
+                    ok = cb.compute(&steps).is_ok();
+                }
+                MetalOp::Clear(c) => {
+                    let clear = sys::WMTLoadAction::WMTLoadActionClear;
+                    let mut pass = RenderPass { width: c.target.width, height: c.target.height, samples: c.target.samples, ..Default::default() };
+                    if let Some(color) = c.color {
+                        pass.colors[0] = Some(PassColor { texture: &c.target.texture, level: c.target.level, slice: c.target.slice, load: clear, store, clear: color });
+                    } else {
+                        let d = PassDepth {
+                            texture: &c.target.texture,
+                            level: c.target.level,
+                            slice: c.target.slice,
+                            load,
+                            store,
+                            clear_depth: c.depth.unwrap_or(1.0),
+                            clear_stencil: c.stencil.unwrap_or(0),
+                        };
+                        pass.depth = Some(PassDepth { load: if c.depth.is_some() { clear } else { load }, ..d });
+                        if c.has_stencil {
+                            pass.stencil = Some(PassDepth { load: if c.stencil.is_some() { clear } else { load }, ..d });
+                        }
+                    }
+                    ok = cb.render_pass_with(&pass, &[]).is_ok();
+                    i += 1;
+                }
+                MetalOp::Draw(first) => {
+                    let t = first.targets.clone();
+                    let mut pass = RenderPass { width: t.width, height: t.height, samples: t.samples, ..Default::default() };
+                    for (out, a) in pass.colors.iter_mut().zip(&t.colors) {
+                        *out = a.as_ref().map(|a| PassColor { texture: &a.texture, level: a.level, slice: a.slice, load, store, clear: [0.0; 4] });
+                    }
+                    if let Some(d) = &t.depth {
+                        let pd = PassDepth { texture: &d.texture, level: d.level, slice: d.slice, load, store, clear_depth: 1.0, clear_stencil: 0 };
+                        pass.depth = Some(pd);
+                        if t.stencil {
+                            pass.stencil = Some(pd);
+                        }
+                    }
+                    let mut steps: Vec<Render> = Vec::new();
+                    while let Some(MetalOp::Draw(d)) = ops.get(i).map(|o| &**o) {
+                        if !d.targets.same(&t) {
+                            break;
+                        }
+                        let g = &d.pso;
+                        steps.push(Render::Pipeline { pipeline: &g.pso });
+                        steps.push(Render::DepthStencil { state: &g.dss, stencil_ref: d.stencil_ref });
+                        steps.push(Render::Rasterizer {
+                            fill: g.raster[0],
+                            cull: g.raster[1],
+                            depth_clip: g.raster[2],
+                            winding: g.raster[3],
+                            depth_bias: g.bias[0],
+                            slope_scale: g.bias[1],
+                            clamp: g.bias[2],
+                        });
+                        steps.push(Render::BlendColorStencil { color: d.blend, stencil_ref: d.stencil_ref });
+                        steps.push(Render::Viewports { viewports: std::slice::from_ref(&d.viewport) });
+                        steps.push(Render::Scissors { rects: std::slice::from_ref(&d.scissor) });
+                        let (tops, args, uniforms) = &draw_offsets[i];
+                        for (s, &top) in d.stages.iter().zip(tops) {
+                            if let Some(b) = &s.heap {
+                                steps.push(stage_buffer(s.bind, b, 0, msc::DESCRIPTOR_HEAP_BIND_POINT));
+                            }
+                            if let Some(b) = &s.sampler_heap {
+                                steps.push(stage_buffer(s.bind, b, 0, msc::SAMPLER_HEAP_BIND_POINT));
+                            }
+                            if !s.top.is_empty() {
+                                steps.push(stage_buffer(s.bind, &r.buffer, top, msc::ARGUMENT_BUFFER_BIND_POINT));
+                            }
+                            if s.bind == STAGE_VERTEX {
+                                // MSC's draw arguments and index type (IRRuntimeDrawPrimitives).
+                                steps.push(stage_buffer(s.bind, &r.buffer, *args, 4));
+                                steps.push(stage_buffer(s.bind, &r.buffer, *uniforms, 5));
+                                if let Some(fetch) = &d.vertex {
+                                    steps.push(Render::VertexBytes { bytes: &fetch.table, index: msc::VERTEX_TABLE_BIND_POINT });
+                                }
+                            }
+                        }
+                        let primitive = sys::WMTPrimitiveType(d.primitive);
+                        steps.push(match &d.kind {
+                            DrawKind::Vertices { count, instances, first, first_instance } => Render::Draw {
+                                primitive_type: primitive,
+                                vertex_start: u64::from(*first),
+                                vertex_count: u64::from(*count),
+                                instance_count: *instances,
+                                base_instance: *first_instance,
+                            },
+                            DrawKind::Indexed { count, instances, base, first_instance, buffer, offset, index_type } => Render::DrawIndexed {
+                                primitive_type: primitive,
+                                index_type: *index_type,
+                                index_count: u64::from(*count),
+                                index_buffer: buffer,
+                                index_offset: u64::from(*offset),
+                                instance_count: *instances,
+                                base_vertex: *base,
+                                base_instance: *first_instance,
+                            },
+                            DrawKind::Mesh { groups } => Render::DrawMesh { groups: *groups, object_threads: [1, 1, 1], mesh_threads: g.mesh_threads },
+                        });
+                        i += 1;
+                    }
+                    ok = cb.render_pass_with(&pass, &steps).is_ok();
+                }
             }
-            steps.push(Compute::Pipeline { pipeline: &c.pso.pso, threads_per_group: c.pso.threadgroup });
-            if let Some(b) = &c.heap {
-                steps.push(Compute::Buffer { buffer: b, offset: 0, index: msc::DESCRIPTOR_HEAP_BIND_POINT });
-            }
-            if let Some(b) = &c.sampler_heap {
-                steps.push(Compute::Buffer { buffer: b, offset: 0, index: msc::SAMPLER_HEAP_BIND_POINT });
-            }
-            if !tops[i].is_empty() {
-                steps.push(Compute::Bytes { bytes: &tops[i], index: msc::ARGUMENT_BUFFER_BIND_POINT });
-            }
-            steps.push(Compute::Dispatch { groups: c.groups });
         }
-        if cb.compute(&steps).is_err() {
+        if !ok {
             return false;
         }
         cb.commit();
-        let waited = cb.wait();
-        // This submission is done: wrappers retired before it can go.
-        let done = SUBMITTED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-        self.chunks().retire(done);
-        match waited {
+        match cb.wait() {
             Ok(()) => true,
             Err(e) => {
                 static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                    tracing::warn!(dispatches = cmds.len(), error = %e, "Metal: a submission failed on the GPU");
+                    tracing::warn!(ops = ops.len(), error = %e, "Metal: a submission failed on the GPU");
                 }
                 false
             }
@@ -767,11 +919,11 @@ pub(crate) fn static_samplers(t: &HostShader) -> Vec<StaticSampler> {
         .collect()
 }
 
-/// P2 census: the title's graphics pipelines made on Metal too, on a thread
-/// of their own, and only counted (nothing draws with them yet). Each stage
-/// goes through Metal Shader Converter (with the disk cache) and the pair
-/// becomes a render pipeline in the state F7's map gives.
-/// Off unless `VICTORY_METAL_CENSUS=1` (not yet run in the game).
+/// P2 census of vertex/pixel pipelines already accepted by the legacy host.
+/// Each stage gets standard MSC conversion on a background thread; only
+/// pipelines without a vertex input layout are tested for PSO creation.
+/// This does not exercise the draw path's synthesized stage-in or mesh PSOs.
+/// Off unless `VICTORY_METAL_CENSUS=1`.
 pub(crate) fn census_graphics(
     shaders: Vec<std::sync::Arc<crate::pipeline::Shader>>,
     input: super::metal_render_map::PipelineStateInput,
@@ -816,7 +968,8 @@ impl Census {
         let Some(m) = backend() else { return };
         let _pool = victory_metal::Pool::new();
         self.pipelines += 1;
-        if !input.elements.is_empty() {
+        let needs_stage_in = !input.elements.is_empty();
+        if needs_stage_in {
             self.with_inputs += 1;
         }
         let mut vertex = None;
@@ -826,9 +979,19 @@ impl Census {
             let stage = match s.stage {
                 "vertex" => victory_metal::msc::Stage::Vertex,
                 "pixel" => victory_metal::msc::Stage::Fragment,
-                _ => continue,
+                other => {
+                    self.stage_failed += 1;
+                    failed = true;
+                    self.reason(format!("{other} stage outside vertex/pixel census"));
+                    continue;
+                }
             };
-            let Some(t) = s.translated() else { continue };
+            let Some(t) = s.translated() else {
+                self.stage_failed += 1;
+                failed = true;
+                self.reason(format!("{} stage: no host translation", s.stage));
+                continue;
+            };
             match convert_cached(&t.host, stage).and_then(|c| m.device.library(&c.metallib).map(|l| (l, c.entry)).map_err(|e| e.to_string())) {
                 Ok(lib) => {
                     self.stage_ok += 1;
@@ -845,9 +1008,16 @@ impl Census {
                 }
             }
         }
-        if !failed && let Some((vlib, vname)) = &vertex {
-            let desc = render_desc(&super::metal_render_map::map_pipeline_state(input));
-            match m.device.render_pipeline_desc((vlib, vname), fragment.as_ref().map(|(l, n)| (l, n.as_str())), &desc) {
+        if !needs_stage_in && !failed && let Some((vlib, vname)) = &vertex {
+            use super::metal_render_map as map;
+            let mapped = map::map_pipeline_state(input);
+            let result = map::check_integer_blending(&mapped.color).and_then(|()| {
+                let desc = render_desc(&mapped);
+                m.device
+                    .render_pipeline_desc((vlib, vname), fragment.as_ref().map(|(l, n)| (l, n.as_str())), &desc)
+                    .map_err(|e| e.to_string())
+            });
+            match result {
                 Ok(_) => self.made += 1,
                 Err(e) => {
                     self.pipeline_failed += 1;
@@ -856,6 +1026,7 @@ impl Census {
             }
         }
         if self.pipelines.is_power_of_two() || self.pipelines % 256 == 0 {
+            let pipeline_attempts = self.made + self.pipeline_failed;
             tracing::info!(
                 pipelines = self.pipelines,
                 made = self.made,
@@ -863,6 +1034,9 @@ impl Census {
                 stages_failed = self.stage_failed,
                 pipelines_refused = self.pipeline_failed,
                 with_vertex_inputs = self.with_inputs,
+                pipeline_attempts,
+                pipelines_not_attempted = self.pipelines - pipeline_attempts,
+                scope = "legacy-accepted vertex/pixel; no stage-in or mesh PSOs",
                 "Metal census of graphics pipelines"
             );
         }
@@ -879,7 +1053,7 @@ impl Census {
 }
 
 /// One stage through Metal Shader Converter, from the disk cache when there.
-fn convert_cached(host: &HostShader, stage: victory_metal::msc::Stage) -> Result<victory_metal::msc::Converted, String> {
+pub(crate) fn convert_cached(host: &HostShader, stage: victory_metal::msc::Stage) -> Result<victory_metal::msc::Converted, String> {
     let params = root_params(host);
     let samplers = static_samplers(host);
     let path = msc_cache_path(&host.dxil, &params, &samplers).map(|p| p.with_extension(format!("{stage:?}.vmsc")));
@@ -900,7 +1074,7 @@ fn convert_cached(host: &HostShader, stage: victory_metal::msc::Stage) -> Result
 }
 
 /// F7's map as victory-metal's render pipeline description.
-fn render_desc(map: &super::metal_render_map::RenderPipelineMap) -> victory_metal::render::RenderPipelineDesc {
+pub(crate) fn render_desc(map: &super::metal_render_map::RenderPipelineMap) -> victory_metal::render::RenderPipelineDesc {
     let mut d = victory_metal::render::RenderPipelineDesc::default();
     for (out, c) in d.colors.iter_mut().zip(&map.color) {
         let Some(c) = c else { continue };
