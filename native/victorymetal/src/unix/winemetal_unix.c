@@ -1896,6 +1896,30 @@ struct macdrv_functions_t {
   void (*on_main_thread)(dispatch_block_t b);
 };
 
+#ifdef NATIVE
+/* MetalVI L3 N4: no winemac.drv natively. `hwnd` is a CAMetalLayer the host
+ * made (CreateMetalViewFromLayer): it gets the device, and is both the view
+ * and the layer handle (retained once for each; ReleaseMetalView and the
+ * caller's release of the layer give them back). */
+static NTSTATUS
+_CreateMetalViewFromHWND(void *obj) {
+  struct unixcall_create_metal_view_from_hwnd *params = obj;
+  CAMetalLayer *layer = (CAMetalLayer *)(uintptr_t)params->hwnd;
+  if (!layer)
+    return STATUS_SUCCESS;
+  layer.device = (id<MTLDevice>)params->device;
+  params->ret_view = (obj_handle_t)[layer retain];
+  params->ret_layer = (obj_handle_t)[layer retain];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_ReleaseMetalView(void *obj) {
+  struct unixcall_generic_obj_noret *params = obj;
+  [(id)params->handle release];
+  return STATUS_SUCCESS;
+}
+#else
 static NTSTATUS
 _CreateMetalViewFromHWND(void *obj) {
   struct unixcall_create_metal_view_from_hwnd *params = obj;
@@ -1951,6 +1975,7 @@ _ReleaseMetalView(void *obj) {
 
   return STATUS_SUCCESS;
 }
+#endif /* NATIVE */
 
 static NTSTATUS
 thunk_SM50Initialize(void *args) {
@@ -2086,7 +2111,7 @@ UInt32ToPtr(uint32_t v) {
   return (void *)(uint64_t)v;
 }
 
-#ifndef DXMT_NATIVE
+#if !defined(DXMT_NATIVE) && !defined(NATIVE)
 
 static NTSTATUS
 thunk32_SM50Initialize(void *args) {
@@ -2761,7 +2786,26 @@ typedef struct {
   MTLSharedEventListener *shared_listener;
 } *shared_event_listener_t;
 
+#ifdef NATIVE
+/* MetalVI L3 N4: no ntdll natively. The host sets a callback that signals
+ * its own event object for the handle it passed (WMTSetEventHook). */
+static void (*_Atomic victory_event_hook)(void *handle);
+
+void
+WMTSetEventHook(void (*hook)(void *handle)) {
+  atomic_store(&victory_event_hook, hook);
+}
+
+static void
+NtSetEvent(void *handle, void *prev_state) {
+  (void)prev_state;
+  void (*hook)(void *) = atomic_load(&victory_event_hook);
+  if (hook)
+    hook(handle);
+}
+#else
 extern NTSTATUS NtSetEvent(void *handle, void *prev_state);
+#endif
 
 static NTSTATUS
 _MTLSharedEvent_setWin32EventAtValue(void *obj) {
@@ -3567,7 +3611,7 @@ const void *__wine_unix_call_funcs[] = {
     &_VM_ArchiveAddFailures,
 };
 
-#ifndef DXMT_NATIVE
+#if !defined(DXMT_NATIVE) && !defined(NATIVE)
 const void *__wine_unix_call_wow64_funcs[] = {
     &_NSObject_retain,
     &_NSObject_release,

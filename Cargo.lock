@@ -735,6 +735,7 @@ name = "victory-metal"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "victory-platform",
  "windows-sys",
 ]
 

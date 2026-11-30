@@ -266,6 +266,7 @@ pub struct Stats {
 }
 
 /// Whether `[at, at+len)` is committed memory one could wrap.
+#[cfg(windows)]
 fn mapped(at: u64, len: u64) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let mut va = at;
@@ -284,9 +285,31 @@ fn mapped(at: u64, len: u64) -> bool {
     true
 }
 
+/// [`mapped`] on the native macOS host (L3 N4): readable mapped regions.
+#[cfg(target_os = "macos")]
+fn mapped(at: u64, len: u64) -> bool {
+    committed_extent(at, len) == len
+}
+
+/// [`committed_extent`] on the native macOS host (L3 N4): mapped regions
+/// that can be read, one after another without a gap.
+#[cfg(target_os = "macos")]
+pub fn committed_extent(va: u64, max: u64) -> u64 {
+    use victory_platform::mem::{Protect, query};
+    let mut at = va;
+    while at < va + max {
+        match query(at as usize) {
+            Some(r) if r.protect.0 & Protect::READ.0 != 0 => at = (r.base + r.len) as u64,
+            _ => break,
+        }
+    }
+    at.min(va + max).saturating_sub(va)
+}
+
 /// How far committed memory runs on from `va` without a gap, at most `max`
 /// bytes (0 if `va` itself is not committed): the extent a root view (an
 /// unbounded pointer) is given.
+#[cfg(windows)]
 pub fn committed_extent(va: u64, max: u64) -> u64 {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let mut at = va;
@@ -353,6 +376,17 @@ impl Chunks {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    fn alloc(bytes: usize) -> Result<*mut c_void> {
+        use victory_platform::mem::{self, Protect};
+        let len = bytes.next_multiple_of(mem::page_size());
+        // SAFETY: a fresh allocation.
+        unsafe { mem::alloc(None, len, Protect::READ_WRITE) }
+            .map(|p| p.cast())
+            .map_err(|e| Error(format!("allocating the chunk table: {e}")))
+    }
+
+    #[cfg(windows)]
     fn alloc(bytes: usize) -> Result<*mut c_void> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         // SAFETY: a fresh allocation.
@@ -895,10 +929,14 @@ impl Chunks {
 // The raw table pointer is only touched through &mut self / &self.
 unsafe impl Send for Chunks {}
 
-#[cfg(test)]
+// Windows (Wine) only: file mappings, placeholders and VirtualQuery views;
+// the native macOS host gets its page pool in L3 N3.
+#[cfg(all(test, windows))]
 mod mirror_tests;
 
-#[cfg(test)]
+// Windows (Wine) only: file mappings, placeholders and VirtualQuery views;
+// the native macOS host gets its page pool in L3 N3.
+#[cfg(all(test, windows))]
 mod span_tests {
     use super::*;
 

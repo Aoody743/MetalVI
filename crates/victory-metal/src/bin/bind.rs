@@ -10,7 +10,11 @@
 //!
 //! usage: victory-metal-bind <bind.dxil>
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "common/mem.rs"]
+mod mem;
+
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => {
@@ -24,12 +28,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use victory_metal::ir::{DescriptorEntry, ResourceType};
     use victory_metal::msc::{self, RootParam};
     use victory_metal::{Compute, Device, Pool, ResidencySet};
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 
     const COUNT: u32 = 10_000;
     const SLOT: u32 = 5;
@@ -41,7 +44,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let alloc = |bytes: usize| {
         // SAFETY: a fresh allocation.
-        let p = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let p = mem::alloc_rw(bytes);
         if p.is_null() { Err("VirtualAlloc") } else { Ok(p) }
     };
     let bytes = 64 << 10;
@@ -109,7 +112,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
     eprintln!("victory-metal-bind runs on Windows (Wine) only");
 }

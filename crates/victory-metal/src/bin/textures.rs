@@ -2,7 +2,11 @@
 //! a 2D texture from a descriptor, a texture view over a wrapped buffer, and a
 //! sampler state; dimensions/format read back through the safe accessors.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "common/mem.rs"]
+mod mem;
+
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => {
@@ -16,12 +20,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use victory_metal::sampler::SamplerDescriptor;
     use victory_metal::texture::TextureDescriptor;
     use victory_metal::{Device, Pool};
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 
     const W: u32 = 64;
     const H: u32 = 64;
@@ -69,7 +72,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // A wrapped buffer with a texture view over it (offset 0, row stride).
     // SAFETY: a fresh allocation living until the end of run().
-    let mem = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let mem = mem::alloc_rw(BYTES);
     if mem.is_null() {
         return Err("VirtualAlloc".into());
     }
@@ -96,7 +99,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
     eprintln!("victory-metal-textures runs on Windows (Wine) only");
 }

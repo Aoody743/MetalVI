@@ -751,6 +751,15 @@ CreateMetalViewFromHWND(intptr_t hwnd, obj_handle_t device, obj_handle_t *layer)
   return params.ret_view;
 }
 
+#ifdef NATIVE
+/* MetalVI L3 N4, native macOS build: the host's CAMetalLayer in place of a
+ * Wine window (the unix side's view-from-HWND call takes it natively). */
+WINEMETAL_API obj_handle_t
+CreateMetalViewFromLayer(void *ca_metal_layer, obj_handle_t device, obj_handle_t *layer) {
+  return CreateMetalViewFromHWND((intptr_t)ca_metal_layer, device, layer);
+}
+#endif
+
 WINEMETAL_API void
 ReleaseMetalView(obj_handle_t view) {
   struct unixcall_generic_obj_noret params;

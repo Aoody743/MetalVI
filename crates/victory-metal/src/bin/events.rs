@@ -2,7 +2,7 @@
 //! create an event, signal it from the CPU, encode a GPU wait and signal on
 //! a command buffer, and read the values back on both sides.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => {
@@ -16,7 +16,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use victory_metal::events::SharedEvent;
     use victory_metal::{Device, Pool};
@@ -57,7 +57,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
     eprintln!("victory-metal-events runs on Windows (Wine) only");
 }

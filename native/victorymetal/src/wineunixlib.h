@@ -1,6 +1,18 @@
 /**
  * ntdll private definitions
  */
+#ifdef NATIVE
+/* MetalVI L3 N4: the native macOS build (build-native.sh). The PE-side thunks
+ * and the unix side are one dylib, so a unix call is a call through the unix
+ * side's function table, with no Wine in between. */
+#ifndef __VICTORYMETAL_NATIVE_UNIXLIB_H
+#define __VICTORYMETAL_NATIVE_UNIXLIB_H
+#include <stdint.h>
+typedef int32_t NTSTATUS;
+extern const void *__wine_unix_call_funcs[];
+#define WINE_UNIX_CALL(code, args) (((NTSTATUS(*)(void *))__wine_unix_call_funcs[(code)])((void *)(args)))
+#endif
+#else
 #include "winternl.h"
 
 #ifndef __WINE_WINE_UNIXLIB_H
@@ -315,3 +327,4 @@ extern NTSTATUS WINAPI __wine_init_unix_call(void);
 #endif /* WINE_UNIX_LIB */
 
 #endif /* __WINE_WINE_UNIXLIB_H */
+#endif /* NATIVE */

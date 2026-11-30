@@ -2,7 +2,11 @@
 //! buffer→buffer copy verified on the CPU after the GPU finishes, then
 //! buffer→texture copy read back through `getBytes` and compared pixel by pixel.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "common/mem.rs"]
+mod mem;
+
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => {
@@ -16,11 +20,10 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use victory_metal::texture::TextureDescriptor;
     use victory_metal::{Device, Pool};
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 
     const W: u32 = 64;
     const H: u32 = 64;
@@ -35,8 +38,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // 1. copyBuffer: A (pattern) → B (zeroed), read back on the CPU.
     // SAFETY: two fresh allocations living until the end of run().
-    let mem_a = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-    let mem_b = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let mem_a = mem::alloc_rw(BYTES);
+    let mem_b = mem::alloc_rw(BYTES);
     if mem_a.is_null() || mem_b.is_null() {
         return Err("VirtualAlloc".into());
     }
@@ -81,7 +84,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let texture = device.new_texture(&desc)?;
 
     // SAFETY: a fresh committed allocation.
-    let mem_c = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let mem_c = mem::alloc_rw(BYTES);
     if mem_c.is_null() {
         return Err("VirtualAlloc C".into());
     }
@@ -117,7 +120,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     cb.wait()?;
 
     // SAFETY: a fresh committed allocation for the readback.
-    let mem_d = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let mem_d = mem::alloc_rw(BYTES);
     if mem_d.is_null() {
         return Err("VirtualAlloc D".into());
     }
@@ -143,7 +146,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
     eprintln!("victory-metal-blit runs on Windows (Wine) only");
 }

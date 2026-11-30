@@ -11,7 +11,11 @@
 //!
 //! usage: victory-metal-render <vs.dxil> <ps_const.dxil> <ps_sample.dxil>
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "common/mem.rs"]
+mod mem;
+
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => {
@@ -25,7 +29,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use victory_metal::ir::DescriptorEntry;
     use victory_metal::msc::{self, RootParam, Stage, StaticSampler};
@@ -33,7 +37,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use victory_metal::sampler::SamplerDescriptor;
     use victory_metal::texture::TextureDescriptor;
     use victory_metal::{Buffer, Device, Error, Object, Pool, ResidencySet};
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 
     const W: u32 = 64;
     const H: u32 = 64;
@@ -63,7 +66,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let readback = |texture: &victory_metal::texture::Texture, w: u32, h: u32| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let n = (w * h * 4) as usize;
         let row = w as u64 * 4;
-        let mem = unsafe { VirtualAlloc(std::ptr::null(), n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let mem = mem::alloc_rw(n);
         if mem.is_null() {
             return Err("VirtualAlloc readback".into());
         }
@@ -232,7 +235,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let src_tex = device.new_texture(&tex_desc)?;
 
     // Upload the pattern through a staging buffer (buffer→texture blit).
-    let mem_staging = unsafe { VirtualAlloc(std::ptr::null(), pattern.len(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let mem_staging = mem::alloc_rw(pattern.len());
     if mem_staging.is_null() {
         return Err("VirtualAlloc staging".into());
     }
@@ -261,8 +264,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("  debug src texel(0,0)={:?} (3,3)={:?}", &src_back[0..4], &src_back[12..16]);
 
     // Descriptor heap: slot 0 holds the source texture entry; rest empty.
-    let mem_heap = unsafe { VirtualAlloc(std::ptr::null(), HEAP_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-    let mem_sheap = unsafe { VirtualAlloc(std::ptr::null(), HEAP_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let mem_heap = mem::alloc_rw(HEAP_BYTES);
+    let mem_sheap = mem::alloc_rw(HEAP_BYTES);
     if mem_heap.is_null() || mem_sheap.is_null() {
         return Err("VirtualAlloc heap".into());
     }
@@ -406,7 +409,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
     eprintln!("victory-metal-render runs on Windows (Wine) only");
 }

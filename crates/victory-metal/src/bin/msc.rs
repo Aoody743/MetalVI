@@ -4,7 +4,7 @@
 //!
 //! usage: victory-metal-msc <shader cache folder> [count]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(true) => {
@@ -24,7 +24,7 @@ fn main() -> std::process::ExitCode {
 
 /// A cache entry's parts the root signature comes from
 /// (victory-gpu/src/shader_cache.rs `encode`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Entry {
     stage: u32,
     dxil: Vec<u8>,
@@ -33,7 +33,7 @@ struct Entry {
     root: [Vec<u8>; 3],
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn parse(bytes: &[u8]) -> Option<Entry> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Option<&[u8]> {
@@ -85,7 +85,7 @@ fn parse(bytes: &[u8]) -> Option<Entry> {
     Some(Entry { stage, dxil, user_data_dwords, static_samplers, root })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
     use victory_metal::msc::RootParam;
     use victory_metal::{Device, Pool};
@@ -148,12 +148,12 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     Ok(tried > 0 && failures.len() * 20 <= tried) // T2's offline rate was 99.3% for compute
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn name(p: &std::path::Path) -> String {
     p.file_name().map(|n| n.to_string_lossy()[..16.min(n.len())].to_string()).unwrap_or_default()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
     eprintln!("victory-metal-msc runs on Windows (Wine) only");
 }

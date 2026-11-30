@@ -2,7 +2,11 @@
 //! zero-copy compute on VirtualAlloc'd memory, the way title memory will be
 //! used, through the safe wrappers.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "common/mem.rs"]
+mod mem;
+
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => {
@@ -16,10 +20,9 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use victory_metal::{Compute, Device, Pool};
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 
     const LEN: usize = 2 << 20; // one chunk, as DESIGN.md cuts the page pool
     const WORDS: u64 = 1 << 18; // the first 1 MiB is written by the GPU
@@ -29,7 +32,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("device: {}", device.name());
 
     // SAFETY: a fresh allocation.
-    let mem = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let mem = mem::alloc_rw(LEN);
     if mem.is_null() {
         return Err("VirtualAlloc".into());
     }
@@ -65,7 +68,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
     eprintln!("victory-metal-smoke runs on Windows (Wine) only");
 }

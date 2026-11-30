@@ -2,10 +2,10 @@
 //! separate per-instance TEXCOORD slot, using a synthesized stage-in.
 //! Exercises direct, 16-bit indexed, and 32-bit indexed draws.
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::ffi::c_void;
     use victory_metal::msc::{self, Stage, VertexBufferEntry, VertexInput};

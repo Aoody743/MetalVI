@@ -117,3 +117,4 @@ metal-suite.*/
 
 # Generic build output directory (Cargo's own /target/ is already ignored).
 /build/
+/native/victorymetal/build-native/

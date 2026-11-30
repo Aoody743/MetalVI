@@ -1,7 +1,7 @@
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::PathBuf;
     use victory_metal::msc::{self, Stage, VERTEX_TABLE_BIND_POINT, VERTEX_TABLE_SLOTS, VertexBufferEntry, VertexInput, vertex_table_bytes};

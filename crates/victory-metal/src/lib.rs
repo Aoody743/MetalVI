@@ -10,7 +10,7 @@
 //! ([`Object::adopt`]); everything else is autoreleased and must be retained
 //! to outlive the current [`Pool`] ([`Object::retain`]).
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 pub mod archive;
 pub mod blit;
@@ -25,7 +25,8 @@ pub mod sampler;
 pub mod stop;
 pub mod sys;
 pub mod texture;
-#[cfg(test)]
+// Windows (Wine) only: VirtualAlloc/VirtualFree around its no-copy buffers.
+#[cfg(all(test, windows))]
 mod residency_lock_tests;
 #[cfg(all(test, windows))]
 mod geometry_cache_tests;
