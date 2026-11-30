@@ -1,3 +1,7 @@
+# WARNING: I HAD USED MORE THAN 5 BILLION TOKENS (CLAUDE OPUS 5.5, WORTH MORE THAN 3000$) TO FOCUS ON THIS PROJECT, IT IS A TOTAL DISASTER, PLEASE CONSIDER THOSE PORTING PROJECTS CAREFULLY!!!
+
+
+
 <p align="center"><img src="docs/images/metalvi-icon.svg" alt="MetalVI" width="420"></p>
 
 <h1 align="center">MetalVI</h1>
