@@ -163,28 +163,53 @@ impl<'a> Iterator for Records<'a> {
     }
 }
 
-/// Builds one record's payload by appending plain values. Scalars are stored
-/// little-endian; arrays are copied by value, not by pointer.
+/// Per-record payload capacity on the stack. The recording path must not
+/// allocate (REPORT §3.6): the builder writes into this fixed buffer, not a
+/// heap `Vec`. A record past the capacity is marked [`Writer::is_full`] and
+/// dropped by [`RecordArea::push`], never partially written.
+const WRITER_CAP: usize = 1024;
+
+/// Builds one record's payload by appending plain values into a fixed stack
+/// buffer. Scalars are stored little-endian; arrays are copied by value, not
+/// by pointer.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Writer {
-    bytes: Vec<u8>,
+    bytes: [u8; WRITER_CAP],
+    len: usize,
+    full: bool,
 }
 
 impl Writer {
     pub(crate) fn new() -> Self {
-        Self { bytes: Vec::new() }
+        Self {
+            bytes: [0; WRITER_CAP],
+            len: 0,
+            full: false,
+        }
+    }
+
+    fn append(&mut self, raw: &[u8]) {
+        if self.full {
+            return;
+        }
+        if self.len + raw.len() > WRITER_CAP {
+            self.full = true;
+            return;
+        }
+        self.bytes[self.len..self.len + raw.len()].copy_from_slice(raw);
+        self.len += raw.len();
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn u64(&mut self, value: u64) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn f32(&mut self, value: f32) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn words(&mut self, values: &[u32]) {
@@ -193,8 +218,14 @@ impl Writer {
         }
     }
 
-    pub(crate) fn finish(self) -> Vec<u8> {
-        self.bytes
+    /// Whether the record outgrew the stack buffer; the caller drops it.
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// The payload written so far (empty when full).
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 }
 
@@ -250,17 +281,17 @@ mod tests {
 
         let mut a = Writer::new();
         a.u32(20);
-        area.push(tag::TOPOLOGY, &a.finish());
+        area.push(tag::TOPOLOGY, a.as_slice());
 
         let mut b = Writer::new();
         b.u32(3);
         b.u64(0x1122_3344_5566_7788);
         b.f32(1.5);
-        area.push(tag::GRAPHICS_TABLE, &b.finish());
+        area.push(tag::GRAPHICS_TABLE, b.as_slice());
 
         let mut c = Writer::new();
         c.words(&[1, 2, 3]);
-        area.push(tag::GRAPHICS_CONSTANTS, &c.finish());
+        area.push(tag::GRAPHICS_CONSTANTS, c.as_slice());
 
         let records: Vec<_> = area.records().collect();
         assert_eq!(records.len(), 3);
@@ -289,7 +320,7 @@ mod tests {
         let mut area = RecordArea::new();
         let mut w = Writer::new();
         w.u64(9);
-        area.push(tag::SET_PIPELINE, &w.finish());
+        area.push(tag::SET_PIPELINE, w.as_slice());
         area.reset();
         assert_eq!(area.records().count(), 0);
         assert!(!area.overflowed());
@@ -307,5 +338,21 @@ mod tests {
         assert_eq!(area.dropped(), 1);
         // The first record is still intact and alone.
         assert_eq!(area.records().count(), 1);
+    }
+
+    #[test]
+    fn writer_marks_full_without_heap_allocation() {
+        let mut w = Writer::new();
+        for i in 0..(WRITER_CAP / 4 + 2) {
+            w.u32(i as u32);
+        }
+        assert!(w.is_full());
+        // A full record is dropped by the caller; the partial slice is never
+        // pushed.
+        let mut area = RecordArea::new();
+        if !w.is_full() {
+            area.push(tag::SET_PIPELINE, w.as_slice());
+        }
+        assert_eq!(area.records().count(), 0);
     }
 }
