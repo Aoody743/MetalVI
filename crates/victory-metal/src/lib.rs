@@ -288,7 +288,23 @@ impl Device {
     }
 
     fn shared_buffer_with(&self, bytes: &[u8], options: sys::WMTResourceOptions) -> Result<(Buffer, *mut u8)> {
-        let len = bytes.len() as u64;
+        let (buffer, ptr) = self.allocate_shared_buffer(bytes.len() as u64, options)?;
+        // SAFETY: the owned buffer has bytes.len() bytes and cannot alias the input slice.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+        Ok((buffer, ptr))
+    }
+
+    /// Creates a Metal-owned shared buffer of zeroed bytes.
+    #[cfg(target_os = "macos")]
+    pub fn zeroed_shared_buffer(&self, len: u64) -> Result<(Buffer, *mut u8)> {
+        let size = usize::try_from(len).map_err(|_| Error("shared buffer length".into()))?;
+        let (buffer, ptr) = self.allocate_shared_buffer(len, sys::WMTResourceOptions::WMTResourceStorageModeShared)?;
+        // SAFETY: the new owned buffer maps `size` bytes and is not yet in use.
+        unsafe { ptr.write_bytes(0, size) };
+        Ok((buffer, ptr))
+    }
+
+    fn allocate_shared_buffer(&self, len: u64, options: sys::WMTResourceOptions) -> Result<(Buffer, *mut u8)> {
         let mut info = sys::WMTBufferInfo {
             length: len,
             options,
@@ -301,8 +317,6 @@ impl Device {
         if info.memory.ptr.is_null() {
             return Err(Error("shared buffer has no CPU address".into()));
         }
-        // SAFETY: the owned buffer has len bytes and cannot alias the input slice.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), info.memory.ptr.cast(), bytes.len()) };
         Ok((Buffer { object, gpu_address: info.gpu_address, len, clones: None }, info.memory.ptr.cast()))
     }
 

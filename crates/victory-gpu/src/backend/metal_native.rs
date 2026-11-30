@@ -179,6 +179,84 @@ fn color_target(resource: This) -> Option<Texture> {
     })
 }
 
+pub(crate) fn linear_color_target(
+    desc: crate::resource::ResourceDesc,
+    len: u64,
+    address_alignment: u64,
+) -> Option<(victory_metal::Buffer, std::ptr::NonNull<u8>, Texture)> {
+    if desc.dimension != 3
+        || desc.depth_or_array_size != 1
+        || desc.mip_levels != 1
+        || desc.sample_count != 1
+        || desc.flags & 7 != 1
+    {
+        return None;
+    }
+    let pixel_format = match crate::resource::target_format(crate::resource::pc_format(desc.format))
+    {
+        28 => WMTPixelFormat::WMTPixelFormatRGBA8Unorm,
+        87 => WMTPixelFormat::WMTPixelFormatBGRA8Unorm,
+        _ => return None,
+    };
+    let layout = crate::resource::texture_layout(&desc)?;
+    let [plane] = layout.planes.as_slice() else {
+        return None;
+    };
+    let [mip] = plane.layout.mips.as_slice() else {
+        return None;
+    };
+    if plane.offset != 0
+        || plane.layout.desc.swizzle != victory_formats::texture::Swizzle::LINEAR
+        || plane.layout.desc.element_bytes != 4
+        || mip.offset != 0
+        || mip.tail.is_some()
+        || u64::from(mip.width) != desc.width
+        || mip.height != desc.height
+        || mip.pitch < mip.width
+    {
+        return None;
+    }
+    let pitch = u64::from(mip.pitch) * 4;
+    if pitch.checked_mul(mip.height.into())? > len {
+        return None;
+    }
+    let metal = TextureDescriptor {
+        pixel_format,
+        width: mip.width,
+        height: mip.height,
+        usage: WMTTextureUsage(1 | 4),
+        type_: WMTTextureType::WMTTextureType2D,
+        options: WMTResourceOptions::WMTResourceStorageModeShared,
+        ..Default::default()
+    };
+    metal.check_limits().ok()?;
+    let _pool = Pool::new();
+    let device = &backend()?.device;
+    use victory_metal::sys::{self, WMTGPUFamily};
+    // SAFETY: the device is live and the formats above support linear textures.
+    let (apple, alignment) = unsafe {
+        (
+            sys::MTLDevice_supportsFamily(device.handle(), WMTGPUFamily::WMTGPUFamilyApple1),
+            sys::MTLDevice_minimumLinearTextureAlignmentForPixelFormat(
+                device.handle(),
+                pixel_format,
+            ),
+        )
+    };
+    if !apple || alignment == 0 || !pitch.is_multiple_of(alignment) {
+        return None;
+    }
+    let (buffer, ptr) = device.zeroed_shared_buffer(len).ok()?;
+    let ptr = std::ptr::NonNull::new(ptr)?;
+    if !(ptr.as_ptr() as u64).is_multiple_of(address_alignment) {
+        return None;
+    }
+    // SAFETY: the pitch and row span fit the buffer. The resulting Metal
+    // texture retains the Metal-owned backing, including during submission.
+    let texture = unsafe { buffer.new_texture(&metal, 0, pitch) }.ok()?;
+    Some((buffer, ptr, texture))
+}
+
 impl Command {
     pub(crate) fn clear(record: RtvRecord, color: [f32; 4], rects: Vec<ClearRect>) -> Option<Self> {
         let words = record.target_words()?;

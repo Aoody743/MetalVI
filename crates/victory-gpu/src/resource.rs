@@ -1103,6 +1103,12 @@ extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
 /// to.
 enum Backing {
     Committed(Memory),
+    #[cfg(target_os = "macos")]
+    LinearMetal {
+        texture: victory_metal::texture::Texture,
+        _buffer: victory_metal::Buffer,
+        ptr: NonNull<u8>,
+    },
     Placed {
         heap: This,
         offset: u64,
@@ -1116,6 +1122,29 @@ impl Drop for Backing {
         if let Backing::Placed { heap, .. } = *self {
             heap_release(heap);
         }
+    }
+}
+
+impl Backing {
+    fn for_committed(
+        desc: ResourceDesc,
+        info: AllocationInfo,
+        heap_kind: u32,
+    ) -> Result<Self, HRESULT> {
+        #[cfg(target_os = "macos")]
+        if ALLOCATOR.get().is_none()
+            && let Some((buffer, ptr, texture)) =
+                crate::backend::metal_native::linear_color_target(desc, info.size, info.alignment)
+        {
+            return Ok(Self::LinearMetal {
+                texture,
+                _buffer: buffer,
+                ptr,
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = desc;
+        Memory::for_resource(info, heap_kind).map(Self::Committed)
     }
 }
 
@@ -1852,6 +1881,9 @@ pub(crate) fn native_texture(
         return None;
     }
     let resource = resource(this);
+    if let Backing::LinearMetal { texture, .. } = &resource.backing {
+        return Some(texture.clone());
+    }
     resource.native_texture.get_or_init(|| make(resource.desc)).clone()
 }
 
@@ -1861,7 +1893,10 @@ pub(crate) fn native_present_texture(this: This) -> Option<(victory_metal::textu
         return None;
     }
     let resource = resource(this);
-    let texture = resource.native_texture.get()?.as_ref()?.clone();
+    let texture = match &resource.backing {
+        Backing::LinearMetal { texture, .. } => texture.clone(),
+        _ => resource.native_texture.get()?.as_ref()?.clone(),
+    };
     Some((texture, target_format(pc_format(resource.desc.format))))
 }
 
@@ -1869,6 +1904,8 @@ impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
+            #[cfg(target_os = "macos")]
+            Backing::LinearMetal { ptr, .. } => ptr.as_ptr(),
             // SAFETY: placement checked the range lies inside the heap.
             Backing::Placed { heap, offset } => unsafe {
                 (*heap.cast::<Heap>())
@@ -2070,15 +2107,15 @@ pub(crate) extern "system" fn create_committed(
         heap = heap.kind,
         "committed resource"
     );
-    let memory = match Memory::for_resource(info, heap.kind) {
-        Ok(memory) => memory,
+    let backing = match Backing::for_committed(desc, info, heap.kind) {
+        Ok(backing) => backing,
         Err(hr) => return hr,
     };
     hand_out_resource(
         desc,
         heap,
         heap_flags,
-        Backing::Committed(memory),
+        backing,
         state,
         clear,
         iid,
@@ -2460,6 +2497,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
         static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
         let backing = match r.backing {
             Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
+            #[cfg(target_os = "macos")]
+            Backing::LinearMetal { .. } => "committed Metal shared buffer".into(),
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
         };
@@ -3679,5 +3718,51 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires native Apple Metal"]
+    fn native_linear_target_shares_cpu_storage_and_retains_it() {
+        use victory_metal::render::{PassColor, RenderPass};
+        use victory_metal::sys::{WMTLoadAction, WMTStoreAction};
+        let _pool = victory_metal::Pool::new();
+        let null = std::ptr::null();
+        let mut target = null;
+        let desc = ResourceDesc {
+            layout: 1,
+            flags: 1,
+            ..texture(256, 4, 28, 1)
+        };
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut target),
+            S_OK
+        );
+        let Backing::LinearMetal { texture, ptr, .. } = &resource(target).backing else {
+            panic!("expected shared backing");
+        };
+        let texture = texture.clone();
+        let ptr = *ptr;
+        assert_eq!(slot::<Address>(target, 0x58)(target), ptr.as_ptr() as u64);
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+        let device = victory_metal::Device::first().unwrap();
+        let queue = device.new_queue(2).unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let pixel = texture.pixel_format();
+        let mut pass = RenderPass { width: 256, height: 4, samples: 1, ..Default::default() };
+        pass.colors[0] = Some(PassColor {
+            texture: &texture,
+            level: 0,
+            slice: 0,
+            load: WMTLoadAction::WMTLoadActionClear,
+            store: WMTStoreAction::WMTStoreActionStore,
+            clear: victory_metal::clear_resolve::d3d_clear_color(pixel, [0., 1., 0., 1.]),
+        });
+        cb.render_pass_with(&pass, &[]).unwrap();
+        cb.commit();
+        cb.wait().unwrap();
+        // SAFETY: the live texture retains the shared buffer and Metal has finished writing.
+        let rgba = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), 4) };
+        assert_eq!(rgba, &[0, 255, 0, 255]);
     }
 }
