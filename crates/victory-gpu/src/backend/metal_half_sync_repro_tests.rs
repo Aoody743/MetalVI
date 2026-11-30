@@ -427,10 +427,14 @@ const EARLY_OUT_LOOP: &[u32] = &[
 ];
 
 fn early_out_loop_case(live: &[u32]) -> Vec<(u32, u32, u64)> {
+    early_out_case(EARLY_OUT_LOOP, live)
+}
+
+fn early_out_case(code: &[u32], live: &[u32]) -> Vec<(u32, u32, u64)> {
     use victory_shader::emit::DIAG_LOOP_BUDGET;
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
-    let shader = victory_shader::emit::translate_native(&program_of(EARLY_OUT_LOOP, true)).expect("translate");
+    let shader = victory_shader::emit::translate_native(&program_of(code, true)).expect("translate");
     let backend = MetalBackend::new().unwrap();
     let mut bad = Vec::new();
     for &live in live {
@@ -464,6 +468,41 @@ fn an_early_out_over_a_loop_is_taken_by_the_whole_wave() {
 fn an_early_out_over_a_loop_with_some_lanes_left() {
     victory_metal::require_metal!();
     let bad = early_out_loop_case(&[10, 32, 40]);
+    assert!(bad.is_empty(), "(live, threads cut, timeouts): {bad:?}");
+}
+
+/// [`EARLY_OUT_LOOP`] with its lane read across halves before the loop, not
+/// in it (pragyaangaur/VIctory-macOS PR #610's shape: lanes that took an
+/// early exit walk a later loop whose exit is decided per lane). The read
+/// makes the early-out wave-wide; the loop holds no meeting of the halves,
+/// so its `vccz` exit stays per lane, and the lanes past the count, outside
+/// EXEC, read their own (zero) bit of `vcc`.
+const EARLY_OUT_THEN_LOOP: &[u32] = &[
+    0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+    0x7E06_0285, // v_mov_b32 v3, 5
+    0x7DA8_0000, // v_cmpx_gt_u32 s0, v0
+    0xBF88_000A, // s_cbranch_execz END
+    0xD760_0015, 0x0001_4103, // v_readlane_b32 s21, v3, 32
+    0xBE94_0380, // s_mov_b32 s20, 0
+    0x8014_8114, // LOOP: s_add_u32 s20, s20, 1
+    0xD4C2_006A, 0x0000_2A14, // v_cmp_eq_u32 vcc, s20, s21
+    0xBF86_FFFC, // s_cbranch_vccz LOOP
+    0x7E02_0214, // v_mov_b32 v1, s20
+    0xE070_1000, 0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
+];
+
+/// PR #610's shape on our path: the lanes past the count must leave the
+/// loop with the wave (no thread cut by the loop budget). Known wrong on
+/// 2026-11-30: 108 / 64 / 48 of 128 threads cut with 10 / 32 / 40 lanes
+/// live. The title has the shape statically in about 20 widened compute
+/// programs (a loop with a lane-mask exit inside a wave-wide skip; among
+/// them CS_Tree_BatchCull*, CS_GenerateShadowMasks*, 6b82bc7d22016cb5);
+/// in game the loop budget cut at most a few threads per run.
+#[test]
+#[ignore = "known wrong: lanes outside EXEC decide a per-lane loop exit by their own bit (PR #610's shape)"]
+fn lanes_past_an_early_out_leave_a_later_loop_with_the_wave() {
+    victory_metal::require_metal!();
+    let bad = early_out_case(EARLY_OUT_THEN_LOOP, &[0, 10, 32, 40, 64]);
     assert!(bad.is_empty(), "(live, threads cut, timeouts): {bad:?}");
 }
 
