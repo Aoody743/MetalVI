@@ -1040,6 +1040,11 @@ pub(crate) fn frame_presented(frame: u64) {
     // in diagnostics builds `stale`).
     if let Some(m) = super::BACKEND.get().and_then(Option::as_ref) {
         crate::backend::metal_texture::recheck::tick(m, frame);
+        crate::backend::texture_version::tick(
+            frame,
+            crate::backend::metal_texture::recheck::COUNTS[0].load(std::sync::atomic::Ordering::Relaxed),
+            crate::backend::metal_texture::recheck::COUNTS[2].load(std::sync::atomic::Ordering::Relaxed),
+        );
         #[cfg(feature = "diagnostics")]
         crate::backend::metal_texture::stale::tick(m, frame);
     }

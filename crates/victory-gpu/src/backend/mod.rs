@@ -67,3 +67,7 @@ pub(crate) mod metal_split;
 // (VICTORY_HANG_WATCH, ported from Ahmet-Dedeler/VIctory@0e6b145b).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod watch;
+// TVM: per-texture version records, dirty marking, lazy refresh, reuse guard.
+// Record gate VICTORY_METAL_TVM=1; lazy-refill gate VICTORY_METAL_TVM_LAZY_REFILL=1;
+// both default off (legacy recheck scan keeps refreshing copies).
+pub(crate) mod texture_version;

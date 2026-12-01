@@ -413,6 +413,12 @@ impl MetalBackend {
         tiler.encode_batch(&self.device, cb, &jobs, true)?;
         for r in &ready {
             super::metal_texown::note(super::metal_texown::Kind::GpuWriteBack, r.va as usize, r.size as usize);
+            // TVM: GPU write-back to title memory (RTV / packed16 resolve path).
+            super::texture_version::mark_dirty(
+                r.tex.texture.handle() as usize,
+                super::texture_version::WriterClass::GpuRtv,
+                r.va as u64,
+            );
         }
         Ok(())
     }

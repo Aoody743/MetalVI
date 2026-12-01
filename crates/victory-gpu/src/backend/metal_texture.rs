@@ -17,6 +17,7 @@ use victory_metal::texture::{Texture, TextureDescriptor};
 
 use super::metal::MetalBackend;
 use super::metal_map::{format_props, map_pixel_format};
+use super::texture_version::{self, BindDecision, ShapeKey, WriterClass};
 use crate::object::This;
 use crate::resource::{ResourceDesc, texture_layout, texture_memory};
 
@@ -133,9 +134,32 @@ pub(crate) fn tracks_memory(address: usize) -> bool {
 
 pub(crate) fn forget_resource_textures(resource: usize) {
     FILLED.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, &mut r| r != resource);
+    texture_version::forget_resource(resource);
     if matches!(PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource), Some(e) if e.dirty) {
         PARTIAL_DIRTY.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
+}
+
+/// TVM: register a fill that read `tiled` into `t`. Record-only unless the
+/// lazy gate is on; gated by `VICTORY_METAL_TVM=1` inside the module.
+fn tvm_note_fill(t: &MetalTexture, memory: u64, tiled: &[u8]) {
+    if tiled.is_empty() {
+        return;
+    }
+    let resource = FILLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(memory as usize))
+        .copied()
+        .unwrap_or(0);
+    let shape = ShapeKey::new(
+        memory,
+        tiled.len() as u64,
+        t.desc.format,
+        t.mips,
+        [t.desc.width as u32, t.desc.height, t.desc.depth_or_array_size as u32],
+    );
+    texture_version::note_fill(t.texture.handle() as usize, resource, shape, recheck::print(tiled));
 }
 
 /// Records a remapped title range in O(1) while the runtime holds `MAPPING.write()`.
@@ -372,13 +396,36 @@ impl MetalBackend {
         // and the loading screen.
         let cached = self.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         if let Some(t) = cached {
-            if t.is_some() {
+            if let Some(t) = &t {
                 self.maybe_refill_partial(key);
+                self.tvm_bind(t, key);
             }
             return t;
         }
         let made = self.make_texture(r).map(Arc::new);
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(made).clone()
+    }
+
+    /// TVM bind-side check: record the bind; when the lazy gate is on and the
+    /// record is dirty and settled, refill here. Off by default: record-only
+    /// otherwise, the legacy `recheck` scan keeps refreshing copies.
+    fn tvm_bind(&self, t: &Arc<MetalTexture>, resource: usize) {
+        let handle = t.texture.handle() as usize;
+        let Some(shape) = texture_version::record_shape(handle) else {
+            return;
+        };
+        let frame = crate::frame::current();
+        let now = recheck::memory_now(shape.memory, shape.bytes);
+        match texture_version::bind_check(handle, resource, &shape, frame, now) {
+            BindDecision::RefillCandidate if texture_version::lazy_refill_enabled() => {
+                let _idle = crate::backend::metal_exec::gpu_idle_for_wiring();
+                self.fill(t, shape.memory as *const u8, t.mips);
+                if let Some(fp) = recheck::memory_now(shape.memory, shape.bytes) {
+                    texture_version::report_refill(handle, fp);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn make_texture(&self, r: This) -> Option<MetalTexture> {
@@ -547,6 +594,8 @@ impl MetalBackend {
         if n.is_power_of_two() {
             tracing::info!(refills = n, "Metal textures filled again from title memory");
         }
+        // TVM: title re-staged this memory (CPU stream write) before the refill.
+        texture_version::mark_dirty(t.texture.handle() as usize, WriterClass::CpuStream, memory as u64);
         let first = self.fill(&t, memory, t.mips);
         let mut partial = PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner());
         if first == 0 {
@@ -627,6 +676,7 @@ impl MetalBackend {
                     unsafe { std::ptr::copy_nonoverlapping(memory, scratch.as_mut_ptr(), read_bytes as usize) };
                 }
                 recheck::note_fill(t, memory as u64, &scratch[..]);
+                tvm_note_fill(t, memory as u64, &scratch[..]);
                 #[cfg(feature = "diagnostics")]
                 stale::note_fill(t, memory as u64, &scratch[..]);
                 let need = total.next_multiple_of(256);
@@ -723,6 +773,7 @@ impl MetalBackend {
         // SAFETY: committed above; snapshot covers `read_bytes`.
         let tiled = unsafe { std::slice::from_raw_parts(src_mem.cast::<u8>(), read_bytes as usize) };
         recheck::note_fill(t, memory as u64, tiled);
+        tvm_note_fill(t, memory as u64, tiled);
         #[cfg(feature = "diagnostics")]
         stale::note_fill(t, memory as u64, tiled);
         // SAFETY: committed above; the GPU writes other ranges of it.
@@ -789,6 +840,10 @@ impl MetalBackend {
             return Some(*e);
         }
         let t = self.texture_for(r)?;
+        if unordered {
+            // TVM: shader UAV write through this texture view.
+            texture_version::mark_dirty(t.texture.handle() as usize, WriterClass::GpuUav, r as u64);
+        }
         let (view, entry) = self.make_entry_or_sink(&t, words, unordered)?;
         self.views.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (view, entry));
         Some(entry)
@@ -1654,6 +1709,11 @@ pub(crate) mod recheck {
         }
         // SAFETY: committed, guarded against remapping while read.
         Some(print(unsafe { std::slice::from_raw_parts(memory as *const u8, bytes as usize) }))
+    }
+
+    /// Same as [`now`], exposed for the TVM bind-side check.
+    pub(crate) fn memory_now(memory: u64, bytes: u64) -> Option<[u8; 16]> {
+        now(memory, bytes)
     }
 
     /// Rounds started (a round: every bound print once).
