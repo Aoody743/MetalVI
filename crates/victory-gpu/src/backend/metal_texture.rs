@@ -914,10 +914,10 @@ pub(in crate::backend) fn make_texture_entry(t: &MetalTexture, words: Option<&[u
                 _ => 0,
             };
             let format = view_format_plane(t, w[0], plane);
-            // D3D's G8 stencil views (22, 47) read stencil in green; Metal's
-            // stencil formats give it in red: copy red to green.
+            // D3D's G8 stencil views read stencil in green; Metal's stencil
+            // formats give it in red: copy red to green.
             let green_stencil = matches!(format, WMTPixelFormat::WMTPixelFormatX32_Stencil8 | WMTPixelFormat::WMTPixelFormatX24_Stencil8)
-                && matches!(w[0], 22 | 47);
+                && g8_stencil(w[0]);
             let swizzle = if green_stencil { stencil_in_green() } else { v.swizzle };
             (format, v.type_, v.levels, v.slices, swizzle, v.min_lod, green_stencil)
         }
@@ -1078,16 +1078,43 @@ pub(crate) fn view_format(t: &MetalTexture, wanted: u32) -> WMTPixelFormat {
     view_format_plane(t, wanted, 0)
 }
 
+/// D3D's stencil views that read stencil in green (G8): DXGI 22
+/// (X32_TYPELESS_G8X24_UINT), 47 (X24_TYPELESS_G8_UINT) and the console's 120
+/// (X16_TYPELESS_G8_UINT, of its D16_UNORM_S8_UINT, 118).
+pub(crate) fn g8_stencil(format: u32) -> bool {
+    matches!(format, 22 | 47 | 120)
+}
+
 /// Whether a view of a depth/stencil texture in DXGI format `wanted`, plane
-/// `plane`, reads the stencil plane. DXGI 21 (R32_FLOAT_X8X24_TYPELESS) and
-/// 46 (R24_UNORM_X8_TYPELESS) read depth; 22 (X32_TYPELESS_G8X24_UINT), 47
-/// (X24_TYPELESS_G8_UINT) and 62 (R8_UINT), or plane slice 1, read stencil.
+/// `plane`, reads the stencil plane. DXGI 21 (R32_FLOAT_X8X24_TYPELESS), 46
+/// (R24_UNORM_X8_TYPELESS) and 119 (R16_UNORM_X8_TYPELESS) read depth; the
+/// G8 views ([`g8_stencil`]) and 62 (R8_UINT), or plane slice 1, read stencil.
 /// The old rule took 21 for stencil and 22 for depth: the game reads its
 /// format-19 depth through 21 and 22, so lighting that rebuilt positions
 /// from depth read stencil-as-float (~0: sky with reversed Z) and the
 /// material class read depth bits (depth-probe-scan-20261128).
 pub(crate) fn reads_stencil(wanted: u32, plane: u32) -> bool {
-    matches!(wanted, 22 | 47 | 62) || plane == 1
+    g8_stencil(wanted) || wanted == 62 || plane == 1
+}
+
+#[cfg(test)]
+mod stencil_view_tests {
+    use super::{g8_stencil, reads_stencil};
+
+    /// The console reads its D16_UNORM_S8_UINT (118) through 119 (depth) and
+    /// 120 (X16_TYPELESS_G8_UINT, stencil in green): its opaque GI tiling
+    /// (`CS_Tiling_Generate_Opaque`) found no tile while 120 read depth.
+    #[test]
+    fn the_consoles_x16_g8_view_reads_stencil_in_green() {
+        for f in [22, 47, 120] {
+            assert!(g8_stencil(f) && reads_stencil(f, 0), "format {f}");
+        }
+        assert!(reads_stencil(62, 0) && !g8_stencil(62));
+        for f in [21, 46, 119] {
+            assert!(!reads_stencil(f, 0), "format {f} reads depth");
+        }
+        assert!(reads_stencil(119, 1), "plane slice 1 reads stencil");
+    }
 }
 
 /// As [`view_format`], for plane slice `plane` of the view.

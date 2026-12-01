@@ -415,9 +415,9 @@ impl StencilTwin {
         if let Some(p) = w.get_mut(at) {
             *p = 0;
         }
-        if matches!(w[0], 22 | 47 | 62) || plane == 1 {
+        if super::metal_texture::reads_stencil(w[0], plane) {
             // D3D's G8 views read stencil in green, R8Uint gives it in red.
-            if !unordered && matches!(w[0], 22 | 47) && w.len() > 2 {
+            if !unordered && super::metal_texture::g8_stencil(w[0]) && w.len() > 2 {
                 w[2] = stencil_mapping(w[2]);
             }
             w[0] = 62;
