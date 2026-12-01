@@ -569,6 +569,59 @@ fn sixteen_bit_dpp_compares_lower_and_64_bit_ones_do_not() {
 }
 
 #[test]
+fn mov_and_class_modifiers_move_the_sign_bit() {
+    // v0 = 1, then a modified v_mov into v1, then v_cmp_ne_u32 vcc, 0, v1
+    // so a refusal of the move is read by the branch.
+    let mov = |abs: bool, neg: bool, clamp: bool| {
+        let mut words = vec![0x7E00_02FFu32, 0x0000_0001];
+        words.push(0x35 << 26 | 0x181 << 16 | u32::from(clamp) << 15 | u32::from(abs) << 8 | 1);
+        words.push(u32::from(neg) << 29 | 256);
+        words.extend([0x7D8A_0280, 0xBF87_0001, 0xBF80_0000, S_ENDPGM]);
+        lowers(&words, 0x8000)
+    };
+    let abs_words = {
+        let mut words = vec![0x7E00_02FFu32, 0x0000_0001];
+        words.push(0x35 << 26 | 0x181 << 16 | 1 << 8 | 1);
+        words.push(256);
+        words.extend([0x7D8A_0280, 0xBF87_0001, 0xBF80_0000, S_ENDPGM]);
+        words
+    };
+    let code: Vec<u8> = abs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).unwrap();
+    let names: Vec<_> = p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect();
+    assert!(names.contains(&"v_mov_b32") && names.contains(&"v_cmp_ne_u32"), "{names:?}");
+    assert!(mov(true, false, false).is_ok(), "abs");
+    assert!(mov(false, true, false).is_ok(), "neg");
+    assert!(mov(true, true, false).is_ok(), "abs+neg");
+    assert!(mov(false, true, true).is_ok(), "neg with clamp");
+    // SDWA: v1 = 1; v_mov_b32_sdwa v0, -v1.
+    let sdwa = [
+        0x7E02_02FFu32,
+        0x0000_0001,
+        0x7E00_02F9,
+        1 << 20 | 6 << 16 | 6 << 8 | 1,
+        0x7D8A_0080,
+        0xBF87_0001,
+        0xBF80_0000,
+        S_ENDPGM,
+    ];
+    lowers(&sdwa, 0x8000).expect("sdwa neg");
+    // v_cmp_class_f32 vcc, |v0|, v1. v0 is a denormal, v1 a class mask.
+    let class = [
+        0x7E00_02FFu32,
+        0x0000_0001,
+        0x7E02_02FF,
+        1 << 7,
+        0x35 << 26 | 0x088 << 16 | 1 << 8 | 106,
+        256 | 257 << 9,
+        0xBF87_0001,
+        0xBF80_0000,
+        S_ENDPGM,
+    ];
+    lowers(&class, 0x8000).expect("class abs");
+}
+
+#[test]
 fn a_clamped_unsigned_add_saturates() {
     // VOP3 v_add_nc_u32 v1, 1, 1 with the clamp bit. Opcode is the VOP2
     // opcode plus 0x100.

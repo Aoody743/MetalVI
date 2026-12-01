@@ -8359,9 +8359,35 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
+                if v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
+                }
+                if v.abs & 1 != 0 || v.neg & 1 != 0 {
+                    // RDNA2 moves the sign bit only. A host fabs or fneg can
+                    // flush a denormal or quiet a signalling NaN.
+                    // Ported from pragyaangaur/VIctory-macOS@628d4734.
+                    let mut a = match self.src0 {
+                        Some(x) => x,
+                        None => {
+                            let op = *v.src.first().ok_or("a missing operand")?;
+                            let x = self.operand(inst, &op)?;
+                            match Self::sdwa_src(inst, 0) {
+                                Some((sel, sext)) => self.select_bits(x, sel, sext),
+                                None => x,
+                            }
+                        }
+                    };
+                    let c = self.cur;
+                    if v.abs & 1 != 0 {
+                        let m = self.s.m.i32(0x7FFF_FFFF);
+                        a = self.s.m.bin(c, Bin::And, a, m);
+                    }
+                    if v.neg & 1 != 0 {
+                        let m = self.s.m.i32(0x8000_0000);
+                        a = self.s.m.bin(c, Bin::Xor, a, m);
+                    }
+                    return int(self, a);
                 }
                 let a = s(self, 0)?;
                 int(self, a)
@@ -10495,25 +10521,37 @@ impl<'a> Lower<'a> {
             "f32" | "f16" if op == "class" => {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
+                // The source is read as bits. A float negate would flush a
+                // denormal to -0 and could quiet a signalling NaN before it
+                // is classified. Ported from pragyaangaur/VIctory-macOS@3959f1a7.
                 let f16 = ty == "f16";
-                let x = if f16 {
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
-                    };
-                    let mut h = self.half_src(inst, 0)?;
-                    let c = self.cur;
-                    if v.abs & 1 != 0 {
-                        let m = self.s.m.i32(0x7FFF);
-                        h = self.s.m.bin(c, Bin::And, h, m);
-                    }
-                    if v.neg & 1 != 0 {
-                        let s = self.s.m.i32(0x8000);
-                        h = self.s.m.bin(c, Bin::Xor, h, s);
-                    }
-                    h
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                let c = self.cur;
+                let (mut x, abs_mask, sign_bit) = if f16 {
+                    (self.half_src(inst, 0)?, 0x7FFF, 0x8000)
                 } else {
-                    let x = self.fsrc(inst, 0)?;
-                    self.as_int(x)
+                    let x = match self.src0 {
+                        Some(x) => x,
+                        None => {
+                            let opnd = *v.src.first().ok_or("a missing operand")?;
+                            let x = self.operand(inst, &opnd)?;
+                            match Self::sdwa_src(inst, 0) {
+                                Some((sel, sext)) => self.select_bits(x, sel, sext),
+                                None => x,
+                            }
+                        }
+                    };
+                    (x, 0x7FFF_FFFF, 0x8000_0000)
+                };
+                if v.abs & 1 != 0 {
+                    let m = self.s.m.i32(abs_mask);
+                    x = self.s.m.bin(c, Bin::And, x, m);
+                }
+                if v.neg & 1 != 0 {
+                    let sbit = self.s.m.i32(sign_bit);
+                    x = self.s.m.bin(c, Bin::Xor, x, sbit);
                 };
                 let mask = self.src(inst, 1)?;
                 let c = self.cur;
