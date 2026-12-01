@@ -99,7 +99,7 @@ fn resolve_target(getenv: &impl Fn(&str) -> Option<OsString>) -> ArchiveTarget {
 /// platform user cache `victory/cache/metal` (mirrors victory-core's default
 /// cache dir so default-on works with no environment set).
 fn default_archive_dir() -> Option<PathBuf> {
-    let nonempty = |v: Option<OsString>| v.filter(|v| !v.is_empty());
+    let nonempty = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(d) = nonempty(std::env::var_os("VICTORY_METAL_CACHE")) {
         return Some(d);
     }
@@ -186,7 +186,7 @@ pub(crate) fn open(device: &Device) {
     let mut paths: Vec<PathBuf> = if let Some(files) = listed {
         // Read-only directory: select which parts to load under the retention
         // caps (never delete user files).
-        let kept = keep_files(files, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_FILES, BIG_ARCHIVE_BYTES);
+        let kept = keep_files(&files, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_FILES, BIG_ARCHIVE_BYTES);
         if kept.len() < files.len() {
             tracing::info!(kept = kept.len(), total = files.len(),
                 "Metal pipeline archive: directory load plan trimmed by retention caps");
