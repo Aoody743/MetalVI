@@ -892,6 +892,12 @@ fn present_frame(
     crate::backend::metal::package::frame_presented(frame);
     frame_interval(frame);
     if frame.is_power_of_two() {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            let (overflowed_lists_total, dropped_records_total) =
+                crate::list::record_overflow_counts();
+            tracing::info!(frame, overflowed_lists_total, dropped_records_total, "list record overflow census");
+        }
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
         let (drawn, dispatched) = {

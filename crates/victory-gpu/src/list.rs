@@ -211,12 +211,23 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 /// area's overflow rule.
 #[cfg(windows)]
 fn record(this: This, tag: u16, w: &crate::record::Writer) {
-    if w.is_full() {
-        return;
-    }
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    list.records.push(tag, w.as_slice());
+    list.records.push_writer(tag, w);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static RECORD_AREAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+static RECORD_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn record_overflow_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        RECORD_AREAS.load(Ordering::Relaxed),
+        RECORD_DROPS.load(Ordering::Relaxed),
+    )
 }
 
 /// The title ordered what comes next after what came before (a barrier, a
@@ -774,6 +785,12 @@ extern "system" fn close(this: This) -> HRESULT {
         // here; a partial mirror after overflow is skipped by the decoder.
         // SAFETY: the title passes one of our lists; Close runs after recording.
         let list = unsafe { &*this.cast::<List>() };
+        #[cfg(feature = "diagnostics")]
+        if list.records.overflowed() {
+            use std::sync::atomic::Ordering;
+            RECORD_AREAS.fetch_add(1, Ordering::Relaxed);
+            RECORD_DROPS.fetch_add(list.records.dropped().into(), Ordering::Relaxed);
+        }
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())

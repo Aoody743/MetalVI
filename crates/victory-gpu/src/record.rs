@@ -88,25 +88,30 @@ impl RecordArea {
         self.dropped
     }
 
+    fn reject(&mut self) -> bool {
+        self.overflow = true;
+        self.dropped = self.dropped.saturating_add(1);
+        false
+    }
+
+    pub(crate) fn push_writer(&mut self, tag: u16, writer: &Writer) -> bool {
+        if writer.is_full() {
+            return self.reject();
+        }
+        self.push(tag, writer.as_slice())
+    }
+
     /// Append one record. Returns `false` when the buffer was already full or
     /// this record did not fit; the record is then counted as dropped, never
     /// partially written.
     pub(crate) fn push(&mut self, tag: u16, payload: &[u8]) -> bool {
-        if self.overflow {
-            self.dropped += 1;
-            return false;
-        }
-        if payload.len() > u16::MAX as usize {
-            self.overflow = true;
-            self.dropped += 1;
-            return false;
+        if self.overflow || payload.len() > u16::MAX as usize {
+            return self.reject();
         }
         let header = (payload.len() as u16).to_le_bytes();
         let needed = 2 + 2 + payload.len();
         if self.put + needed > self.buf.len() {
-            self.overflow = true;
-            self.dropped += 1;
-            return false;
+            return self.reject();
         }
         self.buf[self.put..self.put + 2].copy_from_slice(&tag.to_le_bytes());
         self.put += 2;
@@ -553,13 +558,11 @@ mod tests {
             w.u32(i as u32);
         }
         assert!(w.is_full());
-        // A full record is dropped by the caller; the partial slice is never
-        // pushed.
         let mut area = RecordArea::new();
-        if !w.is_full() {
-            area.push(tag::SET_PIPELINE, w.as_slice());
-        }
+        assert!(!area.push_writer(tag::SET_PIPELINE, &w));
         assert_eq!(area.records().count(), 0);
+        assert!(area.overflowed());
+        assert_eq!(area.dropped(), 1);
     }
 
     #[test]
