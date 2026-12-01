@@ -308,6 +308,10 @@ pub(crate) struct State {
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    /// `VICTORY_SLOT_GROUP` (default off): per-list bare-slot -> grouped-slot
+    /// map for the opt-in slot-grouping layer. Empty and untouched on the
+    /// legacy path; reset with the rest of `State` on [`State::reset`].
+    slot_groups: crate::slot_group::SlotGroupMap<u64>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
 }
@@ -802,6 +806,18 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        // VICTORY_SLOT_GROUP (default off): the hook returns `slot` unchanged
+        // and records nothing, so the root table binding below is identical to
+        // the legacy direct-slot path. When on/check, the bare slot is grouped
+        // per view heap and the mapping is kept in `self.slot_groups` for the
+        // opt-in validation/report layer. The hybrid root signature still
+        // binds the original slot until descriptor-heap lookup batching is
+        // ported (see .dev/status/T1.6.md 未落地清单).
+        let _grouped = crate::slot_group::group_or_identity(
+            &mut self.slot_groups,
+            self.heaps[0] as u64,
+            slot,
+        );
         set(self.roots(compute), slot, Root::Table(handle));
     }
 

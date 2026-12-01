@@ -59,6 +59,10 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
+// VICTORY_SLOT_GROUP semantic port (pragyaangaur #918); pure-std module so
+// its unit tests run on every target. The scheduler hook is windows-only
+// (draw.rs), but the layer itself is target-independent.
+mod slot_group;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
