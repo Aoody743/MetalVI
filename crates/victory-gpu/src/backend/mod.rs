@@ -27,7 +27,7 @@ mod metal_phase;
 pub mod metal_texture;
 #[cfg(windows)]
 mod metal_depth;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(dead_code)]
 pub mod metal_detile;
 #[cfg(windows)]

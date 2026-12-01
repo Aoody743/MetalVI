@@ -8,7 +8,7 @@
 //!   subresource onto the parameter block the detile kernel consumes. Moved
 //!   over verbatim from the F6 bridge (`metal-backend/flash/F6/bridge/src/lib.rs`),
 //!   comments and unit tests kept.
-//! - [`Detiler`] (Windows/Wine only): the compiled compute pipelines and the
+//! - `Detiler` (Metal hosts): the compiled compute pipelines and the
 //!   step encoder that appends one detile dispatch to a command-buffer step
 //!   list.
 //!
@@ -306,7 +306,7 @@ pub fn unsupported_reason(layout: &Layout, mip: u32, slice: u32) -> Option<&'sta
 }
 
 // ---------------------------------------------------------------------------
-// GPU side (Windows / Wine only): compiled detile pipelines + step encoder.
+// GPU side: compiled detile pipelines + step encoder.
 // ---------------------------------------------------------------------------
 
 /// F2/F6 detile kernel source. Verbatim copy of
@@ -314,7 +314,7 @@ pub fn unsupported_reason(layout: &Layout, mip: u32, slice: u32) -> Option<&'sta
 /// harness copy), with the F10-only `b<N>_3d` staging-buffer kernels
 /// appended at the end (the original `b1/b2/b4/b8/b16` kernels are 2D;
 /// the 3D staging variants did not exist).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) const DETILE_MSL: &str = r#"// T7: GFX10 (RDNA2) tiled -> linear texture, one thread per element
 // (a texel, or a 4x4 block for BC formats). Port of
 // victory-formats/src/texture.rs Layout::offset (row() + column()).
@@ -746,16 +746,16 @@ kernel void b16_3d(device const uchar* src [[buffer(0)]], constant Params& p [[b
 "#;
 
 /// Threadgroup size along x / y.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const GROUP_X: u64 = 32;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const GROUP_Y: u64 = 8;
 
 /// Staging-buffer detile pipelines, by element log2 (0 = 1 B ... 4 = 16 B).
 /// The kernels write tight linear rows into a device buffer; a later blit
 /// copies that buffer into the Metal texture (BC formats cannot be written
 /// by compute, and this keeps the existing buffer->texture blit path).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct Detiler {
     b: [victory_metal::ComputePipeline; 5],
     b3: [victory_metal::ComputePipeline; 5],
@@ -763,7 +763,7 @@ pub(crate) struct Detiler {
 
 /// Element bytes implied by the parameter block. Tiled: block bytes split
 /// by block elements; linear: the row alignment `bw = 256 / element_bytes`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn element_bytes(p: &Params) -> u32 {
     if p.linear != 0 {
         256 / p.bw
@@ -774,12 +774,12 @@ fn element_bytes(p: &Params) -> u32 {
 
 /// Whether the subresource has a depth axis: depth > 1, or a thick 3D
 /// block (nonzero z spread).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn is_3d(p: &Params) -> bool {
     p.d > 1 || p.nz != 0
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Detiler {
     /// Compiles every staging-buffer kernel (`b1...b16`, 2D and 3D) from
     /// [`DETILE_MSL`] on `device`.
@@ -1047,18 +1047,16 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// GPU-side Wine test (Windows only, `cargo test`). Stripped on native macOS.
+// GPU-side test for Wine and native macOS.
 // Synthetic random data only; no game / Wine resources are read.
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod gpu_tests {
     use super::*;
     use victory_formats::texture::{Desc, Dimension, Layout};
     use victory_metal::{Device, Pool};
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-    };
+    use victory_platform::mem::{self, Protect};
 
     struct Rng(u64);
     impl Rng {
@@ -1087,7 +1085,10 @@ mod gpu_tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "requires the native Metal library and GPU")]
     fn gpu_detile_matches_cpu() {
+        #[cfg(target_os = "macos")]
+        assert!(victory_metal::sys::available(), "native Metal library is missing");
         victory_metal::require_metal!();
         let _pool = Pool::new();
         let device = Device::first().expect("Device::first");
@@ -1127,18 +1128,12 @@ mod gpu_tests {
             // Source tiled memory: our own committed allocation, wrapped
             // no-copy.
             let src_len = layout.size as usize;
-            let src_alloc = src_len.next_multiple_of(4096);
-            let src_ptr = unsafe {
-                VirtualAlloc(
-                    std::ptr::null(),
-                    src_alloc,
-                    MEM_RESERVE | MEM_COMMIT,
-                    PAGE_READWRITE,
-                )
-            };
-            assert!(!src_ptr.is_null(), "VirtualAlloc src {label}");
+            let src_alloc = src_len.next_multiple_of(mem::page_size());
+            // SAFETY: fresh allocation at an OS-selected address.
+            let src_ptr = unsafe { mem::alloc(None, src_alloc, Protect::READ_WRITE) }
+                .expect("allocating tiled source");
             // SAFETY: committed above; lives until after the buffers drop.
-            let tiled = unsafe { std::slice::from_raw_parts_mut(src_ptr as *mut u8, src_len) };
+            let tiled = unsafe { std::slice::from_raw_parts_mut(src_ptr, src_len) };
             rng.fill(tiled);
 
             let mut subs: Vec<Sub> = Vec::new();
@@ -1176,22 +1171,16 @@ mod gpu_tests {
             }
 
             // Staging allocation, wrapped no-copy.
-            let dst_alloc = expect_len.next_multiple_of(4096);
-            let dst_ptr = unsafe {
-                VirtualAlloc(
-                    std::ptr::null(),
-                    dst_alloc,
-                    MEM_RESERVE | MEM_COMMIT,
-                    PAGE_READWRITE,
-                )
-            };
-            assert!(!dst_ptr.is_null(), "VirtualAlloc dst {label}");
+            let dst_alloc = expect_len.next_multiple_of(mem::page_size());
+            // SAFETY: fresh allocation at an OS-selected address.
+            let dst_ptr = unsafe { mem::alloc(None, dst_alloc, Protect::READ_WRITE) }
+                .expect("allocating detile staging");
             // SAFETY: committed above.
-            let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, expect_len) };
+            let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, expect_len) };
             dst_slice.fill(0xCC);
 
-            let src_buf = unsafe { device.wrap(src_ptr, src_alloc as u64) }.expect("wrap src");
-            let dst_buf = unsafe { device.wrap(dst_ptr, dst_alloc as u64) }.expect("wrap dst");
+            let src_buf = unsafe { device.wrap(src_ptr.cast(), src_alloc as u64) }.expect("wrap src");
+            let dst_buf = unsafe { device.wrap(dst_ptr.cast(), dst_alloc as u64) }.expect("wrap dst");
 
             // One compute pass: every subresource dispatch, batched together.
             let mut steps = Vec::new();
@@ -1225,8 +1214,8 @@ mod gpu_tests {
             drop(dst_buf);
             // SAFETY: ours; the command buffer has completed.
             unsafe {
-                VirtualFree(src_ptr, 0, MEM_RELEASE);
-                VirtualFree(dst_ptr, 0, MEM_RELEASE);
+                mem::release(src_ptr, src_alloc).expect("release src");
+                mem::release(dst_ptr, dst_alloc).expect("release dst");
             }
         }
 
