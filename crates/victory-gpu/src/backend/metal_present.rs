@@ -72,7 +72,9 @@ impl MetalBackend {
         }
         let Some(&resource) = planes.first() else { return fell_back("no present plane") };
         let Some(source) = self.texture_for(resource) else { return fell_back("no Metal texture for the presented resource") };
-        let overlays: Vec<_> = planes[1..].iter().filter_map(|&r| self.texture_for(r)).collect();
+        let overlays: Vec<_> = planes.iter().enumerate().skip(1)
+            .filter_map(|(plane, &resource)| self.texture_for(resource).map(|texture| (plane, texture)))
+            .collect();
         if overlays.len() + 1 != planes.len() {
             fell_back_once("an overlay plane has no Metal texture; shown without it");
         }
@@ -115,13 +117,14 @@ impl MetalBackend {
         if let Some(conv) = p.converter.as_mut() {
             let dxgi = crate::resource::pc_format(source.desc.format);
             if let Ok(cb) = self.queue.command_buffer() {
-                let drawn = conv.draw(&cb, &source.texture, dxgi, &target, Default::default()).and_then(|()| {
-                    overlays.iter().try_for_each(|o| {
-                        conv.overlay(&cb, &o.texture, crate::resource::pc_format(o.desc.format), &target, Default::default())
-                    })
-                });
-                match drawn {
+                match conv.draw(&cb, &source.texture, dxgi, &target, Default::default()) {
                     Ok(()) => {
+                        for (plane, overlay) in &overlays {
+                            let format = crate::resource::pc_format(overlay.desc.format);
+                            if let Err(error) = conv.overlay(&cb, &overlay.texture, format, &target, Default::default()) {
+                                warn_overlay(*plane, format, &overlay.texture, &error);
+                            }
+                        }
                         cb.present(&drawable);
                         return super::metal::submit_checked(&cb, &[], true, "present conversion").is_ok();
                     }
@@ -221,6 +224,16 @@ fn fell_back_once(why: &'static str) {
     static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!("Metal present: {why}");
+    }
+}
+
+fn warn_overlay(plane: usize, format: u32, texture: &Texture, error: &dyn std::fmt::Display) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if SEEN.fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::warn!(plane, format, width = texture.width(), height = texture.height(), %error,
+            "Metal present: overlay skipped");
     }
 }
 
