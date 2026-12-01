@@ -16,6 +16,7 @@
 //! their side effects are dropped too, and what they compute is only read
 //! through derivatives.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -71,7 +72,7 @@ type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
 /// FxHash's multiply-rotate step.
 #[derive(Default)]
-struct Fx(u64);
+pub struct Fx(u64);
 
 impl Hasher for Fx {
     fn finish(&self) -> u64 {
@@ -113,17 +114,29 @@ pub struct Meets {
 }
 
 impl Bools {
+    /// Zero-capacity constructor used by unit tests; production code goes
+    /// through [`Bools::with_capacity`] with a program-size hint.
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_capacity(0, 0, 0)
+    }
+
+    /// Pre-allocate the BDD tables for a shader of roughly `inst_count`
+    /// instructions. `unique`/`memo`/`ids` are pure lookup caches (never
+    /// iterated for emission; atom ids are assigned by insertion order in
+    /// [`Bools::atom`]), and `nodes`/`atoms`/`born` are append-only, so the
+    /// capacity hints change allocation shape only, never results.
+    fn with_capacity(node_hint: usize, memo_hint: usize, atom_hint: usize) -> Self {
+        let mut nodes = Vec::with_capacity(node_hint.max(2));
+        nodes.push((TERMINAL, Bool::FALSE, Bool::FALSE));
+        nodes.push((TERMINAL, Bool::TRUE, Bool::TRUE));
         Bools {
-            nodes: vec![
-                (TERMINAL, Bool::FALSE, Bool::FALSE),
-                (TERMINAL, Bool::TRUE, Bool::TRUE),
-            ],
-            unique: Map::default(),
-            memo: Map::default(),
-            atoms: Vec::new(),
-            born: Vec::new(),
-            ids: Map::default(),
+            nodes,
+            unique: Map::with_capacity_and_hasher(node_hint, BuildHasherDefault::default()),
+            memo: Map::with_capacity_and_hasher(memo_hint, BuildHasherDefault::default()),
+            atoms: Vec::with_capacity(atom_hint),
+            born: Vec::with_capacity(atom_hint),
+            ids: Map::with_capacity_and_hasher(atom_hint, BuildHasherDefault::default()),
             overflow: false,
         }
     }
@@ -406,6 +419,18 @@ pub enum LaneExit {
     Indirect,
 }
 
+/// Memoized answers of the emitter's repeated lane-block graph walks
+/// (`lane_regions` / `all_lane_blocks` in `emit/lower.rs`). The outer `Option`
+/// distinguishes "not computed yet" from a computed `None` (an indirect exit
+/// makes the lane-region analysis undefined). The cache lives inside the
+/// [`Structured`] it describes, so it is rebuilt per structured program and
+/// never shared across shaders; reuse only returns the same pure answer.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct LaneBlockCache {
+    pub regions: Option<Option<Vec<(usize, Vec<bool>)>>>,
+    pub all_lane: Option<Option<Vec<bool>>>,
+}
+
 /// A [`Program`] as one lane runs it: same blocks, per-lane branches.
 #[derive(Debug, Clone)]
 pub struct Structured {
@@ -421,18 +446,18 @@ pub struct Structured {
     /// edges; a loop header forgets what its loop redefines).
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
-    pub masks: HashMap<Value, Bool>,
+    pub masks: HashMap<Value, Bool, BuildHasherDefault<Fx>>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
-    pub highs: HashMap<Value, Value>,
+    pub highs: HashMap<Value, Value, BuildHasherDefault<Fx>>,
     /// Wave64 pairs read as masks: the high dword's value by the low
     /// dword's, as their uses read the pair (none where two uses pair one
     /// low dword with different high ones). The two dwords may be written
     /// by different instructions (`s_mov_b32` each), so the write of the low
     /// one need not name the high one (`Lower::pair_high`). After
     /// halfwave50/VIctory-macOS-halfwave50 a3948c3 (GPL-3.0).
-    pub other_highs: HashMap<Value, Value>,
+    pub other_highs: HashMap<Value, Value, BuildHasherDefault<Fx>>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
     /// they are written: every such lane reaches the writing block, so a
     /// ballot there gives the mask as data. No split low dword, as in
@@ -440,7 +465,7 @@ pub struct Structured {
     pub active: HashSet<Value>,
     /// Incoming lane boolean per predecessor edge (in block predecessor order)
     /// for each [`Atom::Phi`] id.
-    pub phi_masks: HashMap<Value, Vec<Bool>>,
+    pub phi_masks: HashMap<Value, Vec<Bool>, BuildHasherDefault<Fx>>,
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
@@ -449,7 +474,11 @@ pub struct Structured {
     pub wave_any: Vec<Option<bool>>,
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
-    pub scc_some: HashMap<Value, Bool>,
+    pub scc_some: HashMap<Value, Bool, BuildHasherDefault<Fx>>,
+    /// T1.1: per-program memoization of the lane-block analysis the emitter asks repeatedly
+    /// (`lane_regions` / `all_lane_blocks`). Pure functions of this structure; cached answers
+    /// are identical to a fresh walk, so lowering output is byte-for-byte unchanged.
+    pub(crate) lane_cache: RefCell<LaneBlockCache>,
 }
 
 impl Structured {
@@ -515,6 +544,11 @@ struct Lanes<'a> {
     /// back edges), carried across resets so their joins stay in `masks`.
     derived_phis: HashSet<Value>,
     b: Bools,
+    /// Capacity hints for `b`, derived from the program size; reused on
+    /// every [`Lanes::reset`] so a re-run pass does not regrow the tables.
+    bools_node_cap: usize,
+    bools_memo_cap: usize,
+    bools_atom_cap: usize,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
     /// Other values read as masks: constants, uniform selects, opaque ones.
@@ -601,6 +635,10 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+        let inst_count: usize = blocks.iter().map(|b| b.insts.len()).sum();
+        let bools_node_cap = (inst_count * 2).clamp(32, 1 << 18);
+        let bools_memo_cap = (inst_count * 4).clamp(64, 1 << 19);
+        let bools_atom_cap = inst_count.clamp(32, 4096);
         Ok(Lanes {
             p,
             order,
@@ -610,7 +648,10 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::new(),
             derived_phis: HashSet::new(),
-            b: Bools::new(),
+            b: Bools::with_capacity(bools_node_cap, bools_memo_cap, bools_atom_cap),
+            bools_node_cap,
+            bools_memo_cap,
+            bools_atom_cap,
             masks: Map::default(),
             other: Map::default(),
             seen: Vec::new(),
@@ -628,7 +669,11 @@ impl<'a> Lanes<'a> {
     }
 
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b = Bools::with_capacity(
+            self.bools_node_cap,
+            self.bools_memo_cap,
+            self.bools_atom_cap,
+        );
         self.masks.clear();
         self.other.clear();
         self.seen.clear();
@@ -778,7 +823,8 @@ impl<'a> Lanes<'a> {
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
-        let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        let mut phi_masks =
+            Map::with_capacity_and_hasher(phi_joins.len(), BuildHasherDefault::default());
         for pj in phi_joins {
             let incoming: Vec<Bool> = pj
                 .args
@@ -875,6 +921,7 @@ impl<'a> Lanes<'a> {
             exits,
             guards,
             reach: cond.to_vec(),
+            lane_cache: RefCell::default(),
         })
     }
 

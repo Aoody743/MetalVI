@@ -51,7 +51,15 @@ impl Lower<'_> {
             }
             return any;
         }
-        let def = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.writes.iter().any(|w| w.1 == v));
+        // `def_block` already records the block each value is written in (the
+        // phi case above returns first), so look the defining instruction up
+        // there instead of scanning every block and instruction.
+        let def = self.def_block.get(&v).copied().and_then(|b| {
+            p.blocks[b]
+                .insts
+                .iter()
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        });
         let Some(inst) = def else {
             return p.inputs.iter().any(|i| i.1 == v);
         };

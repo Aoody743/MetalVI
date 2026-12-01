@@ -312,6 +312,11 @@ struct Lower<'a> {
     balloting: HashSet<Value>,
     /// Block writing each value.
     def_block: HashMap<Value, usize>,
+    /// Instructions reading each value, in program order: the reader index
+    /// behind [`Self::computed_with`], built once in [`Self::new`] so a
+    /// descriptor's dependency scan visits only the instructions that name
+    /// the value instead of every instruction in the program.
+    readers: HashMap<Value, Vec<(usize, usize)>>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -425,6 +430,17 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+    // T1.1: memoized per structured program; `Lower::new` asks this several times and
+    // `half_sum` asks again, each previously rebuilding the post-dominator walk.
+    if let Some(cached) = st.lane_cache.borrow().all_lane.clone() {
+        return cached;
+    }
+    let computed = compute_all_lane_blocks(st);
+    st.lane_cache.borrow_mut().all_lane = Some(computed.clone());
+    computed
+}
+
+fn compute_all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions(st)? {
@@ -439,6 +455,17 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
+    // T1.1: one post-dominator fixed-point pass plus per-branch reachability per
+    // structured program, reused by `all_lane_blocks` and `branches_around`.
+    if let Some(cached) = st.lane_cache.borrow().regions.clone() {
+        return cached;
+    }
+    let computed = compute_lane_regions(st);
+    st.lane_cache.borrow_mut().regions = Some(computed.clone());
+    computed
+}
+
+fn compute_lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -1990,6 +2017,23 @@ impl<'a> Lower<'a> {
                         .chain(block.phis.iter().map(move |phi| (phi.value, b)))
                 })
                 .collect(),
+            readers: {
+                let mut readers: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+                for (b, block) in p.blocks.iter().enumerate() {
+                    for (i, inst) in block.insts.iter().enumerate() {
+                        // One entry per instruction even if it reads the same
+                        // value through several operands (the scan is an `any`
+                        // over instructions, not over read operands).
+                        let mut seen = HashSet::new();
+                        for &(_, v) in &inst.reads {
+                            if seen.insert(v) {
+                                readers.entry(v).or_default().push((b, i));
+                            }
+                        }
+                    }
+                }
+                readers
+            },
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: HashSet::new(),
@@ -3333,11 +3377,15 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
-            }
-            let name = i.name();
+        // Only instructions that read `v` can match; the index preserves the
+        // original block/instruction order, so the first-true `any` result is
+        // identical to the full-program scan.
+        let Some(reads) = self.readers.get(&v) else {
+            return false;
+        };
+        reads.iter().any(|&(b, i)| {
+            let inst = &self.x.p.blocks[b].insts[i];
+            let name = inst.name();
             let moves = matches!(
                 name,
                 "s_mov_b32"
@@ -3348,9 +3396,9 @@ impl<'a> Lower<'a> {
                     | "v_writelane_b32"
                     | "v_cndmask_b32"
             );
-            match &i.fields {
+            match &inst.fields {
                 Fields::Sop { .. } | Fields::Valu(_) if moves => {
-                    depth > 0 && i.writes.iter().any(|w| self.computed_with(w.1, depth - 1))
+                    depth > 0 && inst.writes.iter().any(|w| self.computed_with(w.1, depth - 1))
                 }
                 Fields::Sop { .. } | Fields::Valu(_) => {
                     !(name.starts_with("v_cmp") || name.starts_with("s_cmp"))
