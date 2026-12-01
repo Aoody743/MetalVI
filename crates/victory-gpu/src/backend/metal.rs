@@ -1814,10 +1814,13 @@ impl MetalBackend {
                     let mut batches: Vec<Vec<victory_metal::indirect::IndirectBatch>> = Vec::new();
                     {
                         let mut j = i;
+                        // The pass ends where the encoding below ends it.
+                        let mut run = pass_merge::PassState::default();
                         while let Some(MetalOp::Draw(d)) = ops.get(j).map(|o| &**o) {
-                            if j == planned_end || !d.targets.same(&t) {
+                            if j == planned_end || !d.targets.same(&t) || run.stop(d).is_some() {
                                 break;
                             }
+                            run.add(d);
                             let mut batch = Vec::new();
                             if let DrawKind::Indirect { records, records_offset, stride, max, count, index, .. } = &d.kind {
                                 let Some(tr) = TRANSLATOR.get_or_init(|| victory_metal::indirect::IndirectTranslator::new(&self.device).ok())
@@ -1941,10 +1944,19 @@ impl MetalBackend {
                     // at (`depthWriteEnabled but ... nil depthAttachment`,
                     // op #2366 of framepkg-f000941-32). Depth off instead.
                     let no_depth = t.depth.is_none().then(|| self.depth_stencil(&no_depth_desc())).flatten();
+                    // Every pass, merged run or not, ends before a draw after
+                    // a barrier and before one that may sample the depth or
+                    // stencil the pass wrote (`pass_merge::PassState`).
+                    let mut run = pass_merge::PassState::default();
                     while let Some(MetalOp::Draw(d)) = ops.get(i).map(|o| &**o) {
                         if i == planned_end || !d.targets.same(&t) {
                             break;
                         }
+                        if let Some(stop) = run.stop(d) {
+                            pass_merge::note_split(stop);
+                            break;
+                        }
+                        run.add(d);
                         let g = &d.pso;
                         depth_written |= g.depth_write;
                         steps.push(Render::Pipeline { pipeline: &g.pso });

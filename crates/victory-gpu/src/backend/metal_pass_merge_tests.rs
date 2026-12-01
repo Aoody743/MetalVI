@@ -375,3 +375,116 @@ fn clears_fold_into_the_load_action() {
     assert_eq!(on, off);
     assert_eq!((on_buffers, on_passes), (1, 1));
 }
+
+/// Direct draws in one command buffer (no merge past the estimate cut): a
+/// draw writes depth 0.5 into the depth texture (an R32Float texture drawn
+/// through its depth companion), then a draw that does not write depth
+/// samples that texture and writes what it read. The second draw must read
+/// 0.5: its pass must be another than the writer's, after the companion
+/// store. Before `PassState` was `run_batch`'s rule for every pass, both
+/// draws shared one pass and the reader saw what the texture held before
+/// (0). A draw after a barrier also opens a pass.
+#[test]
+#[ignore = "requires Metal"]
+fn a_draw_sampling_depth_its_pass_wrote_gets_a_pass_of_its_own() {
+    let _pool = victory_metal::Pool::new();
+    let f = Fixture::new();
+    let td = f.targets(true);
+    let lib = f
+        .backend
+        .device
+        .library_msl(
+            "#include <metal_stdlib>\nusing namespace metal;\n\
+             struct Top { texture2d<float> t; };\n\
+             vertex float4 vs(uint id [[vertex_id]]) { return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0.5, 1); }\n\
+             fragment float4 fs_read(float4 p [[position]], constant Top& top [[buffer(2)]]) { return float4(top.t.read(uint2(p.xy)).r); }\n",
+        )
+        .unwrap();
+    let mut desc = RenderPipelineDesc { sample_count: 1, depth_format: P::WMTPixelFormatDepth32Float.0, ..Default::default() };
+    desc.colors[0] = ColorDesc { pixel_format: P::WMTPixelFormatR32Float.0, write_mask: 0xf, ..Default::default() };
+    let pso = f.backend.device.render_pipeline_desc((&lib, "vs"), Some((&lib, "fs_read")), &desc).unwrap();
+    let dss = f.backend.device.depth_stencil_state(&DepthStencilDesc { depth_write: false, depth_compare: 7, ..Default::default() }).unwrap();
+    let reader = Arc::new(MetalGraphics {
+        cost_ns: 1.into(),
+        name: "depth sampler".into(),
+        pso,
+        dss,
+        depth_write: false,
+        stencil_write: false,
+        raster: [0; 4],
+        bias: [0.0; 3],
+        stages: Vec::new(),
+        vertex_slots: 0,
+        mesh: false,
+        mesh_threads: [0; 3],
+        geometry: None,
+        colors: f.add.colors,
+        depth: P::WMTPixelFormatDepth32Float.0,
+        stencil: 0,
+        samples: 1,
+    });
+    let depth = f.backend.texture_for(1 as crate::object::This).unwrap();
+    f.backend.chunks().residency().add(&[depth.texture.handle()]);
+    f.backend.chunks().residency().commit();
+    let direct = |pso: &Arc<MetalGraphics>, stages: Vec<crate::backend::metal_draw::StageBind>, after_barrier: bool| {
+        Arc::new(MetalOp::Draw(MetalDraw {
+            trace_inputs: Vec::new(),
+            pso: pso.clone(),
+            targets: td.clone(),
+            stages,
+            vertex: None,
+            viewport: sys::WMTViewport { originX: 0.0, originY: 0.0, width: 4.0, height: 4.0, znear: 0.0, zfar: 1.0 },
+            scissor: sys::WMTScissorRect { x: 0, y: 0, width: 4, height: 4 },
+            blend: [0.0; 4],
+            stencil_ref: 0,
+            primitive: 3,
+            kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+            after_barrier,
+        }))
+    };
+    let read_stage = || {
+        vec![crate::backend::metal_draw::StageBind {
+            bind: crate::backend::metal_draw::STAGE_FRAGMENT,
+            top: depth.texture.gpu_resource_id().to_le_bytes().to_vec(),
+            tables: Vec::new(),
+            heap: None,
+            sampler_heap: None,
+        }]
+    };
+    let ops = vec![direct(&f.add_dw, Vec::new(), false), direct(&reader, read_stage(), false)];
+    assert_eq!(group_capped(&ops, 64), Group { len: 0, clears: 0, stop: Stop::Other }, "the planner keeps them apart");
+    assert_eq!(f.read(&depth), vec![0.0; 16], "the depth texture starts at 0");
+    let splits = SPLITS[1].load(Ordering::Relaxed);
+    let (got, buffers, passes) = f.run(&ops, false);
+    println!("depth written, then sampled: {got:?}; {buffers} command buffers, {passes} passes");
+    assert_eq!(f.read(&depth), vec![0.5; 16], "the written depth was stored back");
+    assert_eq!(got, vec![0.5; 16], "the sampling draw read the depth its predecessor wrote");
+    assert_eq!((buffers, passes), (1, 2), "one command buffer, a pass each");
+    assert_eq!(SPLITS[1].load(Ordering::Relaxed) - splits, 1);
+
+    // A draw after a title barrier opens a pass too (here nothing it reads
+    // changes; it shows the split).
+    let t = f.targets(false);
+    let plain = |after_barrier| {
+        Arc::new(MetalOp::Draw(MetalDraw {
+            trace_inputs: Vec::new(),
+            pso: f.add.clone(),
+            targets: t.clone(),
+            stages: Vec::new(),
+            vertex: None,
+            viewport: sys::WMTViewport { originX: 0.0, originY: 0.0, width: 4.0, height: 4.0, znear: 0.0, zfar: 1.0 },
+            scissor: sys::WMTScissorRect { x: 0, y: 0, width: 4, height: 4 },
+            blend: [0.0; 4],
+            stencil_ref: 0,
+            primitive: 3,
+            kind: DrawKind::Vertices { count: 3, instances: 1, first: 0, first_instance: 0 },
+            after_barrier,
+        }))
+    };
+    let zero = Fixture::clear(&f.color_at, Some(0.0), None, vec![victory_metal::clear_resolve::ClearRect { left: 0, top: 0, right: 4, bottom: 4 }]);
+    let barriers = SPLITS[0].load(Ordering::Relaxed);
+    let (got, _, passes) = f.run(&[zero.clone(), plain(false), plain(false), plain(true), plain(false)], false);
+    assert_eq!(got, vec![1.0; 16]);
+    assert_eq!(passes, 3, "the clear, two draws, then the draw after the barrier and the next");
+    assert_eq!(SPLITS[0].load(Ordering::Relaxed) - barriers, 1);
+}
