@@ -122,18 +122,20 @@ fn dead_zone(x: f32, y: f32, zone: f32) -> (f32, f32) {
 impl Slow {
     /// The switches from the environment, one log line for each one on.
     pub(super) fn from_env() -> Slow {
-        let on = |switch: victory_core::switches::Switch| {
-            switch.var().is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"))
+        // T2.1 adapt: victory-core has no `switches` registry yet; read the
+        // same documented environment variables directly.
+        let on = |name: &str| {
+            std::env::var(name).is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"))
         };
         let mut slow = Slow::default();
-        if on(victory_core::switches::INPUT_LATCH) {
+        if on("BAREMETAL_INPUT_LATCH") {
             tracing::info!(
                 hold_ms = LATCH_HOLD / 1000,
                 "input latch: presses and releases between two readings show in the next (BAREMETAL_INPUT_LATCH)"
             );
             slow.latch = Some(LATCH_HOLD);
         }
-        let zone = victory_core::switches::STICK_DEADZONE.var().ok();
+        let zone = std::env::var("BAREMETAL_STICK_DEADZONE").ok();
         match zone.as_deref().map(str::trim).filter(|z| !z.is_empty()) {
             None | Some("0") | Some("off") => {}
             Some(z) => match z.parse::<f32>() {
