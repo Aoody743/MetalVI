@@ -283,15 +283,17 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
         let name = inst.name();
         if inst.write(Reg::S(EXEC)).is_some() {
             // Constant lane sets (prefix sums); anything else ends what
-            // the simulation can follow.
-            let lo = name
-                .starts_with("s_mov_b")
-                .then(|| constant(inst))
-                .flatten();
-            let Some(k) = lo else {
+            // the simulation can follow. `s_mov` was the only form followed
+            // here; a wave64 prefix also selects rows with
+            // `s_bitreplicate_b64_b32 exec, 0xff00ff00` and the upper half
+            // with `s_bfm_b64 exec, 32, 32`.
+            let Some(k) = exec_lane_mask(inst) else {
                 return shapes(vec, uni, wave);
             };
-            exec = (if name == "s_mov_b64" {
+            exec = (if matches!(
+                name,
+                "s_mov_b64" | "s_bfm_b64" | "s_bitreplicate_b64_b32"
+            ) {
                 k
             } else {
                 (exec & !0xFFFF_FFFF) | (k & 0xFFFF_FFFF)
@@ -667,6 +669,48 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
     shapes(vec, uni, wave)
 }
 
+/// Constant lane set written to `EXEC`: `s_mov`, `s_bfm` of two constant
+/// counts (`((1 << S0) - 1) << S1`, five bits on b32 and six on b64), or
+/// `s_bitreplicate_b64_b32` of a constant (bit `i` copied to bits `2i` and
+/// `2i + 1`, SOP1 opcode 59). A non-constant source ends the section.
+fn exec_lane_mask(inst: &Inst) -> Option<u64> {
+    let name = inst.name();
+    if name.starts_with("s_mov_b") {
+        return constant(inst);
+    }
+    if name == "s_bitreplicate_b64_b32" {
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        let x = match *src.first()? {
+            Operand::Const(c @ 128..=208) => crate::resource::inline(c)?,
+            Operand::Literal(x) => x,
+            _ => return None,
+        };
+        return Some((0..32).filter(|i| x >> i & 1 != 0).fold(0, |m, i| m | 3 << (2 * i)));
+    }
+    let bits = match name {
+        "s_bfm_b32" => 31,
+        "s_bfm_b64" => 63,
+        _ => return None,
+    };
+    let Fields::Sop { src, .. } = &inst.fields else {
+        return None;
+    };
+    let count = |o: Option<&Operand>| match *o? {
+        Operand::Const(c @ 128..=208) => crate::resource::inline(c).map(|x| u64::from(x) & bits),
+        Operand::Literal(x) => Some(u64::from(x) & bits),
+        _ => None,
+    };
+    let (width, offset) = (count(src.first())?, count(src.get(1))?);
+    let mask = if bits == 31 {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    };
+    Some((((1u64 << width) - 1) << offset) & mask)
+}
+
 fn constant(inst: &Inst) -> Option<u64> {
     let Fields::Sop { src, .. } = &inst.fields else {
         return None;
@@ -986,6 +1030,49 @@ mod tests {
             Some(0x1234_5678)
         );
         assert_eq!(check(&[sop1(EXEC, b32, 0)], false), None);
+    }
+
+    const fn sop2(sdst: u8, op: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0x8000_0000 | (op as u32) << 23 | (sdst as u32) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
+    }
+
+    #[test]
+    fn constant_bfm_and_bitreplicate_exec_masks() {
+        let mask = |words: &[u32]| {
+            let p = build(words, true);
+            exec_lane_mask(&p.blocks[0].insts[0])
+        };
+        // s_bfm_b64 exec, 32, 32: the upper half. Inline 160 is 32.
+        assert_eq!(
+            mask(&[sop2(EXEC, 0x25, 160, 160)]),
+            Some(0xFFFF_FFFF_0000_0000)
+        );
+        // A count in an SGPR is not a constant.
+        assert_eq!(mask(&[sop2(EXEC, 0x25, 2, 160)]), None);
+        // s_bitreplicate_b64_b32 exec, 0xff00ff00: upper row of each half.
+        assert_eq!(
+            mask(&[sop1(EXEC, 0x3b, 255), 0xFF00_FF00]),
+            Some(0xFFFF_0000_FFFF_0000)
+        );
+        // Inline 128 + 5 is 5: bits 0 and 2, each doubled.
+        assert_eq!(mask(&[sop1(EXEC, 0x3b, 128 + 5)]), Some(0b11_0011));
+        assert_eq!(mask(&[sop1(EXEC, 0x3b, 2)]), None);
+    }
+
+    #[test]
+    fn bitreplicate_exec_does_not_end_the_section() {
+        // saveexec, select every lane, then a mov. The mov is only shaped if
+        // the bitreplicate write is followed instead of ending the section.
+        let words = [
+            sop1(4, 0x25, 193),
+            sop1(EXEC, 0x3b, 193),
+            vop1(1, 1, 129),
+            sop1(EXEC, 0x04, 4),
+        ];
+        let p = build(&words, true);
+        let sec = &sections(&p, 0)[&0];
+        let written = p.blocks[0].insts[2].write(Reg::V(1)).unwrap();
+        assert_eq!(sec.shapes.get(&written), Some(&Shape::K(1)));
     }
 
     #[test]
