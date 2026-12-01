@@ -448,6 +448,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Submit);
+    // T2.3b: on non-Windows the queue submission is the flush boundary for
+    // the empty recording sink; neutral commands are handed to the portable
+    // `backend::metal_map` translation entries inside `RecordingSink::flush`.
+    #[cfg(not(windows))]
+    {
+        let sink = crate::sink::command_sink();
+        sink.record(crate::sink::SinkCommand::Submit { lists: count });
+        let _ = sink.flush();
+    }
     // Metal ops run with their lists, after the same waits (held below, or
     // at once when nothing holds the submission). Without a host GPU they
     // run now.

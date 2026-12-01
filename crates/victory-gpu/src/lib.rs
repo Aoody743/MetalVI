@@ -49,6 +49,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 pub mod resource;
+pub(crate) mod sink;
 pub mod root;
 #[cfg(windows)]
 mod sampler;

@@ -707,6 +707,10 @@ fn new_list(
     });
     #[cfg(not(windows))]
     let _ = pipeline;
+    // T2.3b: on non-Windows the list records into the empty command sink
+    // instead of a D3D12 `HostList`; the queue submission flushes it.
+    #[cfg(not(windows))]
+    crate::sink::command_sink().record(crate::sink::SinkCommand::ListCreated { kind });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
@@ -737,6 +741,9 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    // T2.3b: list close ends the recording phase on the empty sink.
+    #[cfg(not(windows))]
+    crate::sink::command_sink().record(crate::sink::SinkCommand::ListClosed);
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
