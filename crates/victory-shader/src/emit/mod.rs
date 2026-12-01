@@ -715,6 +715,19 @@ fn emit_program(
     {
         vertex_output_interpolation(psv.data, &mut outputs)?;
     }
+    // Metal Shader Converter maps a colour target from red, whatever column
+    // the element starts at. An export of only blue and alpha (or alpha
+    // alone) otherwise lands in red and green, and an alpha-only write
+    // leaves a cleared target transparent. Start the element at red and
+    // widen it through the last exported channel. Stores already use the
+    // export's channel, so they stay on those channels; the gap is the
+    // never-written mask. (BareMetalVI #672, c319ded4.)
+    if pixel {
+        for e in outputs.iter_mut().filter(|e| e.kind == 16 && e.col != 0) {
+            e.cols = e.col.saturating_add(e.cols).min(4);
+            e.col = 0;
+        }
+    }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
     if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
@@ -1366,6 +1379,65 @@ mod tests {
         assert_eq!(center[4 + 1], 0, "center interpolation is per pixel");
         let sample = psv_of(1 << 0);
         assert_eq!(sample[4 + 1], 1, "PSInfo.SampleFrequency");
+    }
+
+    /// A colour target that starts at blue or alpha is rewritten to start at
+    /// red. Metal Shader Converter maps the element from red either way, so
+    /// the exported channels have to keep their columns inside an element
+    /// that covers the gap. The gap stays never-written.
+    #[test]
+    fn a_partial_colour_target_starts_at_red() {
+        let translate = |en: u32, col: u8, cols: u8| {
+            let words = [
+                0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+                0xF800_1800 | en,
+                0x0000_0000, // exp mrt0 of v0 on the enabled channels, done vm
+                0xBF81_0000,
+            ];
+            let native = super::NativeProgram {
+                stage: super::HwStage::Ps,
+                wave64: false,
+                vgprs: 1,
+                layout: vec![],
+                used: vec![],
+                io: crate::native::StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col,
+                cols,
+                usage: 0,
+                half: false,
+            };
+            let osg1 = super::container::signature(&[target], false);
+            let bytes = crate::dxbc::build(&[(super::FourCC::OSG1, &osg1)]);
+            let c = super::Container::parse(&bytes).unwrap();
+            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let out = super::emit(&c, &native, &p, &st, &io, &res).unwrap();
+            let host = super::Container::parse(&out.dxil).unwrap();
+            let part = host.part(super::FourCC::OSG1).unwrap().data;
+            (part[8 + 24], part[8 + 25])
+        };
+        // Blue and alpha (`en = 0xc`): element covers rgba, red and green unwritten.
+        assert_eq!(translate(0xC, 2, 2), (0xF, 0x3));
+        // Alpha alone (`en = 0x8`).
+        assert_eq!(translate(0x8, 3, 1), (0xF, 0x7));
+        // A target that already starts at red is left on its written channels.
+        assert_eq!(translate(0xF, 0, 4), (0xF, 0x0));
     }
 
     /// A pixel shader reading channel z of an input whose element starts at
