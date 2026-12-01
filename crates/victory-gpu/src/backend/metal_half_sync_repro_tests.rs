@@ -426,11 +426,11 @@ const EARLY_OUT_LOOP: &[u32] = &[
     0xE070_1000, 0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
 ];
 
-fn early_out_loop_case(live: &[u32]) -> Vec<(u32, u32, u64)> {
+fn early_out_case(code: &[u32], live: &[u32]) -> Vec<(u32, u32, u64)> {
     use victory_shader::emit::DIAG_LOOP_BUDGET;
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
-    let shader = victory_shader::emit::translate_native(&program_of(EARLY_OUT_LOOP, true)).expect("translate");
+    let shader = victory_shader::emit::translate_native(&program_of(code, true)).expect("translate");
     let backend = MetalBackend::new().unwrap();
     let mut bad = Vec::new();
     for &live in live {
@@ -445,6 +445,10 @@ fn early_out_loop_case(live: &[u32]) -> Vec<(u32, u32, u64)> {
         }
     }
     bad
+}
+
+fn early_out_loop_case(live: &[u32]) -> Vec<(u32, u32, u64)> {
+    early_out_case(EARLY_OUT_LOOP, live)
 }
 
 /// A console wave with no lane left must not run the loop at all (before
@@ -465,6 +469,103 @@ fn an_early_out_over_a_loop_with_some_lanes_left() {
     victory_metal::require_metal!();
     let bad = early_out_loop_case(&[10, 32, 40]);
     assert!(bad.is_empty(), "(live, threads cut, timeouts): {bad:?}");
+}
+
+/// PR #610's shape (lower/entry_exit.rs, closed): lanes that took an early
+/// exit leave a later loop at its first exit test. Here the cross-half lane
+/// read is before the loop, so the early-out goes wave-wide; the loop holds no
+/// meeting of the halves, and its `vccz` exit stays per lane. The lanes past
+/// the count, outside EXEC, then read their own (zero) bit of `vcc`.
+const EARLY_OUT_THEN_LOOP: &[u32] = &[
+    0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+    0x7E06_0285, // v_mov_b32 v3, 5
+    0x7DA8_0000, // v_cmpx_gt_u32 s0, v0
+    0xBF88_000A, // s_cbranch_execz END
+    0xD760_0015, 0x0001_4103, // v_readlane_b32 s21, v3, 32
+    0xBE94_0380, // s_mov_b32 s20, 0
+    0x8014_8114, // LOOP: s_add_u32 s20, s20, 1
+    0xD4C2_006A, 0x0000_2A14, // v_cmp_eq_u32 vcc, s20, s21
+    0xBF86_FFFC, // s_cbranch_vccz LOOP
+    0x7E02_0214, // v_mov_b32 v1, s20
+    0xE070_1000, 0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
+];
+
+/// PR #610's shape on our path: the lanes past the count must leave the loop
+/// with the wave (no thread cut by the loop budget). Known wrong at baseline:
+/// 108 / 64 / 48 of 128 threads cut with 10 / 32 / 40 lanes live.
+#[test]
+#[ignore = "known wrong: lanes outside EXEC decide a per-lane loop exit by their own bit (PR #610's shape)"]
+fn lanes_past_an_early_out_leave_a_later_loop_with_the_wave() {
+    victory_metal::require_metal!();
+    let bad = early_out_case(EARLY_OUT_THEN_LOOP, &[0, 10, 32, 40, 64]);
+    assert!(bad.is_empty(), "(live, threads cut, timeouts): {bad:?}");
+}
+
+/// A meeting reached only after the loop exits: the loop body holds no meeting
+/// (scalar count up), and the cross-half lane read sits on the path after it.
+/// The old lagging `loop_sites` count only saw meetings lowered before the
+/// header, so this exit stayed per lane; the forward `coupled` map reaches
+/// past the exit onto this path.
+const MEET_AFTER_LOOP: &[u32] = &[
+    0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+    0x7E06_0285, // v_mov_b32 v3, 5
+    0x7DA8_0000, // v_cmpx_gt_u32 s0, v0
+    0xBF88_000A, // s_cbranch_execz END
+    0xBE94_0380, // s_mov_b32 s20, 0
+    0x8014_8114, // LOOP: s_add_u32 s20, s20, 1
+    0xBF06_0014, // s_cmp_eq_u32 s20, s0
+    0xBF84_FFFC, // s_cbranch_scc0 LOOP
+    0xD760_0015, 0x0001_4103, // v_readlane_b32 s21, v3, 32
+    0x7E02_0285, // v_mov_b32 v1, v3
+    0xE070_1000, 0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
+];
+
+/// The early-out branch stands before a plain loop whose body meets nothing;
+/// the readlane after the exit still couples the halves, so the exit decision
+/// must be the wave's. Live lanes store 5, lanes past the count store 0, with
+/// no budget cut and no half-wave timeout.
+#[test]
+fn a_meeting_after_a_loop_still_takes_the_exit_with_the_wave() {
+    victory_metal::require_metal!();
+    let _pool = victory_metal::Pool::new();
+    victory_shader::emit::set_host_max_wave(32);
+    let shader = victory_shader::emit::translate_native(&program_of(MEET_AFTER_LOOP, true)).expect("translate");
+    let backend = MetalBackend::new().unwrap();
+    let mut bad = Vec::new();
+    for &live in &[0u32, 10, 32, 40, 64] {
+        let r = run(&backend, &shader, 64, 2, live);
+        let ok = r.out.iter().enumerate().all(|(t, &v)| v == if (t as u32) < live { 5 } else { 0 });
+        eprintln!("REPRO meeting-after-loop live {live:2}: {} (lanes 0/32/63 {}/{}/{}), timeouts {} at {:?}, GPU {:.3} ms",
+            if ok { "right" } else { "WRONG" }, r.out[0], r.out[32], r.out[63], r.timeouts, r.sites, r.ms);
+        if !ok || r.timeouts != 0 {
+            bad.push((live, r.out[0], r.timeouts));
+        }
+    }
+    assert!(bad.is_empty(), "(live, lane 0, timeouts): {bad:?}");
+}
+
+/// Entry already leaves one half empty: the `v_cmpx` + `s_cbranch_execz` at
+/// the very top exits before any meeting; the half with no live lane must
+/// shadow through EXEC=0 to the whole wave's end, not hang at the meeting.
+/// Same reduction body as [`BODY`], run at the boundary counts that empty one
+/// half (31: upper half empty; 32/33: one lane across).
+#[test]
+fn an_entry_exit_leaves_one_half_empty_before_the_meeting() {
+    victory_metal::require_metal!();
+    let _pool = victory_metal::Pool::new();
+    victory_shader::emit::set_host_max_wave(32);
+    let shader = victory_shader::emit::translate_native(&program()).expect("translate");
+    let backend = MetalBackend::new().unwrap();
+    for live in [10u32, 31, 32, 33, 40] {
+        let r = run(&backend, &shader, 64, 1, live);
+        let want = 64u32.saturating_sub(live);
+        for (t, &got) in r.out.iter().enumerate() {
+            let expect = if (t as u32) < live { want } else { 0 };
+            assert_eq!(got, expect, "live {live}, lane {t}: {:?}", r.out);
+        }
+        assert_eq!(r.timeouts, 0, "live {live}: half-wave sync timed out at {:?}", r.sites);
+        eprintln!("REPRO entry half-dead live={live:2}: correct, 0 timeouts, {:.3} ms", r.ms);
+    }
 }
 
 /// a1bf269d5b19f025's loop at 0xe0: each lane walks its own range (lane t
@@ -573,9 +674,10 @@ fn counting_loop_case(backend: &MetalBackend, shader: &victory_shader::emit::Hos
 /// the halves' LDS accesses by running them in one wave: the upper half reads 64 (no timeout).
 /// None of the F85 programs this concerns is taken that way (they hold cross-lane code); the
 /// branch's retired lane-loop regions (942f76f) gave this one LDS meetings and the right sum.
-/// Needs the idiom check to refuse LDS one half writes and the other reads without a barrier.
+/// The B-side local-waves refusal (`shared_lds_meeting`) keeps this program on
+/// the half-sync + widen path instead of splitting the halves into their own
+/// waves.
 #[test]
-#[ignore = "known wrong: local waves (idiom) take an LDS loop without meetings; see the comment"]
 fn a_loop_lanes_leave_on_their_own_keeps_the_halves_in_step() {
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);

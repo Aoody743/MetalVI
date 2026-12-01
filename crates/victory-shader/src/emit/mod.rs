@@ -519,6 +519,7 @@ pub fn emit(
             for (name, f) in &forms {
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
+                    && !lower::shared_lds_meeting(p, st)
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
@@ -527,7 +528,7 @@ pub fn emit(
                     }
                 }
             }
-            if idiom(p, st) == exact {
+            if idiom(p, st) == exact && !lower::shared_lds_meeting(p, st) {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
@@ -538,7 +539,9 @@ pub fn emit(
         if !exact_only {
             // Last: every mask and lane read per host wave.
             for (name, f) in &forms {
-                if let Some((p, st, io, res)) = f {
+                if let Some((p, st, io, res)) = f
+                    && !lower::shared_lds_meeting(p, st)
+                {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                     if done(&local) {
@@ -546,10 +549,12 @@ pub fn emit(
                     }
                 }
             }
-            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-            report("local waves (APPROXIMATE, any mask)", &local);
-            if done(&local) {
-                return local.map(|(shader, _)| shader);
+            if !lower::shared_lds_meeting(p, st) {
+                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                report("local waves (APPROXIMATE, any mask)", &local);
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
+                }
             }
         }
     }

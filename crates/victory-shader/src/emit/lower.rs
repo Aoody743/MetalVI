@@ -340,9 +340,15 @@ struct Lower<'a> {
     /// `half_sync` sites emitted so far (each its own counter in
     /// [`super::shader::SLOT_DIAG`]).
     sync_sites: u32,
-    /// [`Self::sync_sites`] when each loop header was lowered: a loop whose back edge
-    /// finds more has half-wave meetings inside.
-    loop_sites: HashMap<usize, u32>,
+    /// Per IR block: the block reaches a half-wave meeting — the block itself
+    /// hosts one, its loop body does, or the path after its exit does
+    /// ([`coupled_map`]). The forward CFG closure replaces the old lagging
+    /// `loop_sites` count, which only saw meetings lowered before the header.
+    coupled: Vec<bool>,
+    /// Branch blocks that lead to `End` beside a coupled successor and were not
+    /// taken wave-wide yet (invariant 3): the translation refuses until the
+    /// widen fixed point takes that branch by the whole wave.
+    end_coupled: HashSet<usize>,
     /// [`Counted::Keep`] ([`tail_lanes`]), and [`Self::inside`] once made.
     keep_tail: bool,
     inside: Option<V>,
@@ -984,6 +990,117 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
         }
     }
     Some(meet)
+}
+
+/// Successors of block `b` in the structured CFG (the loop back edge and the
+/// path after an exit are both included).
+fn cfg_succ(st: &Structured, b: usize) -> Vec<usize> {
+    match st.exits[b] {
+        LaneExit::Jump(t) => vec![t],
+        LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+        LaneExit::End | LaneExit::Indirect => vec![],
+    }
+}
+
+/// Whether the instruction itself joins the two console halves: a cross-half
+/// lane read/write, a shared-LDS access, a wave-wide DPP op, or the group
+/// barrier. `reads_mask_as_data` covers a lane mask carried as data.
+fn hosts_meeting(st: &Structured, i: &Inst, shared_lds: bool) -> bool {
+    let name = i.name();
+    name.starts_with("v_mbcnt")
+        || matches!(name, "v_readlane_b32" | "v_writelane_b32")
+        || name.starts_with("ds_permute")
+        || name.starts_with("ds_bpermute")
+        || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+        || name == "s_barrier"
+        || reads_mask_as_data(st, i)
+        || (shared_lds
+            && matches!(i.fields, Fields::Ds { .. })
+            && !name.starts_with("ds_swizzle")
+            && !name.contains("permute"))
+}
+
+/// Read-only CFG closure: `coupled[b]` is true when block `b` itself hosts a
+/// meeting, its loop body does, or the path after its exit does. It runs to a
+/// fixpoint over the structured exits; this forward analysis replaces the old
+/// lagging `loop_sites` count, which only saw meetings lowered before the loop
+/// header (a meeting after the exit was missed).
+fn coupled_map(p: &Program, st: &Structured, shared_lds: bool) -> Vec<bool> {
+    let n = st.exits.len();
+    let constant = lane_constant_masks(st);
+    let mut coupled = vec![false; n];
+    for (b, block) in p.blocks.iter().enumerate().take(n) {
+        let meeting = block.insts.iter().any(|i| hosts_meeting(st, i, shared_lds))
+            || st.wide.contains(&b)
+            || constant;
+        coupled[b] = meeting;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if coupled[b] {
+                continue;
+            }
+            if cfg_succ(st, b).into_iter().any(|t| coupled[t]) {
+                coupled[b] = true;
+                changed = true;
+            }
+        }
+    }
+    coupled
+}
+
+/// Whether the program shares an LDS dword across the halves without a
+/// barrier pairing: a write (store, add, atomic) reaches a read on a path
+/// with no `s_barrier` in between. Such a program must not take the
+/// local-waves form; it runs the half-sync + widen path instead.
+pub(super) fn shared_lds_meeting(p: &Program, st: &Structured) -> bool {
+    let n = st.exits.len();
+    let mut barrier = vec![false; n];
+    let mut write = vec![false; n];
+    let mut read = vec![false; n];
+    for (b, block) in p.blocks.iter().enumerate().take(n) {
+        for i in &block.insts {
+            let name = i.name();
+            if name == "s_barrier" {
+                barrier[b] = true;
+                continue;
+            }
+            if !matches!(i.fields, Fields::Ds { .. })
+                || name.starts_with("ds_swizzle")
+                || name.contains("permute")
+            {
+                continue;
+            }
+            if name.starts_with("ds_read") {
+                read[b] = true;
+            } else {
+                write[b] = true;
+            }
+        }
+    }
+    if !write.iter().any(|&w| w) || !read.iter().any(|&r| r) {
+        return false;
+    }
+    for w in 0..n {
+        if !write[w] || barrier[w] {
+            continue;
+        }
+        let mut seen = vec![false; n];
+        let mut stack = cfg_succ(st, w);
+        while let Some(b) = stack.pop() {
+            if seen[b] || barrier[b] {
+                continue;
+            }
+            seen[b] = true;
+            if read[b] {
+                return true;
+            }
+            stack.extend(cfg_succ(st, b));
+        }
+    }
+    false
 }
 
 /// Masks held as numbers or constant lane sets in guards or lane branches: the lane tests its
@@ -1698,6 +1815,28 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // Forward CFG meeting map (read-only); the coupled branch rule and
+        // invariant 3 both read it.
+        let coupled = coupled_map(p, x.st, split_lds);
+        let end_coupled: HashSet<usize> = x
+            .st
+            .exits
+            .iter()
+            .enumerate()
+            .filter_map(|(b, e)| match *e {
+                LaneExit::Branch { taken, not_taken, .. } => {
+                    let other = match () {
+                        _ if matches!(x.st.exits[taken], LaneExit::End) => Some(not_taken),
+                        _ if matches!(x.st.exits[not_taken], LaneExit::End) => Some(taken),
+                        _ => None,
+                    };
+                    other
+                        .filter(|&o| coupled[o] && !x.st.wide.contains(&b))
+                        .map(|_| b)
+                }
+                _ => None,
+            })
+            .collect();
         Lower {
             s,
             x,
@@ -1812,7 +1951,8 @@ impl<'a> Lower<'a> {
             abort: None,
             spent: None,
             sync_sites: 0,
-            loop_sites: HashMap::new(),
+            coupled,
+            end_coupled,
             keep_tail: false,
             inside: None,
             budget: None,
@@ -2485,9 +2625,6 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
-            if self.counters.contains_key(&b) {
-                self.loop_sites.insert(b, self.sync_sites);
-            }
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -2513,7 +2650,7 @@ impl<'a> Lower<'a> {
                 self.vals.insert(phi.value, val);
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
-                self.lds_meeting();
+                self.lds_meeting()?;
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
@@ -2529,7 +2666,7 @@ impl<'a> Lower<'a> {
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
-                self.lds_meeting();
+                self.lds_meeting()?;
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
@@ -4310,6 +4447,21 @@ impl<'a> Lower<'a> {
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
+    /// Half-wave meeting at host block `at` (IR block `ir`): both halves must
+    /// arrive. Where some lane block does not run, ask the widen fixed point to
+    /// take the branch around it by the whole wave and retry; do not emit the
+    /// meeting half-watched.
+    fn meeting(&mut self, at: usize, ir: usize) -> Result<usize, Stop> {
+        if !self.all_lanes(ir) {
+            need(ir);
+            return Err(unsupported(
+                self.x.p.blocks.get(ir).map_or(0, |b| b.offset),
+                "a half-wave meeting where not every lane runs",
+            ));
+        }
+        Ok(self.half_sync_at(at))
+    }
+
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's, continuation block). A group with no upper half gets 0 for it.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V, usize) {
@@ -5470,7 +5622,7 @@ impl<'a> Lower<'a> {
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
-            let _ = self.half_sync_at(self.cur);
+            self.meeting(self.cur, b)?;
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
@@ -5530,8 +5682,9 @@ impl<'a> Lower<'a> {
     }
 
     /// The two host waves of a console wave meet: LDS writes before are seen by reads after.
-    fn lds_meeting(&mut self) {
-        let _ = self.half_sync_at(self.cur);
+    fn lds_meeting(&mut self) -> Result<(), Stop> {
+        self.meeting(self.cur, self.cur_ir)?;
+        Ok(())
     }
 
     /// Whether `v` is a register no program reads as a number: a descriptor dword without
@@ -11463,31 +11616,39 @@ impl<'a> Lower<'a> {
             } => {
                 // A loop's back edge on a lane mask (`s_cbranch_scc1` on "some lane left",
                 // `vccz`, ...) is the wave's decision on the console. Two host waves that
-                // meet inside the loop must take it together, or each half leaves after its
-                // own lanes and the other waits at every meeting until the poll limit
+                // meet inside the loop, or at any block after the exit, must take the
+                // branch together: the branch's own half may leave while the other half
+                // still walks to that meeting, and the meeting hangs until the poll limit
                 // (a1bf269d5b19f025: timeouts at its loop headers 0xe0, 0x2a0, 0x350, 0x4d0).
+                // The coupled forward map reaches into the loop body and onto the path after
+                // the exit; it replaces the old lagging `loop_sites` count, which only saw
+                // meetings lowered before the loop header.
                 if !self.x.st.wide.contains(&b)
                     && self.x.st.wave_any.get(b).copied().flatten().is_some()
                     && self.half_sync_slot.is_some()
                     && !self.local
                     && std::env::var_os("VICTORY_WAVE_LOOP_EXITS").is_none_or(|v| v != "0")
+                    && (self.coupled[taken] || self.coupled[not_taken])
                 {
-                    // (straight to the header, or through a latch that only jumps there)
-                    let to_header = |l: &Self, t: usize| {
-                        let h = match l.x.st.exits[t] {
-                            LaneExit::Jump(h) if !l.counters.contains_key(&t) => h,
-                            _ => t,
-                        };
-                        (l.counters.contains_key(&h) && l.rpo[h] <= l.rpo[b]).then_some(h)
-                    };
-                    let header = to_header(self, taken).or_else(|| to_header(self, not_taken));
-                    if let Some(h) = header
-                        && self.sync_sites > self.loop_sites.get(&h).copied().unwrap_or(u32::MAX)
-                    {
-                        WIDEN.with_borrow_mut(|w| if !w.contains(&b) { w.push(b) });
-                        need(b);
-                        return Err(unsupported(offset, "a loop exit each half-wave takes alone where not every lane runs"));
-                    }
+                    WIDEN.with_borrow_mut(|w| if !w.contains(&b) { w.push(b) });
+                    need(b);
+                    return Err(unsupported(offset, "a branch to a half-wave meeting where not every lane runs"));
+                }
+                // Invariant 3: a branch that leads to `End` beside a coupled successor
+                // must be wave-wide; otherwise refuse until the widen pass widens it.
+                // Same scope as the loop-exit gate: half-wave path, not local waves,
+                // old-control switch off.
+                if self.end_coupled.contains(&b)
+                    && self.half_sync_slot.is_some()
+                    && !self.local
+                    && std::env::var_os("VICTORY_WAVE_LOOP_EXITS").is_none_or(|v| v != "0")
+                {
+                    WIDEN.with_borrow_mut(|w| if !w.contains(&b) { w.push(b) });
+                    need(b);
+                    return Err(unsupported(
+                        offset,
+                        "a branch to the end next to a half-wave meeting where not every lane runs",
+                    ));
                 }
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
@@ -11545,6 +11706,19 @@ impl<'a> Lower<'a> {
                 Term::CondBr(cond, t, f)
             }
             LaneExit::End => {
+                // Invariant 3: this endpgm is reached only when the union of
+                // the two halves is empty. A branch that leads here beside a
+                // coupled successor must be taken wave-wide; the `end_coupled`
+                // refusal in the Branch arm above stops the translation until
+                // the widen fixed point takes that branch by the whole wave.
+                debug_assert!(
+                    self.end_coupled.is_empty()
+                        || self
+                            .end_coupled
+                            .iter()
+                            .all(|&d| self.x.st.wide.contains(&d)),
+                    "a branch to End beside a coupled successor stayed per-lane"
+                );
                 if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
                     // A lane leaving without its final export was killed.
                     let t = self.s.m.bool(true);
