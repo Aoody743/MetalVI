@@ -1074,6 +1074,9 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// Architecture-neutral pipeline description (T2.3a); compiles on every
+/// target, unlike the Windows-only D3D12 host module below.
+pub(crate) mod desc;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
