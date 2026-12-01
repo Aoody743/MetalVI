@@ -38,8 +38,16 @@ struct Queue {
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
     held: std::sync::Mutex<Vec<Held>>,
+    #[cfg(target_os = "macos")]
+    native: NativeQueue,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+
+#[cfg(target_os = "macos")]
+#[path = "queue_native.rs"]
+mod native;
+#[cfg(target_os = "macos")]
+use native::NativeQueue;
 
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
@@ -376,6 +384,8 @@ pub(crate) extern "system" fn create(
         desc,
         #[cfg(windows)]
         held: Default::default(),
+        #[cfg(target_os = "macos")]
+        native: NativeQueue::new(),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -607,6 +617,12 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         crate::backend::metal_exec::signal(this as usize, queue(this).kind, fence, value);
         return S_OK;
     }
+    #[cfg(target_os = "macos")]
+    if !this.is_null() {
+        // SAFETY: the caller keeps its fence live while handing it to the queue.
+        queue(this).native.signal(unsafe { crate::fence::FenceRef::new(fence) }, value);
+        return S_OK;
+    }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
     if hold(this, || {
@@ -646,6 +662,12 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     #[cfg(windows)]
     if !this.is_null() && crate::backend::metal_exec::on() {
         crate::backend::metal_exec::wait(this as usize, queue(this).kind, fence, value);
+        return S_OK;
+    }
+    #[cfg(target_os = "macos")]
+    if !this.is_null() {
+        // SAFETY: the caller keeps its fence live while handing it to the queue.
+        queue(this).native.wait(unsafe { crate::fence::FenceRef::new(fence) }, value);
         return S_OK;
     }
     #[cfg(windows)]
@@ -695,6 +717,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _ = (this, value);
     S_OK
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use native::release_held;
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
     if out.is_null() {
@@ -1199,6 +1224,41 @@ static NEWER_FUNCTIONS: Table<36> = Table::new(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_queue_signals_wait_for_dependencies_across_queues() {
+        use crate::fence;
+
+        let new_queue = || {
+            let mut out = std::ptr::null();
+            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+            assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut out), S_OK);
+            out
+        };
+        let new_fence = || {
+            let mut out = std::ptr::null();
+            assert_eq!(fence::create(std::ptr::null(), 0, 0, &fence::FENCE_IIDS[0], &mut out), S_OK);
+            out
+        };
+        let (first, second) = (new_queue(), new_queue());
+        let (input, intermediate, output) = (new_fence(), new_fence(), new_fence());
+        assert_eq!(wait(first, input, 7), S_OK);
+        assert_eq!(signal(first, intermediate, 3), S_OK);
+        assert_eq!(wait(second, intermediate, 3), S_OK);
+        assert_eq!(signal(second, output, 5), S_OK);
+        assert_eq!(fence::completed(output), 0);
+        assert_eq!(fence::signal(input, 6), S_OK);
+        assert_eq!(fence::completed(intermediate), 0);
+        assert_eq!(fence::signal(input, 7), S_OK);
+        assert_eq!(fence::completed(intermediate), 3);
+        assert_eq!(fence::completed(output), 5);
+        assert_eq!(release(first), 0);
+        assert_eq!(release(second), 0);
+        for fence in [input, intermediate, output] {
+            assert_eq!(slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+        }
+    }
 
     /// PresentX planes come 0x48 bytes apart: the second plane's resource (the
     /// Series S UI over its black scene plane) is found, planes without a

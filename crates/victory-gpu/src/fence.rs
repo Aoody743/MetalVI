@@ -270,7 +270,7 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     #[cfg(windows)]
     crate::backend::metal_exec::cpu_signal(this, value);
     // A queue may have waited for it: what it held runs now.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::queue::release_held();
     S_OK
 }
