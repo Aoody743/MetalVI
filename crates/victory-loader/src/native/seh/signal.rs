@@ -135,7 +135,17 @@ fn slot(reg: usize) -> usize {
 /// flushes buffers of many megabytes this way, one signal per line without this.
 fn cache_hint_loop(code: &[u8]) -> Option<(usize, usize, bool, usize)> {
     let hint = cache_hint_len(code)?;
-    let rex_b = usize::from(hint == 5 && code[1] & 1 != 0);
+    // T2.1 backfill from BareMetalVI rosetta_loops.rs cache_hint_loop: the leading hint is a
+    // 4- or 5-byte instruction, and a 5-byte register-indirect hint must carry a REX byte at
+    // code[1] (a 5-byte no-REX SIB/disp form has code[1] == 0x0F and must be rejected).
+    if hint != 4 && hint != 5 {
+        return None;
+    }
+    let has_rex = code[1] & 0xF0 == 0x40;
+    if hint == 5 && !has_rex {
+        return None;
+    }
+    let rex_b = usize::from(has_rex && code[1] & 1 != 0);
     let modrm = code[hint - 1];
     if modrm >> 6 != 0 || matches!(modrm & 7, 4 | 5) {
         return None;
