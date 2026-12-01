@@ -214,6 +214,10 @@ pub unsafe fn run_entry_with(
         .max(1 << 20);
     teb::set_image_base(image.base());
     victory_platform::watch::set_image(image.base(), image.len());
+    // T2.1 M7: optional pool write watch (#9); default off. install() arbitrates
+    // against the platform watch via a CAS owner claim and the VICTORY_POOL_WATCH opt-in.
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    super::pool_watch::install(image.base());
     super::dump::start();
     super::dump::start_mem_watch();
     super::bridge::start_profile();

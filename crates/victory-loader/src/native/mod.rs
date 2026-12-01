@@ -41,6 +41,11 @@ pub(crate) mod lookup_exit;
 // image/dispatch divergence merge; until wired the module is dead-code.
 #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
 pub(crate) mod rosetta_loops;
+// T2.1 M7: exact write watch on a title memory range (#9). Mutually exclusive with
+// victory_platform::watch via a CAS owner claim plus the VICTORY_POOL_WATCH opt-in;
+// default off, so the platform watch keeps owning SIGSEGV.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(crate) mod pool_watch;
 #[cfg(target_arch = "x86_64")]
 mod run;
 #[cfg(target_arch = "x86_64")]

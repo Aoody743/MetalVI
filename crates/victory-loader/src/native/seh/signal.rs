@@ -263,9 +263,53 @@ fn cache_hint_len(code: &[u8]) -> Option<usize> {
     Some(len)
 }
 
+/// T2.1 M7: pool write watch (#9) hook for SIGTRAP (single-step) and write-fault
+/// SIGSEGV/SIGBUS. Returns true when the watch handled the signal (the handler
+/// returns early). Gated to mac/x86_64; the Windows path stays zero-change.
+///
+/// # Safety
+/// Called by the kernel with a valid `siginfo_t` and `ucontext_t`.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+unsafe fn pool_watch_hook(signal: i32, info: *mut u8, uc: *mut u8) -> bool {
+    if !crate::native::pool_watch::active() {
+        return false;
+    }
+    // SAFETY: the kernel's machine context for this signal; the thread state is in it.
+    let mc = unsafe { uc.add(UC_MCONTEXT).cast::<*mut u8>().read() };
+    // SAFETY: the 21-word x86 thread state in the machine context.
+    let regs = unsafe { mc.add(MC_THREAD).cast::<u64>() };
+    if signal == SIGTRAP {
+        // SAFETY: pool_watch reads/writes the saved trap flag in the thread state.
+        return unsafe { crate::native::pool_watch::on_step(regs) };
+    }
+    if signal == SIGSEGV || signal == SIGBUS {
+        let (err, fault, si_addr) = unsafe {
+            (
+                mc.add(MC_ERR).cast::<u32>().read(),
+                mc.add(MC_FAULT_ADDR).cast::<u64>().read(),
+                info.add(INFO_ADDR).cast::<usize>().read(),
+            )
+        };
+        let at = if fault != 0 { fault as usize } else { si_addr };
+        // Stack bounds are not read here (our handler only probes GS via gs_is_teb);
+        // (0,0) makes pool_watch skip copying the stack, as its own tests do.
+        if err & 2 != 0 {
+            // SAFETY: the watch opens the page and sets the trap flag in `regs`.
+            return unsafe { crate::native::pool_watch::on_write_fault(at, regs, (0, 0)) };
+        }
+    }
+    false
+}
+
 /// # Safety
 /// Called by the kernel with a valid `siginfo_t` and `ucontext_t`.
 unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
+    // T2.1 M7: the pool write watch owns SIGTRAP / write-fault first when explicitly
+    // armed; otherwise fall through to the platform watch block below.
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if unsafe { pool_watch_hook(signal, info, uc) } {
+        return;
+    }
     // A write into a page the diagnostic write watch keeps read-only (`VICTORY_TRACE_DESCRIPTORS
     // =sites`), whoever wrote: the watch reopens the page and the store runs again. Title and host
     // code alike, so a host write there is not fatal. Off, this is one relaxed load.

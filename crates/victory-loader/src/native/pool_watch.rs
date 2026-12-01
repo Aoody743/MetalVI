@@ -89,6 +89,60 @@ pub fn active() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
+/// T2.1 M7: explicit master switch for the pool write watch. Default off so
+/// `victory_platform::watch` owns the SIGSEGV write-fault hook; set
+/// `VICTORY_POOL_WATCH=1` (or any truthy token) to opt in. The watch spec itself
+/// is read from `BAREMETAL_WATCH_POOL` (see [`start`]).
+const MASTER_ENV: &str = "VICTORY_POOL_WATCH";
+const SPEC_ENV: &str = "BAREMETAL_WATCH_POOL";
+
+/// Single-owner claim for the SIGSEGV/SIGTRAP write-watch hook. Two installs
+/// (pool_watch vs the platform watch) must not both arm; the CAS makes the
+/// winner explicit. [`claim`] is the testable core of the mutex.
+static OWNER: AtomicBool = AtomicBool::new(false);
+
+/// Try to claim the pool-watch owner slot. Exactly one caller wins until
+/// [`release_owner`].
+pub(crate) fn claim() -> bool {
+    OWNER.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+/// Release the owner slot (on disarm or a failed arbitration).
+pub(crate) fn release_owner() {
+    OWNER.store(false, Ordering::Release);
+}
+
+/// Arbitration: pool_watch may arm only when explicitly enabled AND the
+/// platform watch is not active. Pure function for the mutex unit test.
+pub(crate) fn allowed(master_on: bool, platform_active: bool) -> bool {
+    master_on && !platform_active
+}
+
+fn master_enabled() -> bool {
+    std::env::var(MASTER_ENV).map_or(false, |v| {
+        !matches!(
+            v.trim(),
+            "" | "0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO"
+        )
+    })
+}
+
+/// Loader-side install entry: claim the hook, arbitrate against the platform
+/// watch, then start the upstream watcher. Returns true when the watcher was
+/// started. Default (no `VICTORY_POOL_WATCH`) is a no-op: the platform watch
+/// keeps owning SIGSEGV.
+pub(crate) fn install(image: usize) -> bool {
+    if !claim() {
+        return false;
+    }
+    if !allowed(master_enabled(), victory_platform::watch::active()) {
+        release_owner();
+        return false;
+    }
+    start(image);
+    true
+}
+
 fn page() -> usize {
     PAGE.load(Ordering::Relaxed)
 }
@@ -448,7 +502,9 @@ pub fn resolve(spec: Spec, image: usize, read: &dyn Fn(usize) -> Option<usize>) 
 /// words' address is read where the spec says, and the watch is (re)armed on it when it changes.
 /// Pool descriptor layout (from runs, #9): slots at +0, stride at +8, generation words at +0x28.
 pub fn start(image: usize) {
-    let Ok(v) = victory_core::switches::WATCH_POOL.var() else { return };
+    // T2.1 M7: upstream read the spec through victory_core::switches; our core has
+    // no switch registry, so read the same env directly (gameinput_slow/read_cache手法).
+    let Ok(v) = std::env::var(SPEC_ENV) else { return };
     let Some(spec) = parse(&v) else {
         tracing::warn!("BAREMETAL_WATCH_POOL={v}: not <d|p|g><hex rva>[,<hex bytes>]; nothing watched");
         return;
@@ -480,6 +536,7 @@ pub fn disarm() {
     }
     let (lo, hi) = pages();
     ON.store(false, Ordering::Release);
+    release_owner();
     // SAFETY: the pages this watch closed.
     unsafe { mprotect(lo as *mut _, hi - lo, READ_WRITE) };
 }
@@ -662,5 +719,49 @@ mod tests {
         // SAFETY: as above; no fault now.
         unsafe { (word as *mut u32).write_volatile(9) };
         assert_eq!(history(word).len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod t21_mutex {
+    //! T2.1 M7: the pool_watch / victory_platform::watch SIGSEGV mutex.
+    use super::*;
+
+    static ONE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn two_installs_claim_one_owner() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        release_owner();
+        assert!(claim(), "the first install wins the owner slot");
+        assert!(!claim(), "a second install cannot take the hook");
+        release_owner();
+        assert!(claim(), "after release a new install can claim again");
+        release_owner();
+    }
+
+    #[test]
+    fn arbitration_defaults_to_the_platform_watch() {
+        assert!(!allowed(false, false), "default off: platform watch owns SIGSEGV");
+        assert!(!allowed(true, true), "platform watch active: pool_watch stands down");
+        assert!(allowed(true, false), "explicit opt-in + platform inactive: pool_watch may arm");
+        assert!(!allowed(false, true));
+    }
+
+    #[test]
+    fn master_switch_defaults_off_and_accepts_truthy_tokens() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: tests run in one process; env mutation is serialized by ONE and no
+        // other test reads VICTORY_POOL_WATCH (BM tests arm/disarm directly).
+        unsafe { std::env::set_var("VICTORY_POOL_WATCH", "0") };
+        assert!(!master_enabled());
+        unsafe { std::env::set_var("VICTORY_POOL_WATCH", "off") };
+        assert!(!master_enabled());
+        unsafe { std::env::set_var("VICTORY_POOL_WATCH", "1") };
+        assert!(master_enabled());
+        unsafe { std::env::set_var("VICTORY_POOL_WATCH", "d1000,400") };
+        assert!(master_enabled(), "a spec-bearing value is also an explicit opt-in");
+        unsafe { std::env::remove_var("VICTORY_POOL_WATCH") };
+        assert!(!master_enabled());
     }
 }
