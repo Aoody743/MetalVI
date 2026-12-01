@@ -1133,3 +1133,34 @@ fn heavy_mark_revokes_on_healthy_solo_and_relocks_on_relapse() {
     assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "heavy solo relocks");
 }
 
+/// Shared-CB feed (P1): the measured GPU time is split over candidates by
+/// their current estimates; the first sighting keeps out of the warm max as
+/// usual, the second enters it.
+#[test]
+fn shared_feed_splits_time_by_estimate() {
+    const A: usize = 0xA_0000_0000_0001;
+    const B: usize = 0xA_0000_0000_0002;
+    // Estimates 300 µs and 100 µs: a 10 ms shared buffer splits 7.5 / 2.5 ms.
+    feed_shared(10_000_000, &[(A, 300_000), (B, 100_000)]);
+    let a = solo_of(A).unwrap();
+    let b = solo_of(B).unwrap();
+    assert_eq!(a.max_ns, 7_500_000);
+    assert_eq!(b.max_ns, 2_500_000);
+    // Second sighting: the share enters the warm max.
+    feed_shared(10_000_000, &[(A, 300_000), (B, 100_000)]);
+    let a = solo_of(A).unwrap();
+    let b = solo_of(B).unwrap();
+    assert_eq!(a.warm_max_ns, 7_500_000);
+    assert_eq!(b.warm_max_ns, 2_500_000);
+    assert_eq!(a.samples, 2);
+    assert_eq!(b.samples, 2);
+}
+
+/// A batch whose estimates sum to zero feeds nothing (no division into a
+/// record).
+#[test]
+fn shared_feed_zero_total_feeds_nothing() {
+    const C: usize = 0xA_0000_0000_0003;
+    feed_shared(10_000_000, &[(C, 0)]);
+    assert!(solo_of(C).is_none());
+}
