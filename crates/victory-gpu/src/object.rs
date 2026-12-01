@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -41,18 +41,15 @@ pub fn guid_text(g: &Iid) -> String {
 
 #[repr(C)]
 pub struct Object {
-    functions: *const *const (),
+    functions: AtomicPtr<*const ()>,
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
     refs: AtomicU32,
 }
-// SAFETY: the table is static and immutable; the count is atomic.
-unsafe impl Sync for Object {}
-
 impl Object {
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
-            functions: table.0.as_ptr(),
+            functions: AtomicPtr::new(std::ptr::from_ref(table).cast::<*const ()>().wrapping_add(1).cast_mut()),
             bits: 0,
             refs: AtomicU32::new(0),
         }
@@ -61,10 +58,49 @@ impl Object {
 
 pub(crate) type This = *const Object;
 
-#[repr(transparent)]
-pub(crate) struct Table<const N: usize>(pub [*const (); N]);
+#[repr(C)]
+pub(crate) struct Table<const N: usize> {
+    len: usize,
+    pub(crate) slots: [*const (); N],
+}
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Table<N> {}
+
+impl<const N: usize> Table<N> {
+    pub(crate) const fn new(slots: [*const (); N]) -> Self {
+        Self { len: N, slots }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+type BridgeTable = fn(*const *const (), &dyn Fn() -> usize, &'static str) -> Option<*const *const ()>;
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+static BRIDGE_TABLE: std::sync::OnceLock<BridgeTable> = std::sync::OnceLock::new();
+
+/// Installs the title loader's method-table bridge.
+///
+/// # Safety
+/// The callback must return a table that remains valid for the life of the
+/// process. It may call the length function only with an original input
+/// table, never with an already bridged table.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub unsafe fn set_table_bridge(bridge: BridgeTable) {
+    let _ = BRIDGE_TABLE.set(bridge);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn expose(object: &Object, kind: usize) -> bool {
+    let Some(bridge) = BRIDGE_TABLE.get() else { return true };
+    let raw = object.functions.load(Ordering::Acquire).cast_const();
+    let table_len = || {
+        // The caller of the bridge supplies only an original static Table.
+        unsafe { raw.cast::<usize>().sub(1).read() }
+    };
+    let Some(table) = bridge(raw, &table_len, KINDS[kind]) else { return false };
+    object.functions.store(table.cast_mut(), Ordering::Release);
+    true
+}
 
 pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
@@ -86,6 +122,13 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     }
     let hr = match found {
         Some(object) => {
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            // SAFETY: `found` is a live object of ours.
+            if !expose(unsafe { &*object }, kind) {
+                // SAFETY: checked non-null above.
+                unsafe { out.write(std::ptr::null()) };
+                return E_NOTIMPL;
+            }
             add_ref(object);
             // SAFETY: checked non-null; the title passes room for a pointer.
             unsafe { out.write(object) };
@@ -124,7 +167,13 @@ pub(crate) fn hand_out<T>(
         // Asked only whether creation would succeed.
         return S_FALSE;
     }
-    answer(kind, iid, Some(Box::into_raw(object).cast()), out)
+    let raw = Box::into_raw(object);
+    let result = answer(kind, iid, Some(raw.cast()), out);
+    if result != S_OK {
+        // SAFETY: `answer` did not hand out a reference.
+        drop(unsafe { Box::from_raw(raw) });
+    }
+    result
 }
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
@@ -370,7 +419,7 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
 #[cfg(test)]
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.add(offset / 8) };
+    let f = unsafe { *(*object).functions.load(Ordering::Acquire).add(offset / 8) };
     // SAFETY: the caller names the slot's signature.
     unsafe { std::mem::transmute_copy(&f) }
 }

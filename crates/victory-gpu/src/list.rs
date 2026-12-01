@@ -1794,7 +1794,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = allocator_reset as *const (); // 0x40
     f[9] = object::ignore as *const (); // 0x48 allocation callback
-    Table(f)
+    Table::new(f)
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
@@ -2793,8 +2793,8 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
-static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
-static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+static LIST_FUNCTIONS: Table<160> = Table::new(list_table(false));
+static NEWER_LIST_FUNCTIONS: Table<160> = Table::new(list_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -2936,10 +2936,10 @@ mod tests {
         assert_eq!(old[72], wait_value64 as *const ());
         assert_eq!(new[73], wait_value as *const ());
         assert_eq!(new[74], wait_value64 as *const ());
-        assert_eq!(LIST_FUNCTIONS.0[71], wait_value as *const ());
-        assert_eq!(LIST_FUNCTIONS.0[72], wait_value64 as *const ());
-        assert_eq!(NEWER_LIST_FUNCTIONS.0[73], wait_value as *const ());
-        assert_eq!(NEWER_LIST_FUNCTIONS.0[74], wait_value64 as *const ());
+        assert_eq!(LIST_FUNCTIONS.slots[71], wait_value as *const ());
+        assert_eq!(LIST_FUNCTIONS.slots[72], wait_value64 as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.slots[73], wait_value as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.slots[74], wait_value64 as *const ());
 
         // On Windows, `create_list` initializes a host GPU list via `crate::host::host()`,
         // so only exercise the no-op non-Windows list path through `create_list`.
@@ -2958,7 +2958,7 @@ mod tests {
             );
             // SAFETY: `list` is ours; its first field is its vtable pointer.
             let table = unsafe { *list.cast::<*const *const ()>() };
-            let (slot32, slot64) = if table == NEWER_LIST_FUNCTIONS.0.as_ptr() {
+            let (slot32, slot64) = if table == NEWER_LIST_FUNCTIONS.slots.as_ptr() {
                 (73 * 8, 74 * 8)
             } else {
                 (71 * 8, 72 * 8)

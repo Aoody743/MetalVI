@@ -80,6 +80,8 @@ pub fn run(
     args.extend_from_slice(title_args);
     posix::set_command_line(&args);
     victory_gpu::fence::set_event_hook(posix::set_event);
+    // SAFETY: the loader keeps each bridged table alive for the process.
+    unsafe { victory_gpu::object::set_table_bridge(bridge_gpu_table) };
     runtime::set_main_image(image.base());
     runtime::set_image_path(image.base(), &exe);
 
@@ -108,6 +110,85 @@ pub fn run(
 
 extern "C" fn signal_metal_event(event: *mut c_void) {
     posix::set_event(event as usize);
+}
+
+fn bridge_gpu_table(
+    raw: *const *const (),
+    original_len: &dyn Fn() -> usize,
+    area: &'static str,
+) -> Option<*const *const ()> {
+    use native::bridge::{bridged_table, is_bridged};
+
+    if is_bridged(raw) {
+        return Some(raw);
+    }
+    // SAFETY: the GPU object provides its original static table and length.
+    match unsafe { bridged_table(raw, original_len(), area) } {
+        Ok(table) => Some(table),
+        Err(error) => {
+            eprintln!("could not bridge {area} GPU methods: {error:#}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_gpu::{device, object::Object};
+
+    #[test]
+    fn title_can_create_and_signal_a_gpu_fence_through_its_method_table() {
+        // SAFETY: bridge_gpu_table returns process-lifetime tables.
+        unsafe { victory_gpu::object::set_table_bridge(bridge_gpu_table) };
+        let mut device_object = std::ptr::null();
+        assert_eq!(
+            device::create(
+                std::ptr::null(),
+                &device::CHECKED_VERSION,
+                &device::IID,
+                &mut device_object
+            ),
+            0
+        );
+        let iid = victory_gpu::object::guid(
+            0x0a753dcf,
+            0xc4d8,
+            0x4b91,
+            [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+        );
+        let mut fence = std::ptr::null::<Object>();
+        // SAFETY: these are live objects and the slot indices are their title ABI.
+        unsafe {
+            let slot = |object: *const Object, index: usize| {
+                let table = *object.cast::<*const *const ()>();
+                assert!(native::bridge::is_bridged(table));
+                *table.add(index) as usize
+            };
+            assert_eq!(
+                native::call_win64(
+                    slot(device_object, 36),
+                    &[
+                        device_object as u64,
+                        2,
+                        0,
+                        std::ptr::from_ref(&iid) as u64,
+                        std::ptr::from_mut(&mut fence) as u64,
+                    ]
+                ),
+                0
+            );
+            assert!(!fence.is_null());
+            assert_eq!(native::call_win64(slot(fence, 8), &[fence as u64]), 2);
+            assert_eq!(native::call_win64(slot(fence, 10), &[fence as u64, 7]), 0);
+            assert_eq!(native::call_win64(slot(fence, 8), &[fence as u64]), 7);
+            assert_eq!(native::call_win64(slot(fence, 2), &[fence as u64]), 0);
+            assert_eq!(
+                native::call_win64(slot(device_object, 2), &[device_object as u64]),
+                0
+            );
+        }
+    }
 }
 
 unsafe extern "C" {
