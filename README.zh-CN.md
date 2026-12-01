@@ -12,10 +12,20 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Metal �
 <img alt="Not playable yet" src="https://img.shields.io/badge/playable-not%20yet-red">
 <img alt="Apple Silicon" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="Metal backend" src="https://img.shields.io/badge/GPU-D3D12.X%20%E2%86%92%20Metal-blue">
+<img alt="Next: pure arm64" src="https://img.shields.io/badge/next-pure%20arm64-6e6e6e">
+<img alt="Later: iPad and iPhone" src="https://img.shields.io/badge/later-iPad%20%C2%B7%20iPhone-6e6e6e">
 <img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-lightgrey">
 </p>
 
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
+
+<table align="center">
+<tr>
+<td align="center" width="33%"><b>直连 Metal</b><br>主机说的是 D3D12.X，由我们自己的后端翻译。Apple 的 D3DMetal 不在这条路上。</td>
+<td align="center" width="33%"><b>同一块内存</b><br>Mac 和主机都是统一内存。游戏的字节不经拷贝，直接交给 GPU。</td>
+<td align="center" width="33%"><b>再往后</b><br>先是原生 Mac，然后是纯 arm64，再然后是同一套 Metal 渲染器跑上 iPad，更后面是 iPhone。</td>
+</tr>
+</table>
 
 > **请自备游戏。** MetalVI 不包含、以后也不会包含任何游戏文件、资源、密钥或专有 DLL。它只能配合**你合法拥有、并由你自己 dump 出来**的游戏使用。本项目不下载、不解密、不解包任何内容，也不含任何绕过 DRM 的手段。见[法律声明](#法律声明)。
 
@@ -133,6 +143,30 @@ crate 和调用路径见 [docs/architecture.md](docs/architecture.md)。执行�
 - 每局游戏都会自动和已知正确的截图比对原尺寸人脸。
 - 游戏运行次数少、有上限（每局不超过 300 秒），并且全程有监督。
 
+## 往后走
+
+渲染器已经是 Metal，这些 Mac 本身也已经是 arm64。后面的设备之所以进得了范围，就是因为这一点：Wine 去掉、游戏自己也变成 arm64 之后，iPad 和 iPhone 要跑的就是同一套后端。这一节里没有今天能启动的构建。图是顺序，不是日程。
+
+```mermaid
+flowchart LR
+    A["今天<br/>Mac · Wine · Rosetta<br/>Series X · 约 1 fps"] --> B["原生 Mac<br/>同一个 Metal 渲染器<br/>没有 Wine"]
+    B --> C["可玩线<br/>Series S + MetalFX<br/>M1 Max 上 5–7 fps"]
+    C --> D["纯 arm64<br/>含游戏代码"]
+    D --> E["iPad"]
+    E --> F["iPhone"]
+```
+
+| 机器 | 它在这条路上的位置 |
+| --- | --- |
+| M1 Max，64 GB | 项目在这台机器上开发。目标是 **5–7 fps**、真实间接光、没有 Wine、跑满 30 分钟 |
+| 16 GB 和 32 GB 的 Apple Silicon Mac | 必须能撑住。对准它们的配置是 Series S、720p 或 900p，再用 MetalFX |
+| M3 Max、M4 Pro、M4 Max、M5 | 同一条路，GPU 和内存带宽更多。还没测过。这条线上的目标在这些机器上应该最从容 |
+| 任意 Apple Silicon Mac，纯 arm64 | 在原生宿主之后。游戏代码提前编译成 arm64。在它至少一样快、不新增崩溃之前，Rosetta 留着 |
+| iPad | 在 Mac 上的纯 arm64 之后。iPadOS 有 Metal、有 arm64，没有 Rosetta，也没有 Wine，所以要等 Mac 这条路两者都不再需要。游戏 dump 大约 209 GB，一台 iPad 装不装得下，取决于内存和存储 |
+| iPhone | 同一方向，排在 iPad 后面。内存更小，散热更紧，存储更少。这是目标，没有日期 |
+
+这些行是目标，不是跑分。旧的 20–30 fps 表在 [docs/performance-outlook.zh-CN.md](docs/performance-outlook.zh-CN.md)，那是一份已经退役的预测。
+
 ## 在 macOS 上构建和运行
 
 现在能跑的是 Wine 构建、Series X。原生宿主还不是启动方式。
@@ -227,6 +261,9 @@ VICTORY_NO_HANG_WATCHDOG=1 \
 **游戏文件从哪里来？**
 来自你自己拥有、自己 dump 的副本。我们不能帮忙获取游戏文件，分享或链接游戏文件的 issue 和 PR 会被关闭。
 
+**以后能在 iPad 或 iPhone 上跑吗？**
+现在没有任何一个构建可以。路径写在[往后走](#往后走)：原生 Mac，然后 5–7 fps 那条线，然后纯 arm64，然后 iPad，然后 iPhone。iPadOS 和 iOS 没有 Rosetta，也没有 Wine，所以 Mac 这条路先把两者都去掉，它们才开始。
+
 ## 参与贡献
 
 欢迎人和 **AI 编程代理**参与。工作被拆成可以客观验证的小任务（带测试的纯函数、GPU 与 CPU 逐字节对比、原生 Metal 探针、帧包回放），不需要游戏就能验证。
@@ -261,4 +298,4 @@ README 的旧版本：[2026-12-01](docs/archive/README-2026-12-01.zh-CN.md) · [
 
 ---
 
-<sub>关键词：GTA 6 Mac、GTA VI macOS、Grand Theft Auto VI Apple Silicon、M1 M2 M3 M4 M5、Metal 后端、D3D12.X、Metal Shader Converter、Xbox Series X|S 兼容层、RDNA2 着色器重编译、Rosetta 2、统一内存零拷贝、原生 macOS 宿主、开源。</sub>
+<sub>关键词：GTA 6 Mac、GTA VI macOS、Grand Theft Auto VI Apple Silicon、M1 M2 M3 M4 M5、Metal 后端、D3D12.X、Metal Shader Converter、Xbox Series X|S 兼容层、RDNA2 着色器重编译、Rosetta 2、纯 arm64、iPad、iPhone、统一内存零拷贝、原生 macOS 宿主、开源。</sub>

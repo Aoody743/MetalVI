@@ -16,10 +16,20 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Metal �
 <img alt="Not playable yet" src="https://img.shields.io/badge/playable-not%20yet-red">
 <img alt="Apple Silicon" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="Metal backend" src="https://img.shields.io/badge/GPU-D3D12.X%20%E2%86%92%20Metal-blue">
+<img alt="Next: pure arm64" src="https://img.shields.io/badge/next-pure%20arm64-6e6e6e">
+<img alt="Later: iPad and iPhone" src="https://img.shields.io/badge/later-iPad%20%C2%B7%20iPhone-6e6e6e">
 <img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-lightgrey">
 </p>
 
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
+
+<table align="center">
+<tr>
+<td align="center" width="33%"><b>Direct Metal</b><br>The console speaks D3D12.X. Our backend translates it. Apple's D3DMetal is not in the path.</td>
+<td align="center" width="33%"><b>One memory</b><br>The Mac and the console are both unified-memory machines. The game's bytes go to the GPU without a copy.</td>
+<td align="center" width="33%"><b>Further out</b><br>A native Mac, then pure arm64, then the same Metal renderer on iPad and, later, iPhone.</td>
+</tr>
+</table>
 
 > **Bring your own game.** MetalVI contains **no game files, assets, keys or proprietary DLLs**, and never will. It runs only from a copy of the game that **you legally own and dumped yourself**. It doesn't download, decrypt or unpack anything, and it contains nothing for getting around DRM. See [Legal](#legal).
 
@@ -134,6 +144,30 @@ Stages in order. Each one says what it gives when it's done. The Metal backend w
 
 How we work: every change goes into the default code path and the old path is deleted once verified; no new on/off switches. The default quality profile is the exception, and it stays Series X until stage 5. Every game run is checked automatically for faces at full size against known-good shots. Game runs are few, bounded (≤300 s) and supervised.
 
+## Where it is headed
+
+The renderer is already Metal, and every Mac this runs on is already arm64. That is why the later machines are in scope at all: once Wine is gone and the game itself is arm64, the same backend is what an iPad or an iPhone would run. Nothing in this section is a build you can launch today. The diagram is the order, not a calendar.
+
+```mermaid
+flowchart LR
+    A["Today<br/>Mac · Wine · Rosetta<br/>Series X · ~1 fps"] --> B["Native Mac<br/>this Metal renderer<br/>no Wine"]
+    B --> C["Playable bar<br/>Series S + MetalFX<br/>5–7 fps on M1 Max"]
+    C --> D["Pure arm64<br/>game code included"]
+    D --> E["iPad"]
+    E --> F["iPhone"]
+```
+
+| Machine | What it is for |
+| --- | --- |
+| M1 Max, 64 GB | Where the project is developed. The bar is **5–7 fps**, real indirect light, no Wine, a 30-minute run |
+| 16 GB and 32 GB Apple Silicon Macs | Must stay up. Series S at 720p or 900p, then MetalFX, is the profile aimed at them |
+| M3 Max, M4 Pro, M4 Max, M5 | The same path, with more GPU and more memory bandwidth. Not measured yet. The bar should feel easiest here |
+| Any Apple Silicon Mac, pure arm64 | After the native host. The game code is recompiled to arm64. Rosetta stays until that path is at least as fast and adds no new crashes |
+| iPad | After pure arm64 on the Mac. iPadOS has Metal and arm64, and it has neither Rosetta nor Wine, so it waits until the Mac path needs neither. The dump is about 209 GB, so memory and storage decide whether a given iPad can hold it |
+| iPhone | The same direction, after iPad. Less memory, less thermal room, less storage. A goal, not a dated milestone |
+
+These rows are the aim. They are not a benchmark, and the old 20–30 fps table in [docs/performance-outlook.md](docs/performance-outlook.md) is a retired prediction.
+
 ## Building and running on macOS
 
 Today's run is the Wine build, Series X. The native host is not the way you launch yet.
@@ -228,6 +262,9 @@ Screenshots are derived from the game, and the repository's [asset policy](docs/
 **Where do I get the game files?**
 From a copy you own, dumped by you. We can't help with obtaining game files, and issues or PRs that share or link them will be closed.
 
+**Will it run on an iPad or an iPhone?**
+Not in any build that exists. The road there is the one in [Where it is headed](#where-it-is-headed): native Mac, then the 5–7 fps bar, then pure arm64, then iPad, then iPhone. iPadOS and iOS have no Rosetta and no Wine, so they cannot start until the Mac path has already dropped both.
+
 ## Contributing
 
 Contributions from people **and AI coding agents** are welcome. Work is split into small, objectively checkable tasks (pure functions with tests, byte-exact GPU-vs-CPU comparisons, native Metal probes, frame-package replays), so a contribution can be verified without the game.
@@ -262,4 +299,4 @@ Earlier versions of this README: [2026-12-01](docs/archive/README-2026-12-01.md)
 
 ---
 
-<sub>Keywords: GTA 6 Mac, GTA VI macOS, Grand Theft Auto VI Apple Silicon, M1 M2 M3 M4 M5, Metal backend, D3D12.X, Metal Shader Converter, Xbox Series X|S compatibility layer, RDNA2 shader recompiler, Rosetta 2, zero-copy unified memory, native macOS host, open source.</sub>
+<sub>Keywords: GTA 6 Mac, GTA VI macOS, Grand Theft Auto VI Apple Silicon, M1 M2 M3 M4 M5, Metal backend, D3D12.X, Metal Shader Converter, Xbox Series X|S compatibility layer, RDNA2 shader recompiler, Rosetta 2, pure arm64, iPad, iPhone, zero-copy unified memory, native macOS host, open source.</sub>
