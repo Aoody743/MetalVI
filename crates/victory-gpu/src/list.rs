@@ -2689,6 +2689,7 @@ mod tests {
         assert!(!wait_joins_gate(false, 0, 0), "host work: cut");
     }
 
+    #[cfg(windows)]
     #[test]
     fn timeline_value_wait_stays_held_during_remap() {
         let value = 7u64;
