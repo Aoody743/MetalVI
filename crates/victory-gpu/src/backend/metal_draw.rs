@@ -159,6 +159,7 @@ impl MetalBackend {
         }
         let made = made.ok().map(Arc::new);
         super::metal::package::draw::note_graphics(&made, p, rects);
+        super::metal_trace::note_pipeline(p);
         made
     }
 

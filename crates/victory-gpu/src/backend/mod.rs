@@ -63,3 +63,6 @@ pub(crate) mod metal_mirrors;
 pub(crate) mod metal_texown;
 // Plan v3 S3 "D": the frame split (VICTORY_METAL_FRAME_SPLIT).
 pub(crate) mod metal_split;
+// m31 dispatch trace: env-gated ordered op dump / pipeline identity map.
+#[cfg(windows)]
+pub(crate) mod metal_trace;
