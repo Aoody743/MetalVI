@@ -312,15 +312,15 @@ fn solo_learn_time(key: usize, ns: u64) {
         // Revisit the heavy mark: this program just completed a healthy solo
         // command buffer (under the heavy threshold). The packed overrun it
         // was blamed for was sharing/context rather than this operation, so
-        // shed the mark. Re-learn from this sighting: alone until seen twice
-        // again (`samples < 2`); a solo back over `heavy_ns` keeps the mark,
-        // and a packed overrun marks it heavy again. A genuinely heavy
-        // operation cannot be packed straight back in on this revocation
-        // alone.
+        // shed the mark. Keep the learned linear cost instead of clearing
+        // back to the bootstrap window: the prior warm max stands unless
+        // this sighting is longer, and the sample count is retained, so the
+        // entry does not pay a second cold-start window. A solo back over
+        // `heavy_ns` keeps the mark, and a packed overrun marks it heavy
+        // again.
         if ns < guard().heavy_ns {
             e.heavy = false;
-            e.warm_max_ns = ns;
-            e.samples = 1;
+            e.warm_max_ns = e.warm_max_ns.max(ns);
         }
         e.max_ns = e.max_ns.max(ns);
         return;
@@ -597,11 +597,28 @@ pub(super) fn observe(ops: &[Arc<MetalOp>], seen: victory_metal::exec::Observed)
     if let Some(n) = units && ns != 0 { cost.store(ns.div_ceil(n), Ordering::Relaxed); }
 }
 
+/// Split a shared command buffer's measured `ns` over the candidate keys by
+/// their current estimates, and feed each its share to the Solo table. The
+/// shared time is not an operation's own: the share is a loose proportion, the
+/// warm max takes the max, and the first-sighting alone gate still applies.
+/// Heavy-marked operations are filtered by the caller.
+fn feed_shared(ns: u64, candidates: &[(usize, u64)]) {
+    let total: u64 = candidates.iter().map(|(_, est)| *est).fold(0u64, u64::saturating_add);
+    if total == 0 {
+        return;
+    }
+    for &(key, est) in candidates {
+        let share = ns.saturating_mul(est) / total;
+        if share != 0 {
+            solo_learn_time(key, share);
+        }
+    }
+}
+
 /// A command buffer this segment's `ops` shared with others: if it holds a
 /// learned indirect operation and ran far over the estimate of the whole
 /// command buffer, every indirect operation in it runs alone from now on
-/// (each segment's observer makes its own heavy); long ones are logged. No
-/// time is learned (it is not these operations' own).
+/// (each segment's observer makes its own heavy); long ones are logged.
 fn observe_shared(ops: &[Arc<MetalOp>], ns: u64, estimate_ns: u64) {
     super::count_watch::note_complete(ops, ns);
     if ns == 0 {
@@ -627,6 +644,19 @@ fn observe_shared(ops: &[Arc<MetalOp>], ns: u64, estimate_ns: u64) {
             tracing::warn!(gpu_ns = ns, estimate_ns, ops = ops.len(), newly_heavy = newly, total, what = %super::inflight::describe(ops),
                 "Metal: batched command buffer over its estimate; its indirect operations run alone from now on");
         }
+    }
+    // Conservative shared-CB feed: split the measured GPU time over the
+    // non-heavy indirect operations by their current estimates, so a packed
+    // command buffer no longer leaves its indirect operations without any Solo
+    // sample. The overrun heavy mark above still stands for marked entries.
+    if solo_learn() {
+        let candidates: Vec<(usize, u64)> = ops.iter().filter_map(|op| {
+            if !indirect(op) { return None; }
+            let key = solo_key(op)?;
+            if solo_of(key).is_some_and(|s| s.heavy) { return None; }
+            Some((key, timeline_cost(op).0))
+        }).collect();
+        feed_shared(ns, &candidates);
     }
 }
 
@@ -953,12 +983,12 @@ fn guarded_indirect_estimates_and_heavy_operations() {
     assert!(make_heavy(KEY));
     assert!(!make_heavy(KEY), "already heavy");
     assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS);
-    // A healthy solo revisits the heavy mark: it sheds heavy, but re-learns
-    // from scratch (alone until seen twice again).
+    // A healthy solo revisits the heavy mark: it sheds heavy, retaining the
+    // learned warm cost instead of a second cold-start window.
     solo_learn_time(KEY, 10_000);
-    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "revoked but seen once: alone");
+    assert_eq!(solo_estimate_with(KEY, true, g), 200_000, "revoked: retained warm cost");
     solo_learn_time(KEY, 20_000);
-    assert_eq!(solo_estimate_with(KEY, true, g), 200_000, "second healthy sighting: packed again");
+    assert_eq!(solo_estimate_with(KEY, true, g), 200_000, "healthy sighting holds the warm cost");
     // A solo back over the heavy threshold keeps the mark.
     make_heavy(KEY);
     solo_learn_time(KEY, 3_000_000);
@@ -1092,13 +1122,14 @@ fn heavy_mark_revokes_on_healthy_solo_and_relocks_on_relapse() {
     assert_eq!(solo_estimate_with(KEY, true, g), 1_600_000); // 400 µs × 4 (first sighting kept out of warm_max)
     make_heavy(KEY);
     assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "heavy: alone");
-    // Healthy solo later: mark sheds, one sighting so still alone.
+    // Healthy solo later: mark sheds; the prior 400 µs warm cost is retained.
     solo_learn_time(KEY, 300_000);
-    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "revoked, seen once: alone");
+    assert_eq!(solo_estimate_with(KEY, true, g), 1_600_000, "revoked: retained 400 µs warm cost");
     solo_learn_time(KEY, 350_000);
-    assert_eq!(solo_estimate_with(KEY, true, g), 1_400_000, "second healthy: packed again");
+    assert_eq!(solo_estimate_with(KEY, true, g), 1_600_000, "healthy sighting holds the warm cost");
     // Relapse: a heavy solo keeps / remakes the mark.
     make_heavy(KEY);
     solo_learn_time(KEY, 3_000_000);
     assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "heavy solo relocks");
 }
+
