@@ -5,10 +5,15 @@
 //! Usage:
 //!   t11_bench <dir> [--n N] [--largest K] [--seed S]
 //!                   [--out DIR] [--list FILE] [--timing FILE]
+//!                   [--all] [--no-dxil]
 //!
 //! Selection (without `--list`): the `--largest K` biggest `.cdxil` files by
 //! size, then a seeded deterministic fill up to `--n` total. With `--list`,
-//! `FILE` names one basename per line and selection is exactly those.
+//! `FILE` names one basename per line and selection is exactly those. With
+//! `--all`, every `*.cdxil` under `dir` (recursively) is processed in sorted,
+//! de-duplicated order (full corpus).
+//! `--no-dxil` (alias `--timing-only`) never writes emitted DXIL to disk even
+//! if `--out` is given; use it for the full corpus to avoid tens of GB of output.
 //!
 //! stdout: one TSV line per shader: `name\tstatus\tms\tdxil_len\thash`.
 //! stderr: summary (counts, total, slowest). `--timing FILE` also writes the
@@ -29,6 +34,8 @@ fn main() {
     let mut out = None::<PathBuf>;
     let mut list = None::<PathBuf>;
     let mut timing = None::<PathBuf>;
+    let mut all = false;
+    let mut no_dxil = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -43,6 +50,8 @@ fn main() {
             "--out" => out = Some(PathBuf::from(val(&mut i))),
             "--list" => list = Some(PathBuf::from(val(&mut i))),
             "--timing" => timing = Some(PathBuf::from(val(&mut i))),
+            "--all" => all = true,
+            "--no-dxil" | "--timing-only" => no_dxil = true,
             _ if dir.is_none() => dir = Some(PathBuf::from(a)),
             _ => panic!("unknown argument {a}"),
         }
@@ -61,12 +70,16 @@ fn main() {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect()
+    } else if all {
+        all_cdxil(&dir)
     } else {
         select(&dir, n, largest, seed)
     };
 
     if let Some(o) = &out {
-        fs::create_dir_all(o).expect("create --out");
+        if !no_dxil {
+            fs::create_dir_all(o).expect("create --out");
+        }
     }
     let mut timing_lines: Vec<String> = Vec::with_capacity(names.len());
     let mut ok = 0usize;
@@ -103,8 +116,10 @@ fn main() {
                 let mut hasher = DefaultHasher::new();
                 h.dxil.hash(&mut hasher);
                 if let Some(o) = &out {
-                    let stem = name.trim_end_matches(".cdxil");
-                    fs::write(o.join(format!("{stem}.dxil")), &h.dxil).expect("write dxil");
+                    if !no_dxil {
+                        let stem = name.trim_end_matches(".cdxil");
+                        fs::write(o.join(format!("{stem}.dxil")), &h.dxil).expect("write dxil");
+                    }
                 }
                 ok += 1;
                 ("ok", h.dxil.len(), format!("{:016x}", hasher.finish()), String::new())
@@ -185,4 +200,36 @@ fn select(dir: &Path, n: usize, largest: usize, seed: u64) -> Vec<String> {
     }
     chosen.sort();
     chosen
+}
+
+/// Full-corpus selection: every `*.cdxil` under `dir` recursively, returned as
+/// paths relative to `dir`, sorted and de-duplicated. The bench joins `dir` with
+/// each returned name, so subdirectory entries are addressed by their relative
+/// path.
+fn all_cdxil(dir: &Path) -> Vec<String> {
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel_path = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if path.is_dir() {
+                walk(&path, &rel_path, out);
+            } else if path.extension().is_some_and(|x| x == "cdxil") {
+                out.push(rel_path);
+            }
+        }
+    }
+    let mut names = Vec::new();
+    walk(dir, "", &mut names);
+    names.sort();
+    names.dedup();
+    names
 }
