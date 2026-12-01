@@ -17,6 +17,10 @@ pub struct FourCC(pub [u8; 4]);
 
 impl FourCC {
     pub const DXIL: FourCC = FourCC(*b"DXIL");
+    /// Native code from another compiler, in place of `DXIL`
+    /// ([`crate::native::fspx_program`]). Added for the T3.2 ported
+    /// `victory-gfx10-interp` crate, which accepts either tag.
+    pub const ACCC: FourCC = FourCC(*b"ACCC");
     pub const STAT: FourCC = FourCC(*b"STAT");
     pub const RTS0: FourCC = FourCC(*b"RTS0");
     pub const PSV0: FourCC = FourCC(*b"PSV0");

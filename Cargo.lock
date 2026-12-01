@@ -679,6 +679,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-gfx10-interp"
+version = "0.1.0"
+dependencies = [
+ "victory-shader",
+]
+
+[[package]]
 name = "victory-gpu"
 version = "0.1.0"
 dependencies = [
