@@ -3149,7 +3149,19 @@ impl State {
         };
 
         // User data.
-        let mut words = vec![0u32; host.user_data_dwords() as usize];
+        let group_base_at = host.user_data.iter().find(|u| u.root == RootType::Other(USER_GROUP_BASE))
+            .and_then(|u| Some(top.constants_offset(USER_DATA_SPACE, 0)? as usize + u.index as usize * 4));
+        let count = host.user_data_dwords() as usize;
+        let words = if count == 0 {
+            &mut [][..]
+        } else {
+            let Some(words) = top.constants_bytes_mut(USER_DATA_SPACE, 0, count) else {
+                once!(pipeline = %name, "Metal: user data does not fit the top-level layout");
+                return Err(Drop::UserDataLayout);
+            };
+            words.fill(0);
+            words
+        };
         for u in &host.user_data {
             let v = match u.root {
                 RootType::Other(kind) if kind == victory_shader::emit::USER_MEMORY_BASE && memory.is_some() => {
@@ -3175,15 +3187,10 @@ impl State {
                 }
                 _ => self.user_value(compute, u.slot, u.root, u.dword),
             };
-            if let Some(w) = words.get_mut(u.index as usize) {
-                *w = v;
+            let at = u.index as usize * 4;
+            if let Some(word) = words.get_mut(at..at + 4) {
+                word.copy_from_slice(&v.to_le_bytes());
             }
-        }
-        let group_base_at = host.user_data.iter().find(|u| u.root == RootType::Other(USER_GROUP_BASE))
-            .and_then(|u| Some(top.constants_offset(USER_DATA_SPACE, 0)? as usize + u.index as usize * 4));
-        if !words.is_empty() && !top.set_constants(USER_DATA_SPACE, 0, &words) {
-            once!(pipeline = %name, "Metal: user data does not fit the top-level layout");
-            return Err(Drop::UserDataLayout);
         }
 
         // Sync dirty descriptor slots on the bound view and sampler heaps first so

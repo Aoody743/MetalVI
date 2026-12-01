@@ -124,18 +124,24 @@ impl TopLevel {
         self.find(ResourceType::Constant, space, slot).map(|l| l.offset)
     }
 
+    /// The requested dwords in the final argument buffer, in little-endian order.
+    pub fn constants_bytes_mut(&mut self, space: u32, slot: u32, dwords: usize) -> Option<&mut [u8]> {
+        let location = self.find(ResourceType::Constant, space, slot)?;
+        let bytes = dwords.checked_mul(4)?;
+        if bytes as u64 > location.size {
+            return None;
+        }
+        let start = location.offset as usize;
+        self.bytes.get_mut(start..start.checked_add(bytes)?)
+    }
+
     /// Root constants at `b<slot>, space<space>` (victory's user data:
     /// b0, space0). Returns false if the signature has none there or they
     /// do not fit.
     pub fn set_constants(&mut self, space: u32, slot: u32, values: &[u32]) -> bool {
-        let Some(l) = self.find(ResourceType::Constant, space, slot) else { return false };
-        let n = values.len() * 4;
-        if n as u64 > l.size {
-            return false;
-        }
-        let at = l.offset as usize;
-        for (i, v) in values.iter().enumerate() {
-            self.bytes[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        let Some(bytes) = self.constants_bytes_mut(space, slot, values.len()) else { return false };
+        for (word, value) in bytes.chunks_exact_mut(4).zip(values) {
+            word.copy_from_slice(&value.to_le_bytes());
         }
         true
     }
@@ -249,6 +255,20 @@ mod tests {
         assert_eq!(&t.bytes[0..4], &1u32.to_le_bytes());
         assert_eq!(&t.bytes[16..24], &0xAABB_CCDD_EEFF_0011u64.to_le_bytes());
         assert!(!t.set_root_descriptor(ResourceType::Cbv, 1, 0, 1));
+    }
+
+    #[test]
+    fn in_place_constants_only_change_the_requested_words() {
+        let layout = vec![Location { kind: ResourceType::Constant, space: 3, slot: 2, offset: 8, size: 12 }];
+        let mut top = TopLevel::new(layout, 24);
+        top.bytes.fill(0xA5);
+        let words = top.constants_bytes_mut(3, 2, 2).unwrap();
+        words.fill(0);
+        words[4..].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        assert_eq!(&top.bytes[..8], &[0xA5; 8]);
+        assert_eq!(&top.bytes[8..16], &[0, 0, 0, 0, 0x44, 0x33, 0x22, 0x11]);
+        assert_eq!(&top.bytes[16..], &[0xA5; 8]);
+        assert!(top.constants_bytes_mut(3, 2, 4).is_none());
     }
 
     #[test]
