@@ -32,5 +32,9 @@
 // allow once the phase-2 wiring calls into the cores.
 #![allow(dead_code)]
 
-// CPU packed-BVH expansion core (Ahmet-Dedeler/VIctory@434d4c3).
+// CPU BVH expansion cores (Ahmet-Dedeler/VIctory@434d4c3). geometry owns the
+// cross-platform title_into seam; meshlet/positions decode through it.
+pub(crate) mod geometry;
+pub(crate) mod meshlet;
 pub(crate) mod packed;
+pub(crate) mod positions;
