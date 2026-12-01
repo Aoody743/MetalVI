@@ -30,6 +30,11 @@ pub mod bridge;
 pub mod console;
 #[cfg(target_arch = "x86_64")]
 pub mod dump;
+// T2.1 M5: object-lookup exit-on-int3 patch (x86_64/Rosetta). Registered for the
+// dispatch breakpoint path; behavioral wiring into seh/dispatch.rs lands with the
+// dispatch divergence merge (module + its 6 unit tests compile and pass on x86_64).
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod lookup_exit;
 #[cfg(target_arch = "x86_64")]
 mod run;
 #[cfg(target_arch = "x86_64")]
