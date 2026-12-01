@@ -9,7 +9,7 @@ fn main() {
         .file("src/native_window.m")
         .flag("-fobjc-arc")
         .compile("victory_native_window");
-    for framework in ["AppKit", "Metal", "QuartzCore"] {
+    for framework in ["AppKit", "CoreGraphics", "Metal", "QuartzCore"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

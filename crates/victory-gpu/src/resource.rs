@@ -1855,6 +1855,16 @@ pub(crate) fn native_texture(
     resource.native_texture.get_or_init(|| make(resource.desc)).clone()
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn native_present_texture(this: This) -> Option<(victory_metal::texture::Texture, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let resource = resource(this);
+    let texture = resource.native_texture.get()?.as_ref()?.clone();
+    Some((texture, target_format(pc_format(resource.desc.format))))
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {

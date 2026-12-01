@@ -18,6 +18,8 @@
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 pub(crate) mod backend;
+#[cfg(target_os = "macos")]
+pub use backend::metal_native::set_native_present_layer;
 pub mod clock;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]

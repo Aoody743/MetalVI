@@ -18,10 +18,9 @@ use sys::obj_handle_t;
 pub mod convert;
 pub use convert::{PresentConverter, PresentOptions};
 
-/// A MetalView over a Win32 window, exposing its `CAMetalLayer`.
+/// A window's `CAMetalLayer`.
 ///
-/// The layer handle is borrowed from the view; do not use it after this value
-/// drops.
+/// The Win32 view owns its layer. On macOS this value retains the layer.
 pub struct MetalLayer {
     view: obj_handle_t,
     layer: obj_handle_t,
@@ -44,6 +43,20 @@ impl MetalLayer {
             )));
         }
         Ok(Self { view, layer })
+    }
+
+    /// Retains the layer attached to an AppKit view.
+    ///
+    /// # Safety
+    /// `layer` must identify a live `CAMetalLayer` for the duration of this call.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn for_native_layer(layer: obj_handle_t) -> Result<Self> {
+        if layer == 0 {
+            return Err(Error("no AppKit Metal layer".into()));
+        }
+        // SAFETY: the caller supplies a live layer.
+        unsafe { sys::NSObject_retain(layer) };
+        Ok(Self { view: 0, layer })
     }
 
     /// The raw layer handle (for sys-level calls).
@@ -123,6 +136,10 @@ impl Drop for MetalLayer {
             // not been released yet.
             unsafe { sys::ReleaseMetalView(self.view) };
             self.view = 0;
+        } else {
+            #[cfg(target_os = "macos")]
+            // SAFETY: for_native_layer retained this layer once.
+            unsafe { sys::NSObject_release(self.layer) };
         }
     }
 }

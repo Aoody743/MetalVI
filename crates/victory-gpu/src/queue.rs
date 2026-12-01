@@ -854,7 +854,7 @@ extern "system" fn present(
 }
 
 fn present_frame(
-    _: This,
+    _this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1058,7 +1058,23 @@ fn present_frame(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if victory_metal::stop::raised() {
+            return 0x887a0005u32 as i32;
+        }
+        // SAFETY: the title passes `planes` valid descriptions.
+        let resources = unsafe { plane_resources(planes, plane_parameters) };
+        if !_this.is_null()
+            && let Some(frame) = crate::backend::metal_native::Frame::from_planes(&resources)
+        {
+            queue(_this).native.present(frame);
+        }
+        if victory_metal::stop::raised() {
+            return 0x887a0005u32 as i32;
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (planes, plane_parameters);
     S_OK
 }

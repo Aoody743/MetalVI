@@ -11,7 +11,10 @@
 - (CALayer *)makeBackingLayer {
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.device = MTLCreateSystemDefaultDevice();
-    layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    layer.colorspace = colorSpace;
+    CGColorSpaceRelease(colorSpace);
     return layer;
 }
 
@@ -68,6 +71,11 @@ bool victory_window_poll(void *handle) {
         [NSApp updateWindows];
         return window.visible || window.miniaturized;
     }
+}
+
+void *victory_window_layer(void *handle) {
+    NSWindow *window = (__bridge NSWindow *)handle;
+    return (__bridge void *)window.contentView.layer;
 }
 
 void victory_window_close(void *handle) {

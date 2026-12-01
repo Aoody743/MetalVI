@@ -259,6 +259,7 @@ mod tests {
 unsafe extern "C" {
     fn victory_window_open() -> *mut c_void;
     fn victory_window_poll(window: *mut c_void) -> bool;
+    fn victory_window_layer(window: *mut c_void) -> *mut c_void;
     fn victory_window_close(window: *mut c_void);
     fn victory_activity_begin() -> *mut c_void;
     fn victory_activity_end(token: *mut c_void);
@@ -269,9 +270,17 @@ struct Window(NonNull<c_void>);
 impl Window {
     fn open() -> Result<Self> {
         // SAFETY: the native entry calls this on the process main thread.
-        NonNull::new(unsafe { victory_window_open() })
+        let window = NonNull::new(unsafe { victory_window_open() })
             .map(Self)
-            .context("opening AppKit window")
+            .context("opening AppKit window")?;
+        // SAFETY: the window owns its layer and is live on this thread.
+        let layer = unsafe {
+            victory_metal::present::MetalLayer::for_native_layer(
+                victory_window_layer(window.0.as_ptr()) as u64
+            )
+        }?;
+        victory_gpu::set_native_present_layer(Some(layer));
+        Ok(window)
     }
 
     fn poll(&self) -> bool {
@@ -282,6 +291,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        victory_gpu::set_native_present_layer(None);
         // SAFETY: this is the unique owning handle on the main thread.
         unsafe { victory_window_close(self.0.as_ptr()) }
     }

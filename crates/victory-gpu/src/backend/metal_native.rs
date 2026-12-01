@@ -1,9 +1,10 @@
 //! Commands that use the shared Metal encoders directly on macOS.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use victory_metal::clear_resolve::{ClearRect, ClearResolve, ClearTarget, ClearValue};
+use victory_metal::present::{MetalLayer, PresentConverter};
 use victory_metal::render::{PassColor, RenderPass};
 use victory_metal::sys::{
     WMTCommandBufferStatus, WMTLoadAction, WMTPixelFormat, WMTResourceOptions, WMTStoreAction,
@@ -13,6 +14,100 @@ use victory_metal::texture::{Texture, TextureDescriptor};
 use victory_metal::{CommandBuffer, Device, Error, Pool, Queue, Result};
 
 use crate::descriptor::RtvRecord;
+use crate::object::This;
+
+struct Presenter {
+    layer: MetalLayer,
+    converter: Option<Result<PresentConverter>>,
+    presented: u64,
+}
+
+static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
+
+pub fn set_native_present_layer(layer: Option<MetalLayer>) {
+    *PRESENTER.lock().unwrap_or_else(|e| e.into_inner()) = layer.map(|layer| Presenter {
+        layer,
+        converter: None,
+        presented: 0,
+    });
+}
+
+pub(crate) struct Frame {
+    scene: (Texture, u32),
+    overlays: Vec<(Texture, u32)>,
+    requested: usize,
+}
+
+impl Frame {
+    pub(crate) fn from_planes(planes: &[This]) -> Option<Self> {
+        let (&scene, overlays) = planes.split_first()?;
+        Some(Self {
+            scene: crate::resource::native_present_texture(scene)?,
+            overlays: overlays
+                .iter()
+                .filter_map(|&resource| crate::resource::native_present_texture(resource))
+                .collect(),
+            requested: planes.len(),
+        })
+    }
+
+    pub(crate) fn present(self) {
+        if victory_metal::stop::raised() {
+            return;
+        }
+        let _pool = Pool::new();
+        let mut guard = PRESENTER.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some(presenter), Some(backend)) = (guard.as_mut(), backend()) else {
+            return;
+        };
+        let Ok(drawable) = presenter.layer.next_drawable() else {
+            return;
+        };
+        let result: Result<usize> = (|| {
+            let converter = presenter
+                .converter
+                .get_or_insert_with(|| PresentConverter::new(&backend.device))
+                .as_mut()
+                .map_err(|error| error.clone())?;
+            let target = Texture::from_object(drawable.texture()?);
+            let cb = backend.queue.command_buffer()?;
+            let (texture, format) = self.scene;
+            converter.draw(&cb, &texture, format, &target, Default::default())?;
+            let mut encoded = 1;
+            for (texture, format) in self.overlays {
+                match converter.overlay(&cb, &texture, format, &target, Default::default()) {
+                    Ok(()) => encoded += 1,
+                    Err(error) => warn_present(&error),
+                }
+            }
+            cb.present(&drawable);
+            if let Err(error) = commit(&cb) {
+                victory_metal::stop::raise();
+                return Err(error);
+            }
+            Ok(encoded)
+        })();
+        match result {
+            Ok(encoded) => {
+                presenter.presented += 1;
+                if presenter.presented.is_power_of_two() {
+                    tracing::info!(
+                        presented = presenter.presented,
+                        requested = self.requested,
+                        encoded,
+                        "native Metal drawable presented"
+                    );
+                }
+            }
+            Err(error) => warn_present(&error),
+        }
+    }
+}
+
+fn warn_present(error: &Error) {
+    static REPORTED: OnceLock<()> = OnceLock::new();
+    REPORTED.get_or_init(|| tracing::warn!(%error, "native Metal present failed"));
+}
 
 struct NativeMetal {
     device: Device,
