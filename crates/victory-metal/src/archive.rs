@@ -208,7 +208,8 @@ impl PipelineArchive {
     /// added, or any once `after` passed since the last save.
     pub fn should_save(&self, every: u64, after: Duration) -> bool {
         let n = self.unsaved.load(Ordering::Relaxed);
-        n > 0 && (n >= every || self.last_save.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= after)
+        let elapsed = self.last_save.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+        save_threshold_reached(n, elapsed, every, after)
     }
 
     /// Writes the archive (temporary file, then renamed over `path`).
@@ -250,6 +251,31 @@ impl PipelineArchive {
             return Ok(0);
         }
         self.save()
+    }
+
+    /// Bounded, non-blocking normal-exit save. Returns the bytes written on
+    /// success, or a [`ShutdownSkip`] reason when the save is deliberately
+    /// skipped (or failed). Unlike [`Self::flush`] this never queues behind a
+    /// periodic save: if the write lock is held it returns
+    /// [`ShutdownSkip::Busy`] immediately, and an archive already larger than
+    /// `max_bytes` is skipped to avoid a long serialize on the shutdown path
+    /// (the runtime checkpoint already persisted the hot pipelines).
+    ///
+    /// Semantic port of starsix55/rustory-vi@bdb05dea
+    /// `ArchiveSlot::save_for_shutdown` (16 MiB cap + `writing.try_lock`).
+    pub fn flush_for_shutdown(&self, max_bytes: u64) -> std::result::Result<u64, ShutdownSkip> {
+        let unsaved = self.unsaved.load(Ordering::Relaxed);
+        let disk_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        // Probe the write lock without holding the guard across `save`, which
+        // re-acquires it. A held lock means a periodic save is in progress.
+        let lock_held = self.gate.try_write().is_err();
+        if let Some(skip) = shutdown_skip_reason(unsaved, disk_bytes, max_bytes, lock_held) {
+            return Err(skip);
+        }
+        self.save().map_err(|e| {
+            eprintln!("Metal pipeline archive shutdown save failed: {e}");
+            ShutdownSkip::SaveFailed
+        })
     }
 
     /// Makes one pipeline through the archive (see the module docs).
@@ -317,6 +343,53 @@ pub fn add_failures() -> u64 {
 /// Whether an explicit flush has work to write (the idempotency gate).
 fn flush_needed(unsaved: u64) -> bool {
     unsaved > 0
+}
+
+/// Pure periodic-save threshold: pending pipelines, and either the count
+/// threshold `every` reached or `after` elapsed since the last save. The time
+/// branch is the 20 s `MAX_SAVE_DEFER` forced checkpoint: a compile burst that
+/// stays under `every` pipelines still persists once `after` passes.
+fn save_threshold_reached(unsaved: u64, since_last_save: Duration, every: u64, after: Duration) -> bool {
+    unsaved > 0 && (unsaved >= every || since_last_save >= after)
+}
+
+/// Why a normal-exit flush was skipped. Mirrors starsix55/rustory-vi@bdb05dea
+/// `ArchiveSlot::save_for_shutdown`; the exit path must be non-blocking and
+/// bounded because a large archive serialize can collide with the title
+/// watchdog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownSkip {
+    /// Nothing was added since the last save.
+    Clean,
+    /// A periodic save holds the write lock; do not queue behind it at exit.
+    Busy,
+    /// The on-disk archive is already larger than the shutdown cap; its
+    /// serialize would be too slow (the runtime checkpoint kept the hot ones).
+    Oversized,
+    /// The serialize/rename failed after the gate passed.
+    SaveFailed,
+}
+
+/// Pure exit-flush gate. `unsaved` is the pending count, `disk_bytes` the
+/// current archive file size, `max_bytes` the shutdown cap, `lock_held`
+/// whether a save is in progress. Returns `None` when saving may proceed.
+/// Order mirrors upstream: clean first, then the non-blocking lock, then size.
+pub fn shutdown_skip_reason(
+    unsaved: u64,
+    disk_bytes: u64,
+    max_bytes: u64,
+    lock_held: bool,
+) -> Option<ShutdownSkip> {
+    if unsaved == 0 {
+        return Some(ShutdownSkip::Clean);
+    }
+    if lock_held {
+        return Some(ShutdownSkip::Busy);
+    }
+    if disk_bytes > max_bytes {
+        return Some(ShutdownSkip::Oversized);
+    }
+    None
 }
 
 static GLOBAL: RwLock<Option<Arc<PipelineArchive>>> = RwLock::new(None);
@@ -471,5 +544,33 @@ kernel void square(device uint* b [[buffer(0)]], uint i [[thread_position_in_gri
         let second = archive.flush().unwrap();
         assert_eq!(second, 0, "a second flush after a successful save is a no-op");
         install(None);
+    }
+
+    #[test]
+    fn save_threshold_needs_pending_and_count_or_time() {
+        let after = Duration::from_secs(20);
+        // No pending pipelines: never save, even after a long idle.
+        assert!(!save_threshold_reached(0, Duration::from_secs(100), 64, after));
+        // Pending but below the count and before the 20 s defer: wait.
+        assert!(!save_threshold_reached(1, Duration::from_secs(19), 64, after));
+        // Count threshold reached.
+        assert!(save_threshold_reached(64, Duration::ZERO, 64, after));
+        // 20 s forced checkpoint: a small burst persists even under the count.
+        assert!(save_threshold_reached(1, Duration::from_secs(20), 64, after));
+    }
+
+    #[test]
+    fn shutdown_skip_gate_order_and_16mib_boundary() {
+        const MAX: u64 = 16 * 1024 * 1024;
+        // Nothing pending -> clean even with the lock held or a huge file.
+        assert_eq!(shutdown_skip_reason(0, 999, MAX, true), Some(ShutdownSkip::Clean));
+        // Pending + lock busy -> busy (checked before size).
+        assert_eq!(shutdown_skip_reason(3, 0, MAX, true), Some(ShutdownSkip::Busy));
+        // Pending + free lock + over the cap -> oversized.
+        assert_eq!(shutdown_skip_reason(3, MAX + 1, MAX, false), Some(ShutdownSkip::Oversized));
+        // Exactly at the cap is allowed (the upstream test is strictly greater).
+        assert_eq!(shutdown_skip_reason(3, MAX, MAX, false), None);
+        // Small file, free lock, pending -> proceed.
+        assert_eq!(shutdown_skip_reason(3, 1024, MAX, false), None);
     }
 }

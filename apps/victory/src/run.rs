@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::Context;
 
 use crate::{Console, Unimplemented};
 
@@ -156,6 +158,11 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    // T1.2: best-effort bounded save of the Metal pipeline archive on the
+    // normal exit path. The MetalBackend singleton lives in a process-static
+    // OnceLock and is never dropped, and the circuit-breaker `stop()` path is
+    // deliberately not used; `flush` is idempotent and waits at most 6 s.
+    victory_gpu::flush_pipeline_archive();
     Ok(())
 }
 

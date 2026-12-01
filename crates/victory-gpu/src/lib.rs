@@ -83,6 +83,15 @@ pub use backend::metal_mirrors::set_mirror_lifecycle;
 #[cfg(windows)]
 pub use backend::metal::{title_memory_persistent, title_memory_persistent_gone};
 
+/// T1.2: bounded, idempotent, gated process-exit save of the Metal pipeline
+/// archive. The backend singleton is never dropped, so the host calls this on
+/// its normal exit path; it must not be wired to the circuit-breaker `stop()`
+/// / `stop_submissions` (the upstream `tripped()` path skips the flush).
+#[cfg(windows)]
+pub fn flush_pipeline_archive() {
+    backend::metal_archive::flush_for_shutdown();
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn present_count() -> u64 {
     queue::presented()
