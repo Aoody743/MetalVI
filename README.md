@@ -1,7 +1,3 @@
-# WARNING: I HAD USED MORE THAN 5 BILLION TOKENS (CLAUDE OPUS 5.5, WORTH MORE THAN 3000$) TO FOCUS ON THIS PROJECT, IT IS A TOTAL DISASTER, PLEASE CONSIDER THOSE PORTING PROJECTS CAREFULLY!!!
-
-
-
 <p align="center"><img src="docs/images/metalvi-icon.svg" alt="MetalVI" width="420"></p>
 
 <h1 align="center">MetalVI</h1>
@@ -49,6 +45,15 @@ Where the time goes: the GPU's own work is about 260–430 ms a frame. Most of t
 The bar, on this machine (M1 Max, 24-core GPU, 64 GB): **5–7 fps** with real indirect light and shadows, no Wine, and no out-of-memory kill on a 16 GB or 32 GB Mac. The best result reported on the same hardware is about 6–7 fps with ray tracing on (Maré, a private native port). That is the pace this project is building toward. It is not the pace today.
 
 > ⚠️ **Safety:** experimental Metal paths have frozen whole Macs before (GPU work that ran for seconds; once a kernel panic). Game runs now go through a supervisor with a GPU-time fuse, clamped indirect arguments, loop budgets, a GPU stop word and a hang watch, and no recent run has frozen the machine. Still, **don't run the full game on a Mac that holds work you care about.**
+
+## How we got here
+
+| When | What changed |
+| --- | --- |
+| Nov 24–25, 2026 | The first Mac port of VIctory used Wine, Rosetta 2 and Apple's D3DMetal. Early 3D frames took about nine seconds: the PC graphics path kept copying memory that the console and Mac could both share with the GPU. |
+| Nov 25–27 | Our first Metal backend handed game memory directly to the GPU. It still relied on PC D3D12 to prepare draws, inheriting descriptor mirrors, shadow copies and submission stalls. |
+| Nov 27–29 | Long GPU batches froze the machine, so GPU safety came first. The independently tested execution layer and Metal draw-preparation path became the default, taking the old D3D12 host out of the draw path. |
+| Nov 30–Dec 1 | Work shifted to queue ordering, dispatch timing and picture regressions. The next step is to keep this renderer and remove the Windows/D3D12 scaffolding that keeps the process in Wine. |
 
 ## How it works
 
@@ -287,16 +292,43 @@ Built on the work of:
 - **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)**: the original loader, HLE runtime, D3D12 translator and RDNA2 shader recompiler.
 - **[3Shain/dxmt](https://github.com/3Shain/dxmt)**: the `winemetal` layer that `victorymetal` is forked from.
 - **[pragyaangaur/VIctory-macOS](https://github.com/pragyaangaur/VIctory-macOS)**: the masked-store patch, the hang-watchdog patch, and the Wine metadata and remap fixes (GPL-3.0).
-- **[LakshanSivakumar/Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS)**: an earlier native macOS host we have drawn on (GPL-3.0).
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, **[JoshuuDev/victory-amd](https://github.com/JoshuuDev/victory-amd)**, **[Zettrox/ztrx](https://github.com/Zettrox/ztrx)**: shader, descriptor, texture, DirectStorage and pipeline work.
-- **halfwave50**, **64bitMango**, **Ahmet-Dedeler** and the other Mac forks, whose published measurements and fixes we compare against and port from.
-- Contributors to this repository, including RawCannedSushi (hang-watch phase publication).
-- Design references (ideas only): xcl, TomBox, five-star-recomp, KosmicKrisp, MoltenVK, Mullion, Mesa RADV.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork MetalVI branched from.
+- **`LakshanSivakumar/Native-Victory-macOS`**: platform and native loader code ([import record](https://github.com/Aoody743/MetalVI/commit/a7c8789)).
+- **[MetalVI contributors](https://github.com/Aoody743/MetalVI/graphs/contributors)**, including RawCannedSushi and Apokalypser.
 
-Developed with AI assistance: Claude Code (Claude Opus 5.5, Claude Sonnet 5.5) for planning and most of the porting; Codex (GPT-6.2 Sol) for development; Antigravity (Gemini 4 Neon, Gemini 4 Hydrogen) for the initial setup; Deepseek V4.1 Flash for research and routine work.
+The [full credits and source list](docs/credits.md) separates work in this tree from prospective ports and research references.
 
 Earlier versions of this README: [2026-12-01](docs/archive/README-2026-12-01.md) · [2026-11-29](docs/archive/README-2026-11-29.md) · [2026-11-27](docs/archive/README-2026-11-27.md).
 
 ---
+
+## AI development workflow
+
+```mermaid
+flowchart TB
+    subgraph P["Planning layer"]
+        direction LR
+        A["GPT-6 Astra"]
+        C["Claude Opus 5.5"]
+        G["Gemini 4 Neon"]
+    end
+    A --> T["One task card<br/>Scope · sources · acceptance"]
+    C --> T
+    G --> T
+    T --> E["Execution layer<br/>DeepSeek V4 Flash · dedicated branch"]
+    K["Project constraints<br/>Verify licences · no game-derived files<br/>Keep the renderer and GPU fuse<br/>No permanent switches or early profile change<br/>Supervised runs, one at a time, ≤300 s"] --> E
+    E --> V["Verification<br/>macOS + Windows builds · offline checks first"]
+    V -->|Pass| M["Maintainer review<br/>Diff · test results · merge decision"]
+    V -->|Fail| F["Return evidence<br/>Stop after two attempts at the same blocker"]
+    F -.-> T
+    classDef plan fill:#ffe7ec,stroke:#db647e,color:#341b2a
+    classDef exec fill:#eadfff,stroke:#8953d1,color:#251838
+    classDef gate fill:#e9edf4,stroke:#8793a8,color:#202834
+    class A,C,G plan
+    class E exec
+    class T,K,V,M,F gate
+```
+
+This is the development workflow, not part of the runtime. `deepseek-v4-flash` is the project's execution-model label; DeepSeek lists it as a legacy alias for V4.1 Flash on its [hosted API](https://api-docs.deepseek.com/).
 
 <sub>Keywords: GTA 6 Mac, GTA VI macOS, Grand Theft Auto VI Apple Silicon, M1 M2 M3 M4 M5, Metal backend, D3D12.X, Metal Shader Converter, Xbox Series X|S compatibility layer, RDNA2 shader recompiler, Rosetta 2, pure arm64, iPad, iPhone, zero-copy unified memory, native macOS host, open source.</sub>

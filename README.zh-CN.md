@@ -46,6 +46,15 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Metal �
 
 > ⚠️ **安全提示：** 实验性的 Metal 路径曾经让整台 Mac 卡死：GPU 工作一跑好几秒，有一次直接内核 panic。现在每局游戏都经过监督脚本运行，带 GPU 时间熔断、间接参数钳位、循环预算、GPU 停止字和卡死检测，最近的运行没有再卡死过机器。即便如此，**请不要在存着重要工作的 Mac 上跑完整游戏。**
 
+## 项目沿革
+
+| 时间 | 发生了什么 |
+| --- | --- |
+| 2026 年 11 月 24–25 日 | 第一版把 VIctory 搬进 Wine，CPU 走 Rosetta 2，图形走 Apple 的 D3DMetal。早期 3D 每帧约九秒：PC 图形路径还在反复复制主机和 Mac 本可与 GPU 共享的内存。 |
+| 11 月 25–27 日 | 第一版 Metal 后端把游戏内存直接交给 GPU，但仍依赖 PC D3D12 准备绘制，所以描述符镜像、影子拷贝和提交停顿都还在。 |
+| 11 月 27–29 日 | 长 GPU 批次让机器卡死后，先补安全机制，再把能独立测试的执行层和 Metal 绘制准备路径设为默认。绘制不再经过旧的 PC D3D12 宿主。 |
+| 11 月 30 日至 12 月 1 日 | 开始收口队列排序、GPU 调度耗时和画面回归。下一步保留这套渲染器，拆掉让进程还留在 Wine 里的 Windows/D3D12 脚手架。 |
+
 ## 工作原理
 
 Xbox Series 版对 GPU 说的是 **D3D12.X**。MetalVI 自己实现主机的系统库，重编译主机 GPU 的 RDNA2 着色器，再用自己的后端把这些 D3D12.X 调用变成 **Metal**（`victory-gpu` 的 Metal 后端、`victory-metal`、`native/victorymetal`）。这条路上没有 Apple 的 D3DMetal，也没有先译成 PC 版 D3D12。
@@ -286,16 +295,43 @@ MetalVI 采用 **GPL-3.0-or-later**（见 [LICENSE](LICENSE)）。`native/victor
 - **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)**：最初的加载器、HLE 运行时、D3D12 翻译器和 RDNA2 着色器重编译器。
 - **[3Shain/dxmt](https://github.com/3Shain/dxmt)**：`victorymetal` 所基于的 `winemetal` 层。
 - **[pragyaangaur/VIctory-macOS](https://github.com/pragyaangaur/VIctory-macOS)**：掩码存储补丁、卡死看门狗补丁，以及 Wine 元数据和重映射修复（GPL-3.0）。
-- **[LakshanSivakumar/Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS)**：我们参考过的一个原生 macOS 宿主（GPL-3.0）。
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**、**[JoshuuDev/victory-amd](https://github.com/JoshuuDev/victory-amd)**、**[Zettrox/ztrx](https://github.com/Zettrox/ztrx)**：着色器、描述符、贴图、DirectStorage 和管线方面的工作。
-- **halfwave50**、**64bitMango**、**Ahmet-Dedeler** 以及其他 Mac 分支：我们拿它们公开的测量结果做对比，也移植它们的修复。
-- 本仓库的贡献者，包括 RawCannedSushi（卡死检测阶段发布）。
-- 设计参考（只借鉴思路）：xcl、TomBox、five-star-recomp、KosmicKrisp、MoltenVK、Mullion、Mesa RADV。
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**：MetalVI 从这个分支开始。
+- **`LakshanSivakumar/Native-Victory-macOS`**：平台与原生加载器代码（[移植记录](https://github.com/Aoody743/MetalVI/commit/a7c8789)）。
+- **[MetalVI 贡献者](https://github.com/Aoody743/MetalVI/graphs/contributors)**，包括 RawCannedSushi 和 Apokalypser。
 
-开发中使用了 AI 辅助：Claude Code（Claude Opus 5.5、Claude Sonnet 5.5）负责规划和大部分移植工作；Codex（GPT-6.2 Sol）参与开发；Antigravity（Gemini 4 Neon、Gemini 4 Hydrogen）负责最初的搭建；Deepseek V4.1 Flash 负责调研和日常事务。
+[完整致谢与来源清单](docs/credits.md)分别列出已经采用的工作、候选移植来源和调研参考。
 
 README 的旧版本：[2026-12-01](docs/archive/README-2026-12-01.zh-CN.md) · [2026-11-29](docs/archive/README-2026-11-29.zh-CN.md) · [2026-11-27](docs/archive/README-2026-11-27.zh-CN.md)。
 
 ---
+
+## AI 开发工作流
+
+```mermaid
+flowchart TB
+    subgraph P["规划层"]
+        direction LR
+        A["GPT-6 Astra"]
+        C["Claude Opus 5.5"]
+        G["Gemini 4 Neon"]
+    end
+    A --> T["一张任务卡<br/>范围 · 来源 · 验收"]
+    C --> T
+    G --> T
+    T --> E["执行层<br/>DeepSeek V4 Flash · 独立分支"]
+    K["约束系统<br/>核对许可 · 不提交游戏衍生文件<br/>保留渲染器和 GPU 熔断<br/>不加长期行为开关，不提前切换默认配置<br/>跑局有监督，全局串行，每局 ≤300 秒"] --> E
+    E --> V["验收<br/>检查 macOS 和 Windows 构建 · 先做离线测试"]
+    V -->|通过| M["维护者复核<br/>改动 · 测试结果 · 合并决定"]
+    V -->|未通过| F["带证据回报<br/>同一阻塞两轮仍不过就停"]
+    F -.-> T
+    classDef plan fill:#ffe7ec,stroke:#db647e,color:#341b2a
+    classDef exec fill:#eadfff,stroke:#8953d1,color:#251838
+    classDef gate fill:#e9edf4,stroke:#8793a8,color:#202834
+    class A,C,G plan
+    class E exec
+    class T,K,V,M,F gate
+```
+
+这套流程只用于开发，不属于运行时。`deepseek-v4-flash` 是项目沿用的执行模型名，在 [DeepSeek 官方 API](https://api-docs.deepseek.com/zh-cn/) 上已是 V4.1 Flash 的兼容别名。
 
 <sub>关键词：GTA 6 Mac、GTA VI macOS、Grand Theft Auto VI Apple Silicon、M1 M2 M3 M4 M5、Metal 后端、D3D12.X、Metal Shader Converter、Xbox Series X|S 兼容层、RDNA2 着色器重编译、Rosetta 2、纯 arm64、iPad、iPhone、统一内存零拷贝、原生 macOS 宿主、开源。</sub>
