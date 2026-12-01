@@ -206,7 +206,7 @@ impl RtvRecord {
 
     /// The render target view's description words (format, dimension,
     /// then the dimension's fields), as the host gets them.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn target_words(&self) -> Option<[u32; 6]> {
         self.host_desc(4)
     }
@@ -220,7 +220,7 @@ impl RtvRecord {
     /// The description words as a host type, the format as the host has it.
     /// Without one, a typeless host copy gets a 2D view (`dimension`) in
     /// the title's format, which the host needs spelled out.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn host_desc<T>(&self, dimension: u32) -> Option<T> {
         assert!(size_of::<T>() <= size_of::<[u32; 6]>());
         let mut words = if self.described != 0 {

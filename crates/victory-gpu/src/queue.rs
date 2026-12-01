@@ -467,6 +467,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         sink.record(crate::sink::SinkCommand::Submit { lists: count });
         let _ = sink.flush();
     }
+    #[cfg(target_os = "macos")]
+    if !this.is_null() {
+        // SAFETY: the caller supplies `count` live command lists.
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        queue(this).native.submit(lists.iter().copied().filter(|list| !list.is_null())
+            .flat_map(crate::list::native_commands).collect());
+    }
     // Metal ops run with their lists, after the same waits (held below, or
     // at once when nothing holds the submission). Without a host GPU they
     // run now.

@@ -1,0 +1,251 @@
+//! Commands that use the shared Metal encoders directly on macOS.
+
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use victory_metal::clear_resolve::{ClearRect, ClearResolve, ClearTarget, ClearValue};
+use victory_metal::render::{PassColor, RenderPass};
+use victory_metal::sys::{
+    WMTCommandBufferStatus, WMTLoadAction, WMTPixelFormat, WMTResourceOptions, WMTStoreAction,
+    WMTTextureType, WMTTextureUsage,
+};
+use victory_metal::texture::{Texture, TextureDescriptor};
+use victory_metal::{CommandBuffer, Device, Error, Pool, Queue, Result};
+
+use crate::descriptor::RtvRecord;
+
+struct NativeMetal {
+    device: Device,
+    queue: Queue,
+    clears: OnceLock<Result<ClearResolve>>,
+}
+
+fn backend() -> Option<&'static NativeMetal> {
+    static BACKEND: OnceLock<Result<NativeMetal>> = OnceLock::new();
+    if !victory_metal::sys::available() {
+        return None;
+    }
+    BACKEND
+        .get_or_init(|| {
+            let device = Device::first()?;
+            let queue = device.new_queue(4)?;
+            Ok(NativeMetal {
+                device,
+                queue,
+                clears: OnceLock::new(),
+            })
+        })
+        .as_ref()
+        .ok()
+}
+
+#[derive(Clone)]
+pub(crate) struct Command {
+    texture: Texture,
+    pixel: WMTPixelFormat,
+    color: [f32; 4],
+    rects: Vec<ClearRect>,
+}
+
+impl Command {
+    pub(crate) fn clear(record: RtvRecord, color: [f32; 4], rects: Vec<ClearRect>) -> Option<Self> {
+        let words = record.target_words()?;
+        if words[1] != 4 || words[2] != 0 || words[3] != 0 {
+            return None;
+        }
+        let pixel = WMTPixelFormat(super::metal_map::map_pixel_format(words[0] as i32)? as u32);
+        let _pool = Pool::new();
+        let backend = backend()?;
+        let texture = crate::resource::native_texture(record.resource, |desc| {
+            if desc.dimension != 3
+                || desc.depth_or_array_size != 1
+                || desc.mip_levels != 1
+                || desc.sample_count != 1
+                || desc.flags & 1 == 0
+                || desc.flags & 2 != 0
+            {
+                return None;
+            }
+            let format = crate::resource::target_format(crate::resource::pc_format(desc.format));
+            let base = WMTPixelFormat(super::metal_map::map_pixel_format(format as i32)? as u32);
+            backend
+                .device
+                .new_texture(&TextureDescriptor {
+                    pixel_format: base,
+                    width: u32::try_from(desc.width).ok()?,
+                    height: desc.height,
+                    usage: WMTTextureUsage(1 | 4),
+                    type_: WMTTextureType::WMTTextureType2D,
+                    options: WMTResourceOptions::WMTResourceStorageModePrivate,
+                    ..Default::default()
+                })
+                .ok()
+        })?;
+        if texture.pixel_format() != pixel {
+            return None;
+        }
+        Some(Self {
+            texture,
+            pixel,
+            color,
+            rects,
+        })
+    }
+
+    fn encode(&self, backend: &NativeMetal, cb: &CommandBuffer) -> Result<()> {
+        if self.rects.is_empty() {
+            let mut pass = RenderPass {
+                width: self.texture.width() as u32,
+                height: self.texture.height() as u32,
+                samples: 1,
+                ..Default::default()
+            };
+            pass.colors[0] = Some(PassColor {
+                texture: &self.texture,
+                level: 0,
+                slice: 0,
+                load: WMTLoadAction::WMTLoadActionClear,
+                store: WMTStoreAction::WMTStoreActionStore,
+                clear: victory_metal::clear_resolve::d3d_clear_color(
+                    self.pixel,
+                    self.color.map(f64::from),
+                ),
+            });
+            return cb.render_pass_with(&pass, &[]);
+        }
+        let clears = backend
+            .clears
+            .get_or_init(|| ClearResolve::new(&backend.device))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        clears.clear_rects(
+            cb,
+            &ClearTarget {
+                texture: &self.texture,
+                pixel_format: self.pixel,
+                level: 0,
+                slice: 0,
+                samples: 1,
+            },
+            &self.rects,
+            ClearValue::Color(self.color),
+        )
+    }
+}
+
+pub(crate) fn submit(commands: &[Command]) {
+    if victory_metal::stop::raised() {
+        return;
+    }
+    let _pool = Pool::new();
+    let result = (|| {
+        let backend = backend().ok_or_else(|| Error("no native Metal queue".into()))?;
+        let cb = backend.queue.command_buffer()?;
+        for command in commands {
+            command.encode(backend, &cb)?;
+        }
+        commit(&cb)
+    })();
+    if let Err(error) = result {
+        victory_metal::stop::raise();
+        tracing::error!(%error, "Metal safety stop: native submission failed");
+    }
+}
+
+fn commit(cb: &CommandBuffer) -> Result<()> {
+    let limit_ms = std::env::var("VICTORY_METAL_FUSE_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1500);
+    let limit = Duration::from_millis(limit_ms);
+    let started = Instant::now();
+    cb.commit();
+    loop {
+        match cb.status() {
+            WMTCommandBufferStatus::WMTCommandBufferStatusCompleted => return Ok(()),
+            WMTCommandBufferStatus::WMTCommandBufferStatusError => return cb.wait(),
+            _ if started.elapsed() >= limit => {
+                return Err(Error(
+                    "native command buffer exceeded the GPU wait limit".into(),
+                ));
+            }
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn native_clear_preserves_pixels_outside_the_clear_rect() {
+        let _pool = Pool::new();
+        let backend = backend().expect("native Metal backend");
+        let pixel = WMTPixelFormat::WMTPixelFormatRGBA8Unorm;
+        let texture = backend
+            .device
+            .new_texture(&TextureDescriptor {
+                pixel_format: pixel,
+                width: 4,
+                height: 4,
+                usage: WMTTextureUsage(1 | 4),
+                type_: WMTTextureType::WMTTextureType2D,
+                options: WMTResourceOptions::WMTResourceStorageModePrivate,
+                ..Default::default()
+            })
+            .unwrap();
+        let commands = [
+            Command {
+                texture: texture.clone(),
+                pixel,
+                color: [1., 0., 0., 1.],
+                rects: vec![],
+            },
+            Command {
+                texture: texture.clone(),
+                pixel,
+                color: [0., 1., 0., 1.],
+                rects: vec![ClearRect {
+                    left: 1,
+                    top: 1,
+                    right: 3,
+                    bottom: 3,
+                }],
+            },
+        ];
+        submit(&commands);
+        assert!(!victory_metal::stop::raised());
+        let (readback, ptr) = backend.device.shared_buffer_mapped(&[0; 4 * 256]).unwrap();
+        let cb = backend.queue.command_buffer().unwrap();
+        let mut blit = cb.blit_encoder().unwrap();
+        blit.copy_from_texture_to_buffer(
+            &texture,
+            0,
+            0,
+            [0, 0, 0],
+            [4, 4, 1],
+            &readback,
+            0,
+            256,
+            1024,
+        );
+        blit.finish();
+        commit(&cb).unwrap();
+        // SAFETY: the completed blit wrote to this still-live shared buffer.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, 4 * 256) };
+        for y in 0..4 {
+            for x in 0..4 {
+                let at = y * 256 + x * 4;
+                let green = (1..3).contains(&x) && (1..3).contains(&y);
+                let expected = if green {
+                    [0, 255, 0, 255]
+                } else {
+                    [255, 0, 0, 255]
+                };
+                assert_eq!(&bytes[at..at + 4], &expected, "pixel {x},{y}");
+            }
+        }
+    }
+}

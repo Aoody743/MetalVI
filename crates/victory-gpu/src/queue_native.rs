@@ -3,10 +3,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fence::FenceRef;
+use crate::backend::metal_native::{self, Command};
 
 enum Entry {
     Wait(FenceRef, u64),
     Signal(FenceRef, u64),
+    Submit(Vec<Command>),
 }
 
 type Waiting = HashMap<u64, VecDeque<Entry>>;
@@ -26,6 +28,12 @@ impl NativeQueue {
 
     pub(super) fn signal(&self, fence: FenceRef, value: u64) {
         self.append(Entry::Signal(fence, value));
+    }
+
+    pub(super) fn submit(&self, commands: Vec<Command>) {
+        if !commands.is_empty() {
+            self.append(Entry::Submit(commands));
+        }
     }
 
     fn append(&self, entry: Entry) {
@@ -62,8 +70,10 @@ fn drain(queues: &mut Waiting) {
                 {
                     return true;
                 }
-                if let Some(Entry::Signal(fence, value)) = pending.pop_front() {
-                    fence.set(value);
+                match pending.pop_front() {
+                    Some(Entry::Signal(fence, value)) => fence.set(value),
+                    Some(Entry::Submit(commands)) => metal_native::submit(&commands),
+                    _ => {}
                 }
                 advanced = true;
             }

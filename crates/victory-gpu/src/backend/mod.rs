@@ -44,6 +44,8 @@ pub mod metal_writeback;
 pub mod metal_copy;
 // P2: graphics pipeline state → Metal descriptions (F7).
 pub mod metal_render_map;
+#[cfg(target_os = "macos")]
+pub(crate) mod metal_native;
 #[cfg(windows)]
 pub mod metal_warm;
 // Lead B: the probes' indirect light without rays (VICTORY_AMBIENT).

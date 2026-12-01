@@ -623,6 +623,11 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     (format != own && format != target_format(own)).then_some(own)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn view_format(this: This) -> Option<u32> {
+    (!this.is_null()).then(|| pc_format(resource(this).desc.format))
+}
+
 /// Depth formats with their typeless family: depth textures that shaders
 /// read are made typeless on the host, which only allows views of
 /// typeless depth resources.
@@ -1126,6 +1131,8 @@ struct Resource {
     /// access, the colour texture shaders write instead ([`Twin`]).
     #[cfg(windows)]
     host: Hosted,
+    #[cfg(target_os = "macos")]
+    native_texture: std::sync::OnceLock<Option<victory_metal::texture::Texture>>,
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1836,6 +1843,18 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn native_texture(
+    this: This,
+    make: impl FnOnce(ResourceDesc) -> Option<victory_metal::texture::Texture>,
+) -> Option<victory_metal::texture::Texture> {
+    if this.is_null() {
+        return None;
+    }
+    let resource = resource(this);
+    resource.native_texture.get_or_init(|| make(resource.desc)).clone()
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {
@@ -1913,6 +1932,8 @@ fn hand_out_resource(
         heap,
         heap_flags,
         backing,
+        #[cfg(target_os = "macos")]
+        native_texture: std::sync::OnceLock::new(),
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),

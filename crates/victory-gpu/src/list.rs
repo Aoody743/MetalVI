@@ -119,6 +119,8 @@ struct List {
     /// preallocated, reset with the list. The recording thread owns the put
     /// cursor; the submit thread decodes the whole block back, so no lock.
     records: crate::record::RecordArea,
+    #[cfg(target_os = "macos")]
+    native_commands: std::sync::Mutex<Vec<crate::backend::metal_native::Command>>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
@@ -703,6 +705,8 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         records: crate::record::RecordArea::new(),
+        #[cfg(target_os = "macos")]
+        native_commands: std::sync::Mutex::new(Vec::new()),
         #[cfg(windows)]
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
@@ -796,6 +800,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // SAFETY: the title passes one of our lists, and neither records into it
     // nor submits it during its reset.
     unsafe { &mut *this.cast_mut().cast::<List>() }.records.reset();
+    #[cfg(target_os = "macos")]
+    // SAFETY: the caller supplied a live list and reset excludes recording.
+    unsafe { &*this.cast::<List>() }.native_commands.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
@@ -1594,8 +1601,33 @@ extern "system" fn clear_rtv(
             metal_clear(this, record, false, Some(color.map(f64::from)), None, None, metal_rects(rects));
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let Some(record) = crate::descriptor::rtv_record(handle) else { return };
+        // SAFETY: the title supplies four floats and `count` rectangles.
+        let Some(&color) = (unsafe { color.as_ref() }) else { return };
+        if count > 0 && rects.is_null() {
+            return;
+        }
+        let rects = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(rects, count as usize) } };
+        let rects = rects.iter().map(|r| victory_metal::clear_resolve::ClearRect {
+            left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+        }).collect();
+        if let Some(command) = crate::backend::metal_native::Command::clear(record, color, rects) {
+            // SAFETY: the title supplied one of our live lists.
+            let list = unsafe { &*this.cast::<List>() };
+            list.native_commands.lock().unwrap_or_else(|e| e.into_inner()).push(command);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, handle, color, count, rects);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn native_commands(this: This) -> Vec<crate::backend::metal_native::Command> {
+    // SAFETY: `execute` supplies a live list.
+    let list = unsafe { &*this.cast::<List>() };
+    list.native_commands.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// A whole-view clear on Metal too (`VICTORY_METAL_DRAW=1`), recorded into
