@@ -515,3 +515,157 @@ fn csv_path() -> Option<std::path::PathBuf> {
     })
     .clone()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The module shares one global STATE map and COUNTERS set; the host tests
+    // run in parallel, so serialize them on this lock to keep fresh_state()
+    // resets from interleaving with another test's assertions.
+    static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn shape(memory: u64, bytes: u64, format: u32, mips: u32) -> ShapeKey {
+        ShapeKey { memory, bytes, format, mips, size: [4, 4, 1] }
+    }
+
+    fn fresh_state() -> std::sync::MutexGuard<'static, ()> {
+        let serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_FORCE.store(true, Ordering::Relaxed);
+        with_state(|map| map.clear());
+        for c in &COUNTERS.dirty_marks {
+            c.store(0, Ordering::Relaxed);
+        }
+        for c in [
+            &COUNTERS.versions,
+            &COUNTERS.pending,
+            &COUNTERS.refills,
+            &COUNTERS.volatile,
+            &COUNTERS.lazy_refills,
+            &COUNTERS.volatile_skips,
+            &COUNTERS.waiting_skips,
+            &COUNTERS.reuse_dropped,
+            &COUNTERS.binds,
+            &COUNTERS.recheck_compared,
+            &COUNTERS.recheck_refills,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+        serial
+    }
+
+    #[test]
+    fn record_lifecycle_fill_dirty_then_refill() {
+        let _serial = fresh_state();
+        let handle = 100;
+        let sh = shape(0x1000, 256, 7, 1);
+        let fp = fingerprint(&[1u8; 256]);
+        note_fill(handle, 7, sh, fp);
+        mark_dirty(handle, WriterClass::CpuStream, 0x1000);
+
+        // First bind: dirty, but the change fingerprint has only been seen once.
+        let now1 = fingerprint(&[2u8; 256]);
+        assert_eq!(
+            bind_check(handle, 7, &sh, 1, Some(now1)),
+            BindDecision::WaitingSkip
+        );
+        // Second identical look: settled → refill candidate.
+        assert_eq!(
+            bind_check(handle, 7, &sh, 2, Some(now1)),
+            BindDecision::RefillCandidate
+        );
+        report_refill(handle, now1);
+
+        let rec = with_state(|map| map.get(&handle).cloned().unwrap());
+        assert_eq!(rec.version, 1);
+        assert!(!rec.dirty);
+        assert_eq!(rec.refills, 1);
+        // Clean after the refill.
+        assert_eq!(bind_check(handle, 7, &sh, 3, Some(now1)), BindDecision::Clean);
+    }
+
+    #[test]
+    fn reuse_same_address_different_resource_drops_record() {
+        let _serial = fresh_state();
+        let handle = 200;
+        let sh = shape(0x2000, 256, 7, 1);
+        let old = fingerprint(&[1u8; 256]);
+        note_fill(handle, 9, sh, old);
+        mark_dirty(handle, WriterClass::CpuStream, 0x2000);
+
+        // The streaming pool handed the same address to another title
+        // resource: the Metal handle now fronts resource 12, not 9. The
+        // identity mismatch drops the old record; its content is never
+        // refilled back onto the new texture.
+        let swapped = fingerprint(&[9u8; 256]);
+        assert_ne!(swapped, old);
+        assert_eq!(
+            bind_check(handle, 12, &sh, 5, Some(swapped)),
+            BindDecision::DroppedReused
+        );
+        assert!(with_state(|map| !map.contains_key(&handle)));
+        assert_eq!(COUNTERS.reuse_dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn half_written_copy_is_not_refilled() {
+        let _serial = fresh_state();
+        let handle = 300;
+        let sh = shape(0x3000, 256, 7, 1);
+        let fp = fingerprint(&[1u8; 256]);
+        note_fill(handle, 3, sh, fp);
+        mark_dirty(handle, WriterClass::GpuUav, 3);
+
+        // Still being written: two different fingerprints in a row → Waiting,
+        // never Refill.
+        let a = fingerprint(&[2u8; 256]);
+        let b = fingerprint(&[3u8; 256]);
+        assert_eq!(bind_check(handle, 3, &sh, 1, Some(a)), BindDecision::WaitingSkip);
+        assert_eq!(bind_check(handle, 3, &sh, 2, Some(b)), BindDecision::WaitingSkip);
+        // Only the same twice in a row settles.
+        assert_eq!(bind_check(handle, 3, &sh, 3, Some(b)), BindDecision::RefillCandidate);
+    }
+
+    #[test]
+    fn shape_mismatch_is_a_drop_even_at_same_address() {
+        let _serial = fresh_state();
+        let handle = 400;
+        let sh = shape(0x4000, 256, 7, 1);
+        let fp = fingerprint(&[1u8; 256]);
+        note_fill(handle, 4, sh, fp);
+        // Another texture at the same address but bigger / different format.
+        let other = shape(0x4000, 512, 10, 2);
+        assert_eq!(
+            bind_check(handle, 4, &other, 1, Some(fp)),
+            BindDecision::DroppedReused
+        );
+        assert!(with_state(|map| !map.contains_key(&handle)));
+    }
+
+    #[test]
+    fn volatile_memory_is_left_alone() {
+        let _serial = fresh_state();
+        let handle = 500;
+        let sh = shape(0x5000, 256, 7, 1);
+        let fp = fingerprint(&[1u8; 256]);
+        note_fill(handle, 5, sh, fp);
+        // Simulate the threshold already reached.
+        with_state(|map| map.get_mut(&handle).unwrap().refills = MOST_REFILLS);
+        mark_dirty(handle, WriterClass::CpuStream, 0x5000);
+        let a = fingerprint(&[2u8; 256]);
+        assert_eq!(bind_check(handle, 5, &sh, 1, Some(a)), BindDecision::WaitingSkip);
+        assert_eq!(bind_check(handle, 5, &sh, 2, Some(a)), BindDecision::VolatileSkip);
+        assert!(with_state(|map| map.get(&handle).unwrap().volatile));
+    }
+
+    #[test]
+    fn forget_resource_removes_only_that_resource() {
+        let _serial = fresh_state();
+        let sh = shape(0x6000, 256, 7, 1);
+        note_fill(1, 11, sh, fingerprint(&[1u8; 256]));
+        note_fill(2, 12, sh, fingerprint(&[2u8; 256]));
+        forget_resource(11);
+        assert!(with_state(|map| !map.contains_key(&1)));
+        assert!(with_state(|map| map.contains_key(&2)));
+    }
+}
