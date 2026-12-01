@@ -99,6 +99,13 @@ fn resolve_target(getenv: &impl Fn(&str) -> Option<OsString>) -> ArchiveTarget {
 /// platform user cache `victory/cache/metal` (mirrors victory-core's default
 /// cache dir so default-on works with no environment set).
 fn default_archive_dir() -> Option<PathBuf> {
+    let raw = default_archive_dir_raw()?;
+    normalize_default_dir(raw)
+}
+
+/// Raw cache directory resolved from the environment, before Wine DOS->unix
+/// normalization.
+fn default_archive_dir_raw() -> Option<PathBuf> {
     let nonempty = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(d) = nonempty(std::env::var_os("VICTORY_METAL_CACHE")) {
         return Some(d);
@@ -116,6 +123,24 @@ fn default_archive_dir() -> Option<PathBuf> {
         return Some(h.join(".cache").join("victory").join("cache").join("metal"));
     }
     None
+}
+
+/// B1: normalize the resolved default directory for the Metal FFI. Unix and
+/// `Z:` paths pass through; a `C:\`-style drive path is mapped to
+/// `<WINEPREFIX>/drive_<letter>/...`. Without WINEPREFIX we do not guess a
+/// prefix: warn and disable the archive so the backend keeps compiling.
+fn normalize_default_dir(dir: PathBuf) -> Option<PathBuf> {
+    let wineprefix = std::env::var_os("WINEPREFIX").map(PathBuf::from);
+    match victory_metal::archive::dos_to_unix(&dir, wineprefix.as_deref()) {
+        Some(unix) => Some(PathBuf::from(unix)),
+        None => {
+            tracing::warn!(
+                dir = %dir.display(),
+                "Metal pipeline archive default directory is not on Z: and WINEPREFIX is unset; archive disabled (continuing to compile)"
+            );
+            None
+        }
+    }
 }
 
 /// Readable device slug: lowercase ASCII alphanumerics, other chars `-`,

@@ -104,6 +104,42 @@ pub fn unix_path(path: &Path) -> Option<String> {
     None
 }
 
+/// B1: normalize a Windows/Wine default-directory path to the unix form the
+/// Metal FFI accepts. `/`-prefixed paths pass through unchanged; Wine's `Z:`
+/// root maps to the unix root (same as [`unix_path`]); any other drive
+/// (`C:\`, `D:\`, ...) is mapped under `<wineprefix>/drive_<lower-letter>/...`.
+/// A non-`Z:` drive without a `wineprefix` returns `None` (the caller must not
+/// guess a prefix). This does NOT relax [`unix_path`]/[`c_path`]: those still
+/// accept only unix and `Z:` paths, and the `C:\` guard test stays in place.
+pub fn dos_to_unix(path: &Path, wineprefix: Option<&Path>) -> Option<String> {
+    let s = path.to_str()?;
+    if s.starts_with('/') {
+        return Some(s.to_owned());
+    }
+    let b = s.as_bytes();
+    if b.len() < 2 || b[1] != b':' {
+        return None;
+    }
+    let drive = b[0].to_ascii_lowercase() as char;
+    // Drop the `C:` prefix and any leading slash/backslash, then normalize
+    // separators to `/`.
+    let rest = s[2..].trim_start_matches(['\\', '/']).replace('\\', "/");
+    if drive == 'z' {
+        // Wine's Z: drive is the unix root; keep the prior unix_path shape.
+        return Some(format!("/{rest}"));
+    }
+    let prefix = wineprefix?.to_str()?;
+    if prefix.is_empty() {
+        return None;
+    }
+    let prefix = prefix.trim_end_matches('/');
+    if rest.is_empty() {
+        Some(format!("{prefix}/drive_{drive}"))
+    } else {
+        Some(format!("{prefix}/drive_{drive}/{rest}"))
+    }
+}
+
 /// The path this (Windows) process can open for a unix or Windows path.
 fn windows_path(path: &Path) -> PathBuf {
     match path.to_str() {
@@ -945,5 +981,41 @@ kernel void square(device uint* b [[buffer(0)]], uint i [[thread_position_in_gri
         assert!(claim_sidecar(&mut handled, p));
         assert!(!claim_sidecar(&mut handled, p), "same path only once per launch");
         assert!(claim_sidecar(&mut handled, Path::new("/cache/bar.metalar")));
+    }
+
+    #[test]
+    fn dos_to_unix_maps_drive_under_wineprefix() {
+        let prefix = Path::new("/home/aoody/.wine");
+        let got = dos_to_unix(Path::new(r"C:\users\x\AppData\Local"), Some(prefix));
+        assert_eq!(
+            got.as_deref(),
+            Some("/home/aoody/.wine/drive_c/users/x/AppData/Local")
+        );
+    }
+
+    #[test]
+    fn dos_to_unix_lowercases_uppercase_drive_letter() {
+        let prefix = Path::new("/w");
+        let got = dos_to_unix(Path::new(r"D:\Games\GTA VI"), Some(prefix));
+        assert_eq!(got.as_deref(), Some("/w/drive_d/Games/GTA VI"));
+    }
+
+    #[test]
+    fn dos_to_unix_other_drive_without_prefix_is_none() {
+        assert_eq!(dos_to_unix(Path::new(r"C:\users\x"), None), None);
+        // A prefix that is empty/unusable also yields None.
+        assert_eq!(dos_to_unix(Path::new(r"D:\x"), Some(Path::new(""))), None);
+    }
+
+    #[test]
+    fn dos_to_unix_keeps_unix_and_z_drive_unchanged() {
+        // Already-unix paths pass through even with a prefix present.
+        assert_eq!(
+            dos_to_unix(Path::new("/home/x/.cache"), Some(Path::new("/w"))).as_deref(),
+            Some("/home/x/.cache")
+        );
+        // Z: maps to the unix root and does not require a prefix.
+        assert_eq!(dos_to_unix(Path::new(r"Z:\users\x"), Some(Path::new("/w"))).as_deref(), Some("/users/x"));
+        assert_eq!(dos_to_unix(Path::new(r"Z:\a\b"), None).as_deref(), Some("/a/b"));
     }
 }
