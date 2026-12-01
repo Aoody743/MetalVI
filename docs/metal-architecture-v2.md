@@ -1,6 +1,8 @@
 # MetalVI native Metal backend v2: execution architecture
 
-> **Status: design document, not implemented yet.** Written 2026-11-27. Section 1 describes the current code. That code still uses the old execution model: synchronous submission on a single queue. v2 is built in stages (see the roadmap in the README). All performance numbers here are predictions, not measurements.
+> **Status, 2026-12-01.** This file is still the design for the execution layer, not a description of finished code. Since it was written, the renderer became the direct path: the game speaks D3D12.X, and `victory-gpu`'s Metal backend submits through `victory-metal`. Wine is the process the game runs in. A Windows/D3D12 scaffold is still inside `victory-gpu` so that process can build; removing it is the native-host work, and this file does not describe that. Measured frame time is in the [README](../README.md) (about 0.8–1.8 fps on an M1 Max, Series X). The committed bar is 5–7 fps on that machine with real indirect light and no Wine. The chosen quality profile is Series S at 720p/900p with MetalFX, and it is not the default until Series S boots and MetalFX presents. Runs today still use Series X.
+>
+> Written 2026-11-27. Section 1 describes the code as it was then: synchronous submission on a single queue. Anything below that says 25–30 fps, or that performance runs default to Series S, is that estimate. It is not the current plan.
 
 **English** · [简体中文](metal-architecture-v2.zh-CN.md)
 
@@ -30,7 +32,7 @@ Still valid and kept: zero-copy buffers with persistent section-view aliasing, M
 | GPU | ≤ 30 ms | Series S profile, timed per pass. |
 | Long frames | None over 100 ms with a warm cache | Compile and warm-up stalls are reported separately. |
 
-Performance runs default to the **Series S** profile. Comparisons against older Series X captures are kept separate.
+The 2026-11-27 estimate assumed performance runs on **Series S**. Runs today use Series X, because that is the profile that boots. Series S at 720p/900p with MetalFX is the chosen default, and it is switched on only after that profile boots and MetalFX is in the present path. The two profiles are never mixed in one comparison.
 
 ## 3. Target architecture
 
@@ -107,7 +109,7 @@ A command buffer that is already running cannot be interrupted. Observed maxima 
 - Per-pass GPU time from `MTLCounterSampleBuffer` (stage-boundary sampling).
 - Per frame: frame-time percentiles, encode time, lock waits, queue busy time, pass and load/store counts, detile/write-back/hash bytes, archive misses, and the U/V tier mix.
 
-**J. Portability.** The backend's interface is a command stream plus resource tables in shared memory, so it can later move to a native arm64 process or come along with arm64 Wine + FEX, away from Rosetta.
+**J. Portability.** The backend's interface is a command stream plus resource tables in shared memory, so the same Metal backend can leave the Wine process and run in a native arm64 process. Rosetta stays for the game code until an ahead-of-time arm64 build is at least as fast and as stable.
 
 ## 4. Risks
 

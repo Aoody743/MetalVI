@@ -7,7 +7,7 @@
 <h1 align="center">MetalVI</h1>
 
 <p align="center">
-<b>An open-source research runtime for running the Xbox Series build of Grand Theft Auto VI on Apple Silicon Macs, with its own native Metal renderer and zero-copy unified memory — no D3DMetal.</b><br>
+<b>An open-source research runtime for running the Xbox Series build of Grand Theft Auto VI on Apple Silicon Macs. The game speaks D3D12.X; MetalVI translates that straight into its own Metal renderer, with zero-copy unified memory.</b><br>
 M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Metal · Metal Shader Converter · Rosetta 2
 </p>
 
@@ -15,7 +15,7 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Metal �
 <img alt="Status: in active development" src="https://img.shields.io/badge/status-in%20active%20development-orange">
 <img alt="Not playable yet" src="https://img.shields.io/badge/playable-not%20yet-red">
 <img alt="Apple Silicon" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
-<img alt="Metal backend" src="https://img.shields.io/badge/GPU-native%20Metal-blue">
+<img alt="Metal backend" src="https://img.shields.io/badge/GPU-D3D12.X%20%E2%86%92%20Metal-blue">
 <img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-lightgrey">
 </p>
 
@@ -27,59 +27,66 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Metal �
 
 ## Where it stands
 
-The game boots, runs its menus, loads into the 3D world and plays the opening cutscene. Streets, people and cars draw and are lit. **It is not playable**: on an M1 Max (Series X profile) the 3D world runs at about **0.8–1.8 fps** (550–880 ms a frame).
+The game boots, runs its menus, loads into the 3D world and plays the opening cutscene. Streets, people and cars draw and are lit. **It is not playable**: on an M1 Max (Series X profile, the one that boots today) the 3D world runs at about **0.8–1.8 fps** (550–880 ms a frame).
 
 What is still wrong in the picture:
 - some characters' heads are not drawn at all in a few shots;
 - a police officer's face is blotched (a stale texture copy);
 - there are no sun shadows, and close-up night scenes are dark, because ray tracing is still off.
 
-Where the time goes: the GPU's own work is about 260–430 ms a frame. Most of the rest is waiting between the ~1,500 small command buffers a frame is cut into. Rebuilding that part (the execution layer) is the current step.
+Where the time goes: the GPU's own work is about 260–430 ms a frame. Most of the rest is waiting between the ~1,500 small command buffers a frame is cut into. Closing that out is the current step. After it lands, we stop tuning the Wine timeline and take this same renderer out of Wine.
 
-For comparison, the best result reported on the same machine (M1 Max, 24-core GPU, 64 GB) is about 6–7 fps, with ray tracing on: Maré, a private native port that uses no Wine. That is the bar this project is working towards.
+The bar, on this machine (M1 Max, 24-core GPU, 64 GB): **5–7 fps** with real indirect light and shadows, no Wine, and no out-of-memory kill on a 16 GB or 32 GB Mac. The best result reported on the same hardware is about 6–7 fps with ray tracing on (Maré, a private native port). That is the pace this project is building toward. It is not the pace today.
 
 > ⚠️ **Safety:** experimental Metal paths have frozen whole Macs before (GPU work that ran for seconds; once a kernel panic). Game runs now go through a supervisor with a GPU-time fuse, clamped indirect arguments, loop budgets, a GPU stop word and a hang watch, and no recent run has frozen the machine. Still, **don't run the full game on a Mac that holds work you care about.**
 
 ## How it works
 
-The game's x86-64 code runs under **Rosetta 2**; today Windows comes from **Wine**. MetalVI implements the console's system libraries itself, recompiles the console GPU's RDNA2 shaders, and renders straight to **Metal** with its own renderer. Apple's D3DMetal is not used.
+The Xbox Series build talks to the GPU in **D3D12.X**. MetalVI implements the console's system libraries itself, recompiles the console GPU's RDNA2 shaders, and turns those D3D12.X calls into **Metal** with its own backend (`victory-gpu`'s Metal backend, `victory-metal`, `native/victorymetal`). Apple's D3DMetal is not on this path, and neither is a translation into PC D3D12.
+
+The game's x86-64 code runs under **Rosetta 2**. The process around it is still **Wine**, for one reason: `victory-gpu` still carries a Windows/D3D12 host scaffold (`HostPipeline`, `HostList`, and the Windows-only code beside them) so this same crate can be built inside that process. The scaffold is not the renderer. Removing it, and keeping the Metal backend, is the native-host work.
 
 The game's memory goes to the GPU **without copying** (`newBufferWithBytesNoCopy` + `MTLResidencySet`): the Mac has unified memory just like the console.
 
 ```mermaid
 flowchart LR
-    G["Game<br/>(your copy)"] --> R["Rosetta 2 + Wine<br/>loader · console libraries"]
-    R --> L["Command lists<br/>victory-gpu"]
+    G["Game<br/>(your copy)"] --> R["Rosetta 2<br/>today: a Wine process"]
+    R --> H["Console libraries<br/>victory-hle"]
+    H --> L["D3D12.X lists<br/>victory-gpu"]
     S["Shaders<br/>RDNA2 → DXIL → MSC"] --> L
-    L --> X["Execution layer<br/>ordering · waits · submission"]
-    X --> M["Metal"]
+    L --> M["Metal<br/>victory-metal"]
     MEM[("Game memory")] == "zero-copy" ==> M
 ```
+
+| | Now | Locked target |
+| --- | --- | --- |
+| Graphics | D3D12.X, translated by our Metal backend | The same backend, Windows/D3D12 scaffold removed |
+| Process | Wine + Rosetta | A macOS process, no Wine. arm64 game code comes after it is as fast and as stable |
+| Profile that runs | **Series X**, because it is the one that boots | **Series S, 720p/900p, MetalFX**. The default flips only after Series S stays in the 3D world and MetalFX is in the present path. Series X stays as a flag |
+| Pace | 0.8–1.8 fps, picture still wrong | 5–7 fps on an M1 Max, real indirect light, 16/32 GB Macs still up |
 
 | Part | State |
 | --- | --- |
 | Loader, console libraries, Rosetta fixes (the masked-store race) | ✅ |
 | Shader recompiler | ✅ all 25,758 programs of our corpus translate |
 | Zero-copy game memory | ✅ |
-| Preparation of draws and dispatches for Metal (independent of the old D3D12 path) | ✅ |
-| Execution layer (ordering, waits, how work is cut into command buffers) | 🚧 being rebuilt |
+| D3D12.X → Metal, our own backend | ✅ this is the renderer |
+| Windows/D3D12 scaffold inside `victory-gpu` | 🚧 why the process is still Wine |
+| Execution layer (ordering, waits, how work is cut into command buffers) | 🚧 being closed out |
 | Picture correctness | 🚧 heads missing in some shots, stale textures, ray tracing off |
-| Ray tracing | ⏳ off; the structure builder deadlocks today |
+| Series S boot, both display planes | ⏳ required before the default profile changes |
+| Ray tracing | ⏳ after the native host; the structure builder deadlocks today |
 | Safety (fuse, clamps, loop budgets, stop word, hang watch) | ✅ |
 | Automatic face check of every game run | ✅ |
 | Playable | ❌ |
 
-**Where the architecture is going.** Wine is a transition. On the same Mac, Wine and Rosetta take about 75 ms of CPU per frame; a native host takes about 33 ms (Maré). The target is:
-- the game's code in **our own macOS process** under Rosetta, with Windows and console APIs implemented natively;
-- our translator, renderer and execution layer in a **separate native arm64 GPU process**, so they no longer run under Rosetta and a GPU failure can't take the game down.
-
-The native host's groundwork has started, building on the open-source host of [Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS). Our own fix for Rosetta's masked-store race comes along, which that project doesn't have.
+Crates and the call path: [docs/architecture.md](docs/architecture.md). The execution-layer design, with what is still only a design: [docs/metal-architecture-v2.md](docs/metal-architecture-v2.md).
 
 ## Plan
 
-Stages in order. Each one says what it gives when it's done.
+Stages in order. Each one says what it gives when it's done. The Metal backend we have stays; we port a module only when this tree does not have it yet.
 
-1. **Rebuild the execution layer** *(in progress)*
+1. **Close the execution layer** *(in progress)*
    - Never run GPU work before its wait is met.
    - Give every game queue its own line, so one waiting queue can't block the others.
    - Never block the game's thread at submission.
@@ -87,46 +94,49 @@ Stages in order. Each one says what it gives when it's done.
    - Wait for GPU-produced values on the GPU.
    - Cut command buffers only where the CPU must see a result: from ~1,500 to under 150 a frame.
 
-   *When done*: the frame time comes down to the GPU's own work (about 2.5–4 fps), and the random wrong pictures and hangs that come from out-of-order work are gone at the root.
+   *When done:* the frame time comes down toward the GPU's own work, and the random wrong pictures and hangs that come from out-of-order work are gone at the root. Deep tuning of the Wine timeline stops here.
 
-2. **Fix the picture**
-   - Find out where the missing heads are dropped.
-   - Port fixes other projects have verified: black faces, missing sunlight, a half-wave mask test, a hair pass that spins to its loop cap.
-   - Track who last wrote each texture, so stale copies are refreshed when they're used.
+2. **Picture, shaders, a Series S boot, and smaller Macs**
+   - Port picture and shader fixes that other GPL projects have already verified (faces, the minimap, present, far jumps).
+   - Cache shader analysis, so a cold translate is minutes and not half an hour.
+   - Keep compiled pipelines in a Metal binary archive, so the second launch does not compile them again.
+   - Make `--console series-s` reach the 3D world and draw both display planes (scene and UI). A 720p upscaler divide-by-zero is one known blocker.
+   - Bound GPU memory so a 16 GB or 32 GB Mac does not get killed.
 
-   *When done*: characters whole, faces right, sunlight back.
+   *When done:* characters whole, faces right, sunlight where the shaders already know how to draw it; Series S is a profile we can actually run; the second launch does not sit in the compiler.
 
-3. **Ray tracing**
-   - Turn the structure builder on, once the execution layer can no longer deadlock on it, and measure it.
-   - Possibly replace the game's BVH builder library with a native one: it takes standard geometry descriptions, so it can be swapped.
-   - Fix indirect light, sun shadows and sky light.
+3. **Native host, same renderer**
+   - Take the Windows/D3D12 scaffold out of `victory-gpu` and build it as a macOS library.
+   - Keep `victory-metal`, the Metal backend and `victorymetal`. The native build loads `libvictorymetal.dylib` instead of the Wine unixlib.
+   - Native window, input and audio, and the console libraries that are still Windows-only (memory, storage, media).
+   - Bring our Rosetta masked-store fix along.
 
-   *When done*: indirect light, shadows and reflections are back, and night scenes are lit.
+   *When done:* Wine is gone. CPU time per frame falls from about 75 ms toward 45 ms or under. The picture comes from the same renderer as today.
 
-4. **Native host (no Wine)**
-   - Native platform layer and loader, with our Rosetta fixes.
-   - A native build of the Metal binding.
-   - Take victory-gpu off D3D12.
-   - Game memory mapped the macOS way.
-   - Window, input and audio.
+4. **Real indirect light**
+   - Turn real bounced light on by rehydrating the game's BVH on the CPU, and time it, before writing a new builder.
+   - If traversal is too heavy on an M1 Max, ship indirect probes and sun shadows first.
+   - Then a native builder, checked against an offline ray walker, so dynamic characters and cars cast shadows.
 
-   *When done*: Wine is gone, and CPU time per frame falls from ~75 ms towards 33–50 ms.
+   *When done:* indoor scenes and nights respond to the lights in the scene. The constant ambient stand-in is gone.
 
-5. **GPU performance and quality profile**
-   - Rank and cut the most expensive shaders; drop the bounds-checking overhead.
-   - Choose the quality profile: Series X, Series S, or a lower internal resolution with MetalFX.
+5. **MetalFX, then the Series S default**
+   - Upscale 720p/900p with MetalFX Spatial. Temporal waits until the game's motion vectors are actually available.
+   - Only then change the default profile from Series X to Series S + MetalFX. `--console series-x` stays, for comparison.
+   - Drop bounds-checking only on shaders that have been shown not to go out of range.
 
-   *When done*: at least the best known result on this hardware (6–7 fps).
+   *When done:* on an M1 Max with 64 GB, **5–7 fps** with real indirect light, a 30-minute run, no crash and no out-of-memory. A 16 GB or 32 GB Mac stays up.
 
 6. **Fully native**
-   - Renderer in its own arm64 process.
-   - Shaders compiled straight to Metal's format, skipping Apple's converter.
-   - Later, arm64 game code.
-   - Hardware ray tracing on M3 and newer.
+   - Recompile the game's code to arm64 ahead of time. Rosetta stays until that path is at least as fast and does not add crashes.
+   - Move the renderer into its own arm64 process, so a GPU fault does not take the game down.
+   - Later, look at compiling shaders straight to Metal and skipping Apple's converter. That does not gate the fps bar above.
 
-How we work: every change goes into the default code path and the old path is deleted once verified; no new on/off switches. Every game run is checked automatically for faces at full size against known-good shots. Game runs are few, bounded (≤300 s) and supervised.
+How we work: every change goes into the default code path and the old path is deleted once verified; no new on/off switches. The default quality profile is the exception, and it stays Series X until stage 5. Every game run is checked automatically for faces at full size against known-good shots. Game runs are few, bounded (≤300 s) and supervised.
 
 ## Building and running on macOS
+
+Today's run is the Wine build, Series X. The native host is not the way you launch yet.
 
 ### Prerequisites
 - Apple Silicon Mac, macOS 15 or newer, Rosetta 2 installed.
@@ -169,12 +179,12 @@ VICTORY_NO_HANG_WATCHDOG=1 \
 /path/to/MetalVI/scripts/run-mac.sh /path/to/MetalVI/target/x86_64-pc-windows-gnullvm/release/victory.exe \
   run --execute --console series-x 'Z:\Users\<you>\path\to\your\game_dump\title.exe' 2>&1 | tee run.log
 ```
-Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the console output. Re-run the warm after updating: any translator change invalidates the shader cache, and a cold cache means long black stalls.
+Use `--console series-x`. Series S is not the default, and it does not boot reliably yet. Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the console output. Re-run the warm after updating: any translator change invalidates the shader cache, and a cold cache means long black stalls.
 
 ### A few useful variables
 | Variable | Effect |
 | --- | --- |
-| `VICTORY_METAL=0` | Run on the old D3D12 path instead of the native Metal renderer |
+| `VICTORY_METAL=0` | Build the frame on the leftover D3D12 host scaffold instead of the Metal backend |
 | `VICTORY_METAL_FUSE_MS=<ms>` | Stop GPU submission when a command buffer takes longer (safety) |
 | `VICTORY_METAL_ARCHIVE=<dir>` | Read compiled pipelines from Metal binary archives |
 | `VICTORY_DISPLAY_MODE=1920x1080` | Output resolution |
@@ -202,15 +212,15 @@ Every variable, sorted into diagnostic, safety, configuration and behaviour: [do
 No. It loads the world and plays the opening, but the picture is not right yet and 3D runs at about 1 fps.
 
 **Is this an emulator?**
-No CPU emulator of our own. The game's x86-64 code runs through Rosetta 2. MetalVI implements the console's system libraries (high-level emulation), recompiles the console GPU's shaders, and renders through Metal.
+No CPU emulator of our own. The game's x86-64 code runs through Rosetta 2. MetalVI implements the console's system libraries (high-level emulation), recompiles the console GPU's shaders, and renders D3D12.X through its own Metal backend.
 
 **How is it different from other Mac ports?**
 - The Wine + D3DMetal 4.0 ports (Halfwave and others) are further along today: about 2–3 fps on an M1 Max with a lit, playable prologue. They stand on Apple's closed D3DMetal, which can't leave Wine or Rosetta and whose bugs can't be fixed from outside.
-- Native ports (Maré, Leonida Native and others) drop Wine entirely, and the best of them is the fastest on this hardware.
-- MetalVI has its own renderer, execution layer and zero-copy memory, and is moving to a native host. We track the others on [MetalWatch VI](https://metalwatch-vi.github.io/).
+- Native ports (Maré, Leonida Native and others) drop Wine entirely. The best of them is the fastest on this hardware, and the pace we are building toward.
+- MetalVI already has its own D3D12.X → Metal renderer and zero-copy memory. The next architectural step is to run that renderer in a macOS process, not to swap it for someone else's backend. We track the others on [MetalWatch VI](https://metalwatch-vi.github.io/).
 
-**Why the Series X profile?**
-Series S and Series X differ in many ways (display planes, the FSR upscaler, render-target sizes). Supporting both doubled the debugging, so the project uses one profile for now. Which profile, or which internal resolution with MetalFX, to use for speed is decided once the execution layer is rebuilt.
+**Why Series X, if the target is Series S?**
+Series X is what boots today. Series S and Series X differ in display planes, the upscaler and render-target sizes, and Series S does not yet stay in the 3D world here. The chosen default is Series S at 720p or 900p, upscaled with MetalFX, because that is the profile an M1-class GPU can actually approach. The default switches only after Series S boots with both planes and MetalFX is in the present path. `--console series-x` remains for comparison. Until then, do not change the default.
 
 **Why are there no screenshots here?**
 Screenshots are derived from the game, and the repository's [asset policy](docs/asset-policy.md) keeps everything derived from the game out of it. Rockstar's policy on posting its material also lists footage that promotes ports among what it takes down, and a takedown against this repository would hit all of it. The current state is described in words instead.
@@ -222,7 +232,7 @@ From a copy you own, dumped by you. We can't help with obtaining game files, and
 
 Contributions from people **and AI coding agents** are welcome. Work is split into small, objectively checkable tasks (pure functions with tests, byte-exact GPU-vs-CPU comparisons, native Metal probes, frame-package replays), so a contribution can be verified without the game.
 - Never commit anything from the game, including screenshots. `cargo xtask policy` and the pre-commit hook enforce this (see `docs/asset-policy.md`).
-- Change the default behaviour rather than adding an opt-in switch.
+- Change the default behaviour rather than adding an opt-in switch. The console profile is the exception: it stays Series X until Series S boots and MetalFX is connected.
 - Include how you verified a change (commands and output) in your PR.
 - GPU tests without the game, on a Mac with victorymetal installed: `scripts/macos/build-fixtures.sh` builds the test shaders from `tests/fixtures/shaders` (once), and `scripts/macos/gpu-tests.sh --ignored` runs every Metal test in a process of its own.
 
@@ -240,7 +250,7 @@ Built on the work of:
 - **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)**: the original loader, HLE runtime, D3D12 translator and RDNA2 shader recompiler.
 - **[3Shain/dxmt](https://github.com/3Shain/dxmt)**: the `winemetal` layer that `victorymetal` is forked from.
 - **[pragyaangaur/VIctory-macOS](https://github.com/pragyaangaur/VIctory-macOS)**: the masked-store patch, the hang-watchdog patch, and the Wine metadata and remap fixes (GPL-3.0).
-- **[LakshanSivakumar/Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS)**: the native macOS host we are building on (GPL-3.0).
+- **[LakshanSivakumar/Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS)**: an earlier native macOS host we have drawn on (GPL-3.0).
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, **[JoshuuDev/victory-amd](https://github.com/JoshuuDev/victory-amd)**, **[Zettrox/ztrx](https://github.com/Zettrox/ztrx)**: shader, descriptor, texture, DirectStorage and pipeline work.
 - **halfwave50**, **64bitMango**, **Ahmet-Dedeler** and the other Mac forks, whose published measurements and fixes we compare against and port from.
 - Contributors to this repository, including RawCannedSushi (hang-watch phase publication).
@@ -248,8 +258,8 @@ Built on the work of:
 
 Developed with AI assistance: Claude Code (Claude Opus 5.5, Claude Sonnet 5.5) for planning and most of the porting; Codex (GPT-6.2 Sol) for development; Antigravity (Gemini 4 Neon, Gemini 4 Hydrogen) for the initial setup; Deepseek V4.1 Flash for research and routine work.
 
-Earlier versions of this README: [2026-11-29](docs/archive/README-2026-11-29.md) · [2026-11-27](docs/archive/README-2026-11-27.md).
+Earlier versions of this README: [2026-12-01](docs/archive/README-2026-12-01.md) · [2026-11-29](docs/archive/README-2026-11-29.md) · [2026-11-27](docs/archive/README-2026-11-27.md).
 
 ---
 
-<sub>Keywords: GTA 6 Mac, GTA VI macOS, Grand Theft Auto VI Apple Silicon, M1 M2 M3 M4 M5, Metal backend, Metal Shader Converter, Xbox Series X|S compatibility layer, RDNA2 shader recompiler, Rosetta 2, zero-copy unified memory, native macOS host, open source.</sub>
+<sub>Keywords: GTA 6 Mac, GTA VI macOS, Grand Theft Auto VI Apple Silicon, M1 M2 M3 M4 M5, Metal backend, D3D12.X, Metal Shader Converter, Xbox Series X|S compatibility layer, RDNA2 shader recompiler, Rosetta 2, zero-copy unified memory, native macOS host, open source.</sub>

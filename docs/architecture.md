@@ -1,29 +1,50 @@
 # Architecture
 
+MetalVI runs an Xbox Series title on a Mac. The title speaks **D3D12.X**. Those calls are translated straight into **Metal** by our own backend. Apple's D3DMetal is not on this path, and the calls are not rewritten into PC D3D12 first.
+
+The game process is still Wine. `victory-gpu` still contains a Windows D3D12 host scaffold — `HostPipeline`, `HostList`, and the Windows-only code around them — so the same crate can build inside that process. The scaffold links the Wine build. It does not render. The native-host work removes it and keeps the Metal backend (`backend/metal*.rs`, `victory-metal`, `native/victorymetal`).
+
+The order of that work, and the current bar, are in the [README](../README.md).
+
 ```
- user's files (outside repo)             VIctory
- ───────────────────────────             ─────────────────────────────────────────
- game assets ──────────────────────────► victory-pipeline + victory-game
-                                         (victory-formats, victory-shader)
-                                                    │
-                                                    ▼
-                                         cache_dir: converted data
-                                                    │
- game executable ─► victory-loader ────► title code (native x86-64)
-                    prepare, map, bind      │ imports
-                                            ▼
-                                         victory-hle ── host Windows (shared APIs)
-                                            │ D3D12.X
-                                            ▼
-                                         victory-gpu ─► host D3D12
-                                            │ shaders at pipeline creation
-                                            ▼
-                                         victory-shader ◄─► cache_dir
+ user's files (outside repo)              MetalVI
+ ───────────────────────────              ──────────────────────────────────────────
+ game assets ───────────────────────────► victory-pipeline + victory-game
+                                          (victory-formats, victory-shader)
+                                                     │
+                                                     ▼
+                                          cache_dir: converted data
+                                                     │
+ game executable ─► victory-loader ─────► title code
+                    prepare, map, bind       x86-64 under Rosetta
+                                             today: inside a Wine process
+                                                 │ imports
+                                                 ▼
+                                          victory-hle
+                                             console APIs, in this process
+                                                 │ D3D12.X
+                                                 ▼
+                                          victory-gpu
+                                             lists, resources, Metal backend
+                                                 │
+                                                 ▼
+                                          victory-metal ──► native/victorymetal ──► Metal
+                                                 ▲
+                                          game memory, zero-copy
 ```
 
 Shaders are translated when the title creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
 Converting them ahead of time from files is only a warm-up.
+
+## Graphics path
+
+| Layer | Where | Role |
+| --- | --- | --- |
+| Title GPU API | the game | D3D12.X |
+| Lists and resources | `victory-gpu` | Records what the title asked for. `backend/metal*.rs` turns that into Metal work: ordering, waits, draws, present |
+| Metal bindings | `victory-metal`, `native/victorymetal` | Devices, encoders, residency, present. Today this is a Wine unixlib. The native build loads `libvictorymetal.dylib` instead |
+| Host scaffold | `victory-gpu` under `#[cfg(windows)]`, `victory-platform` | D3D12 and Win32 types the Wine build still links. `victory-platform` is the OS seam (memory, threads, sync) the macOS build uses in their place |
 
 ## Crates
 
@@ -33,14 +54,17 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-pe` | read-only PE32+ and import-library analysis |
 | `victory-loader` | prepare, map, bind and start the title image |
 | `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `victory-shader` | Xbox shader containers → host shaders |
+| `victory-gpu` | D3D12.X objects, command lists, GPU memory, and the Metal backend. The Windows D3D12 scaffold lives here too, and is on its way out |
+| `victory-metal` | Rust side of the Metal binding: devices, encoders, residency, present |
+| `victory-platform` | the seam to the host OS: memory, threads, synchronisation |
+| `victory-shader` | Xbox shader containers → the shaders Metal consumes |
 | `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), audio codecs; planned: BCPack |
 | `victory-pipeline` | converter trait, content-addressed cache |
 | `victory-game` | the title-specific formats, build identities, hooks |
 | `apps/victory` | command-line front end |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
+| `native/victorymetal` | the Metal unixlib (LGPL-2.1-or-later), forked from dxmt's winemetal. Not a crate |
 
 Everything except `victory-game` is platform-level and can be tested with
 any Xbox Series title.

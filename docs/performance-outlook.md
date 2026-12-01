@@ -1,8 +1,10 @@
 # Performance outlook and device compatibility (prediction)
 
-> Moved out of the README on 2026-11-29. **Everything here is a prediction, not a measurement**, written on 2026-11-27 for the Series S profile. Since 2026-11-29 the project uses only the **Series X** profile (see the README), which renders about 2.25x the pixels, so these numbers are optimistic for it. They will be re-done once the independent preparation path is finished and measured.
+> **Retired prediction.** Written 2026-11-27, moved out of the README on 2026-11-29. The numbers below assume the v2 execution design is finished, the picture is correct, and the Series S profile is used. They are not a measurement, and they are not the plan.
+>
+> As of 2026-12-01 the committed bar is in the [README](../README.md): **5–7 fps** on an M1 Max with real indirect light, no Wine, and no out-of-memory kill on a 16 GB or 32 GB Mac. Runs today still use Series X (about 0.8–1.8 fps). Series S at 720p/900p with MetalFX becomes the default only after Series S boots and MetalFX presents. Read the tables as the old estimate. They sit far above what has been measured.
 
-> **Everything in this section is a prediction, not a measurement.** The only measured machine is an M1 Max, and the real 3D average today is 1.2–2.5 fps. The numbers below assume v2 is finished, the picture is correct, and the Series S profile is used. We will update them, downwards too, once they are measured.
+> **Everything below is a prediction, not a measurement.** The only measured machine is an M1 Max. The 1.2–2.5 fps figure is the 2026-11-27 average; the README has the current one.
 
 ### Where the overhead comes from (compared with the console running natively)
 
