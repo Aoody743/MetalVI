@@ -81,10 +81,20 @@ extern "system" fn launch_new_game(
         .unwrap_or_default();
     let ours: Vec<_> = std::env::args_os().skip(1).collect();
     let command = relaunch_args(ours, current.as_os_str(), &exe, &args);
+    // `lifecycle` (title end + relaunch) exists on Windows and on x86_64 macOS
+    // only (modules/mod.rs). On other hosts the call below has no target, so the
+    // thread parks instead of tearing the title down — same observable shape
+    // (the process does not continue past this frame) without the shim.
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
     super::lifecycle::end_title(
         "XLaunchNewGame",
         Box::new(move || super::lifecycle::relaunch(command)),
     );
+    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "x86_64"))))]
+    {
+        let _ = command;
+        tracing::warn!("XLaunchNewGame: lifecycle shim unavailable on this host; parking the title");
+    }
     loop {
         std::thread::park();
     }
