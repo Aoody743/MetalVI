@@ -651,6 +651,7 @@ dependencies = [
  "victory-gpu",
  "victory-hle",
  "victory-loader",
+ "victory-metal",
  "victory-pe",
  "victory-shader",
  "walkdir",

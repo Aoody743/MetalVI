@@ -58,6 +58,10 @@ pub fn run(
         return Ok(());
     }
 
+    anyhow::ensure!(
+        victory_metal::native::set_event_hook(signal_metal_event),
+        "loading the native Metal event hook requires libvictorymetal.dylib"
+    );
     let config = victory_core::Config::load()?;
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -100,6 +104,10 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title launcher panicked"))??;
     anyhow::ensure!(code == 0, "title exited with {code:#010x}");
     Ok(())
+}
+
+extern "C" fn signal_metal_event(event: *mut c_void) {
+    posix::set_event(event as usize);
 }
 
 unsafe extern "C" {
