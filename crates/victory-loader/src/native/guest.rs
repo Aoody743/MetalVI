@@ -2,6 +2,13 @@
 //! there is no bridge: a call is `rt_call_guest`. The runtime lives in a crate this one cannot depend on
 //! (it would pull the recompiler in), so the host installs the caller once, before any title code runs.
 
+// T2.1 (p2-native): ported from BareMetalVI/BareMetalVI@9e4cce9a695bfc2be90b9278862d82d47684929b
+// crates/baremetal-loader/src/native/guest.rs (GPL-3.0). Kept strictly under
+// `#[cfg(target_arch = "aarch64")]` via native/mod.rs. The upstream `baremetal_rt` dependency is
+// replaced by crate-internal OnceLock callback installers (`install`/`install_resume`); no
+// `victory_rt` symbol is referenced in code (the name appears only in a doc comment), so the
+// module compiles standalone on the arm64 host.
+
 use std::sync::OnceLock;
 
 /// Calls the Windows x64 function at `f` with up to 12 integer or pointer arguments, returning `rax`.
