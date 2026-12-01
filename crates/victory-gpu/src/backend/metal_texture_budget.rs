@@ -12,8 +12,11 @@
 //! The byte charged per texture is the Metal `allocatedSize` when the shim
 //! reports it, otherwise the title/nominal console layout size
 //! ([`held_bytes`]); this is the "real allocation size, not nominal size"
-//! correction the card asks for. Enforcement (soft WARN) and LRU eviction are
-//! later stages and must not touch the `metal_work.rs` fuse constants.
+//! correction the card asks for. [`choose_evictions`] and [`distinct_bytes`]
+//! are the pure eviction choice and the distinct-byte count. Nothing calls
+//! them, so a live Metal texture is never freed and the Windows texture path
+//! does not use them. Soft enforcement stays observe-only (`limit == 0`).
+//! This file does not touch the `metal_work.rs` fuse constants.
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -40,6 +43,45 @@ pub(crate) fn held_bytes(backend_bytes: u64, title_bytes: u64) -> u64 {
 /// memory already charged, floored at [`MIN_TEXTURE_BUDGET`].
 pub(crate) fn suggested_texture_budget(working_set: u64, title_memory: u64) -> u64 {
     working_set.saturating_sub(title_memory).max(MIN_TEXTURE_BUDGET)
+}
+
+/// Which of `candidates` `(key, bytes, last use)` to give up to free `over`
+/// bytes. Least-recently-used first; an equal last use keeps the lower key
+/// first, so map order cannot change the choice. The candidate that crosses
+/// `over` is included. Returns no keys when `candidates` is empty or `over`
+/// is 0.
+///
+/// Choice only. Callers do not free a live Metal texture from this function.
+#[allow(dead_code)]
+pub(super) fn choose_evictions(mut candidates: Vec<(usize, u64, u64)>, over: u64) -> Vec<usize> {
+    candidates.sort_unstable_by_key(|&(key, _, used)| (used, key));
+    let mut freed = 0u64;
+    candidates
+        .into_iter()
+        .take_while(|&(_, bytes, _)| {
+            let more = freed < over;
+            freed += bytes;
+            more
+        })
+        .map(|(key, ..)| key)
+        .collect()
+}
+
+/// Bytes covered by `(start, length)` ranges, each byte once. Overlaps, a
+/// range contained in another, and copies of the same range count once.
+/// Adjacent ranges both count; a gap between them does not.
+#[allow(dead_code)]
+pub(super) fn distinct_bytes(mut ranges: Vec<(usize, usize)>) -> u64 {
+    ranges.sort_unstable();
+    let (mut total, mut end) = (0u64, 0usize);
+    for (start, len) in ranges {
+        let stop = start.saturating_add(len);
+        if stop > end {
+            total += (stop - start.max(end)) as u64;
+            end = stop;
+        }
+    }
+    total
 }
 
 /// Process-wide texture entity budget.
@@ -210,5 +252,43 @@ mod tests {
         });
         assert_eq!(built.into_inner(), 1);
         assert!(gate.pending.into_inner().unwrap().is_empty());
+    }
+
+    #[test]
+    fn choose_evictions_returns_no_keys_for_empty_or_zero_over() {
+        let candidates = vec![(1usize, 100u64, 5u64)];
+        assert_eq!(choose_evictions(Vec::new(), 500), Vec::<usize>::new());
+        assert_eq!(choose_evictions(candidates, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn choose_evictions_takes_least_recent_and_lower_key_on_a_tie() {
+        // (key, bytes, last use). 2 is oldest. 3 and 4 share a last use; 1 is newest.
+        let candidates = vec![(1, 100, 5), (2, 100, 1), (3, 100, 3), (4, 100, 3)];
+        assert_eq!(choose_evictions(candidates, 10_000), vec![2, 3, 4, 1]);
+    }
+
+    #[test]
+    fn choose_evictions_includes_the_candidate_that_crosses_over() {
+        let candidates = vec![(1, 100, 5), (2, 100, 1), (3, 100, 3), (4, 100, 3)];
+        // One byte still takes the oldest candidate, whose 100 bytes cross the line.
+        assert_eq!(choose_evictions(candidates.clone(), 1), vec![2]);
+        // 2 then 3 (the lower key of the tie). 3 crosses 150; 4 is not taken.
+        assert_eq!(choose_evictions(candidates.clone(), 150), vec![2, 3]);
+        // Exactly 300 stops before the newest key. freed == over does not take another.
+        assert_eq!(choose_evictions(candidates, 300), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn distinct_bytes_merges_overlap_contained_and_adjacent_ranges() {
+        assert_eq!(distinct_bytes(vec![]), 0);
+        // Copies of the same range count once.
+        assert_eq!(distinct_bytes(vec![(0, 100), (0, 100)]), 100);
+        // Overlap: 0..100 and 50..150 cover 150 bytes.
+        assert_eq!(distinct_bytes(vec![(50, 100), (0, 100)]), 150);
+        // 10..30 is contained in 0..100. The disjoint 200..210 adds 10.
+        assert_eq!(distinct_bytes(vec![(0, 100), (10, 20), (200, 10)]), 110);
+        // Adjacent ranges share an endpoint and both count.
+        assert_eq!(distinct_bytes(vec![(0, 100), (100, 1)]), 101);
     }
 }
