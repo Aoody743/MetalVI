@@ -26,10 +26,12 @@ pub fn run(
     let image = NativeImage::map(&bytes, None)?;
     drop(bytes);
 
-    let resolver = HleResolver::new(if strict {
-        HostPolicy::none()
-    } else {
-        HostPolicy::default()
+    let resolver = runtime::NATIVE_TITLE_RESOLVER.get_or_init(|| {
+        HleResolver::new(if strict {
+            HostPolicy::none()
+        } else {
+            HostPolicy::default()
+        })
     });
     let policy = match unimplemented {
         Unimplemented::Trap => UnimplementedPolicy::Trap,
@@ -40,7 +42,7 @@ pub fn run(
             .iter()
             .any(|module| module.serves(name))
     })?;
-    let chain = WithTitleDlls { inner: &resolver };
+    let chain = WithTitleDlls { inner: resolver };
     for dll in &dlls {
         bind(&dll.name, &dll.image, &chain, policy)?;
         runtime::set_image_path(dll.image.base(), &dll.path);
@@ -71,6 +73,7 @@ pub fn run(
     let mut args = vec![format!("G:\\{name}")];
     args.extend_from_slice(title_args);
     posix::set_command_line(&args);
+    victory_gpu::fence::set_event_hook(posix::set_event);
     runtime::set_main_image(image.base());
     runtime::set_image_path(image.base(), &exe);
 

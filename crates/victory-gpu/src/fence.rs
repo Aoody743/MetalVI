@@ -61,13 +61,26 @@ pub(crate) extern "system" fn create(
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
+#[cfg(target_os = "macos")]
+static EVENT_HOOK: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Installs the native host's implementation of signaling a title event.
+#[cfg(target_os = "macos")]
+pub fn set_event_hook(hook: fn(usize)) {
+    let _ = EVENT_HOOK.set(hook);
+}
+
 fn set_event(event: usize) {
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.
     unsafe {
         windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    if let Some(hook) = EVENT_HOOK.get() {
+        hook(event);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = event;
 }
 
@@ -428,6 +441,24 @@ pub(crate) mod tests {
         assert_eq!(b_watched.destroyed(), None, "a's destruction is not b's");
         assert_eq!(title_release(b), 0);
         assert_eq!(b_watched.destroyed(), Some(0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_hook_signals_waiting_events() {
+        use std::sync::atomic::AtomicUsize;
+
+        static LAST: AtomicUsize = AtomicUsize::new(0);
+        set_event_hook(|event| LAST.store(event, Ordering::Relaxed));
+        let (fence, _) = new_fence(0);
+        let event = std::ptr::without_provenance_mut::<c_void>(23);
+        assert_eq!(set_event_on_completion(fence, 2, event), S_OK);
+        assert_eq!(LAST.load(Ordering::Relaxed), 0);
+        set(fence, 2);
+        assert_eq!(LAST.swap(0, Ordering::Relaxed), 23);
+        assert_eq!(set_event_on_completion(fence, 2, event), S_OK);
+        assert_eq!(LAST.load(Ordering::Relaxed), 23);
+        assert_eq!(title_release(fence), 0);
     }
 
     #[cfg(windows)]
