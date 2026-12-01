@@ -114,6 +114,9 @@ pub struct Meets {
 }
 
 impl Bools {
+    /// Zero-capacity constructor used by unit tests; production code goes
+    /// through [`Bools::with_capacity`] with a program-size hint.
+    #[cfg(test)]
     fn new() -> Self {
         Self::with_capacity(0, 0, 0)
     }
