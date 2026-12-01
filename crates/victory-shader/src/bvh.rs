@@ -1365,8 +1365,14 @@ mod traverse_tests {
         let cfg = WalkConfig::default();
         let mut rng = Lcg(0x0fed_cba9_8765_4321);
         let rays = 30_000u32;
+        // Independent MT oracle vs the watertight traverser agree to ~1e-6 on
+        // these f32 scenes; 1e-5 relative absorbs rounding while staying far
+        // tighter than the old 1e-4. prim/geom/inst are compared exactly.
+        const T_TOL: f32 = 1e-5;
         let mut mismatches = 0u32;
         let mut hits = 0u32;
+        let mut misses = 0u32;
+        let mut max_rel_dt = 0.0f32;
         for n in 0..rays {
             let origin = if n % 10 < 7 {
                 // Aim at the scene volume for a high hit rate.
