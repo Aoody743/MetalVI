@@ -1225,6 +1225,238 @@ pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
 static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Frees the textures this layer made for placed descriptors once no
+/// descriptor slot names them and they were not asked for in a while: the
+/// title never releases them (it knows nothing of them), and each holds a
+/// Metal texture of its own (issue 23: wired memory grew without end).
+/// The title's memory stays their source: one asked for again is made and
+/// filled again. Two steps, 10 s apart (out of the table, then released
+/// if still unnamed), so a resolve that took it from the table just before
+/// is done with it; its Metal texture is let go later still
+/// (`metal::retire_resource_textures`).
+#[cfg(windows)]
+pub(crate) mod placed_evict {
+    use super::{PLACED_TEXTURES, fills, resource};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// Seconds a placed texture has gone unasked before it may go.
+    const IDLE_S: u64 = 60;
+    pub(crate) static RELEASED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static MADE_AGAIN: AtomicU64 = AtomicU64::new(0);
+    /// When each placed texture was last asked for (`texture_at`).
+    static ASKED: Mutex<Option<HashMap<usize, Instant>>> = Mutex::new(None);
+    /// Taken out of the table, released at the next sweep.
+    static OUT: Mutex<Vec<((u64, [u32; 14]), usize)>> = Mutex::new(Vec::new());
+    /// Released in the last minute, for `made`: when.
+    static GONE: Mutex<Option<HashMap<(u64, [u32; 14]), Instant>>> = Mutex::new(None);
+    /// Textures made again within a minute of their release: still in use
+    /// by a path no slot shows; never released again.
+    static KEEP: Mutex<Option<HashSet<(u64, [u32; 14])>>> = Mutex::new(None);
+
+    /// `r` was asked for (made or found in the table).
+    pub(crate) fn asked(r: usize) {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(r, Instant::now());
+    }
+
+    /// Seconds since `r` was last asked for (`None`: not a placed texture).
+    fn idle_s(r: usize) -> Option<u64> {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&r).map(|at| at.elapsed().as_secs())
+    }
+
+    /// A placed texture was made: one released less than a minute ago is
+    /// counted and kept for good.
+    pub(crate) fn made(r: usize, address: u64, key: &[u32; 14]) {
+        asked(r);
+        if let Some(map) = GONE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && let Some(at) = map.remove(&(address, *key))
+            && at.elapsed().as_secs() < 60
+        {
+            MADE_AGAIN.fetch_add(1, Relaxed);
+            KEEP.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((address, *key));
+        }
+    }
+
+    fn kept(key: &(u64, [u32; 14])) -> bool {
+        KEEP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.contains(key))
+    }
+
+    /// Starts the sweep thread (once).
+    pub(crate) fn start() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("placed-evict".into()).spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                sweep();
+            });
+        });
+    }
+
+    fn sweep() {
+        if !crate::backend::metal::prep::tracks_resources() {
+            return;
+        }
+        sweep_with(IDLE_S, &|r| crate::backend::metal::prep::names_resource(r), &idle_s);
+        crate::backend::metal::sweep_retired();
+    }
+
+    /// One sweep: those taken out at the last one are released (or put back
+    /// if a slot names them by now), then the ones unasked for `idle` s and
+    /// unnamed leave the table. `named`: a slot of ours names the resource;
+    /// `idle_of`: seconds since it was last asked for.
+    pub(crate) fn sweep_with(idle: u64, named: &dyn Fn(usize) -> bool, idle_of: &dyn Fn(usize) -> Option<u64>) {
+        if let Some(map) = GONE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.retain(|_, at| at.elapsed().as_secs() < 60);
+        }
+        // Step 2: those taken out at the last sweep.
+        let out = std::mem::take(&mut *OUT.lock().unwrap_or_else(|e| e.into_inner()));
+        for (key, r) in out {
+            if named(r) {
+                // A resolve took it before it left the table: back in.
+                let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+                if let std::collections::btree_map::Entry::Vacant(v) = map.entry(key) {
+                    v.insert(r);
+                    continue;
+                }
+                // Made again meanwhile: two resources; this one is kept (leaked as before).
+                continue;
+            }
+            if let Some(m) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                m.remove(&r);
+            }
+            crate::backend::metal::retire_resource_textures(r);
+            GONE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key, Instant::now());
+            RELEASED.fetch_add(1, Relaxed);
+            crate::object::release_boxed::<super::Resource>(r as super::This);
+        }
+        // Step 1: candidates, without holding the table while asking prep.
+        let entries: Vec<((u64, [u32; 14]), usize)> =
+            PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, &r)| (*k, r)).collect();
+        let picked: Vec<((u64, [u32; 14]), usize)> = entries
+            .into_iter()
+            .filter(|(key, _)| !kept(key))
+            .filter(|&(_, r)| fills(&resource(r as super::This).desc))
+            .filter(|&(_, r)| idle_of(r).is_some_and(|s| s >= idle))
+            .filter(|&(_, r)| !named(r))
+            .collect();
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, r) in picked {
+            if map.get(&key) == Some(&r) {
+                map.remove(&key);
+                out.push((key, r));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{PLACED_TEXTURES, texture_at};
+        use super::*;
+
+        /// A 64x64 RGBA8 2D texture description, as words.
+        fn desc() -> [u32; 14] {
+            let mut d = [0u32; 14];
+            d[0] = 3; // TEXTURE2D
+            d[4] = 64; // width
+            d[6] = 64; // height
+            d[7] = 1 | (1 << 16); // one slice, one mip
+            d[8] = 28; // R8G8B8A8_UNORM
+            d[9] = 1; // one sample
+            d
+        }
+
+        /// The sweeps work on process-wide tables: one test at a time.
+        fn serial() -> std::sync::MutexGuard<'static, ()> {
+            static S: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            S.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn present(address: u64) -> Option<usize> {
+            PLACED_TEXTURES.lock().unwrap().iter().find(|((a, _), _)| *a == address).map(|(_, &r)| r)
+        }
+
+        /// Only this test's textures (by address) count as idle: the table is
+        /// process-wide.
+        fn mine(lo: u64, hi: u64) -> impl Fn(usize) -> Option<u64> {
+            move |r| {
+                let map = PLACED_TEXTURES.lock().unwrap();
+                let at = map.iter().find(|(_, v)| **v == r).map(|((a, _), _)| *a);
+                drop(map);
+                match at {
+                    Some(a) if (lo..hi).contains(&a) => Some(1_000),
+                    // Out of the table already (step 2): ours by the list below.
+                    _ => None,
+                }
+            }
+        }
+
+        #[test]
+        fn an_unnamed_idle_placed_texture_is_released_and_made_again_on_demand() {
+            let _s = serial();
+            // Leaked: an address freed by one test and handed to the next
+            // would be the same texture to the tables.
+            let address = vec![0u8; 64 * 64 * 4 * 2].leak().as_ptr() as u64;
+            let first = texture_at(address, &desc()).expect("made") as usize;
+            assert_eq!(present(address), Some(first));
+            let again = MADE_AGAIN.load(Relaxed);
+            // Step 1: out of the table.
+            sweep_with(60, &|_| false, &mine(address, address + 1));
+            assert_eq!(present(address), None, "taken out of the table");
+            // Step 2: released.
+            let released = RELEASED.load(Relaxed);
+            sweep_with(60, &|_| false, &|_| None);
+            assert!(RELEASED.load(Relaxed) > released, "released at the next sweep");
+            // Asked for again: a new resource, counted.
+            let second = texture_at(address, &desc()).expect("made again") as usize;
+            assert_eq!(present(address), Some(second));
+            assert!(MADE_AGAIN.load(Relaxed) > again, "counted as made again");
+        }
+
+        #[test]
+        fn one_made_again_within_a_minute_is_kept_for_good() {
+            let _s = serial();
+            // Leaked: an address freed by one test and handed to the next
+            // would be the same texture to the tables.
+            let address = vec![0u8; 64 * 64 * 4 * 2].leak().as_ptr() as u64;
+            texture_at(address, &desc()).expect("made");
+            sweep_with(60, &|_| false, &mine(address, address + 1));
+            sweep_with(60, &|_| false, &|_| None);
+            // Asked for again right away: made again, and kept from now on.
+            let second = texture_at(address, &desc()).expect("made again") as usize;
+            sweep_with(60, &|_| false, &mine(address, address + 1));
+            assert_eq!(present(address), Some(second), "not taken out again");
+        }
+
+        #[test]
+        fn a_placed_texture_a_slot_names_stays() {
+            let _s = serial();
+            // Leaked: an address freed by one test and handed to the next
+            // would be the same texture to the tables.
+            let address = vec![0u8; 64 * 64 * 4 * 2].leak().as_ptr() as u64;
+            let r = texture_at(address, &desc()).expect("made") as usize;
+            sweep_with(60, &|x| x == r, &mine(address, address + 1));
+            assert_eq!(present(address), Some(r), "a named texture is not taken out");
+        }
+
+        #[test]
+        fn one_named_between_the_two_steps_goes_back_into_the_table() {
+            let _s = serial();
+            // Leaked: an address freed by one test and handed to the next
+            // would be the same texture to the tables.
+            let address = vec![0u8; 64 * 64 * 4 * 2].leak().as_ptr() as u64;
+            let r = texture_at(address, &desc()).expect("made") as usize;
+            sweep_with(60, &|_| false, &mine(address, address + 1));
+            assert_eq!(present(address), None);
+            // A resolve took it just before it left the table; its slot names it now.
+            sweep_with(60, &|x| x == r, &|_| None);
+            assert_eq!(present(address), Some(r), "back in, not released");
+        }
+    }
+}
+
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
@@ -2312,23 +2544,41 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
-/// The resource for a texture placed at `address` with the resource
-/// description `desc` (as words), made on first use.
+/// The resource already made for a texture placed at `address` with the
+/// description `desc` (as words), without making one.
 #[cfg(windows)]
-pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Words 1 and 13 of the description are the filler of its layout
-    // (after the dimension, and at the end): the title leaves there what
-    // its stack held, and two views of one texture that differed only in
-    // them each got a resource and a host copy of their own, on a card
-    // that fills at world entry. They are not part of what a texture is.
-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
+pub(crate) fn placed_resource(address: u64, desc: &[u32; 14]) -> Option<usize> {
+    // Blocking: a slot whose resource is missed here would not keep its
+    // texture from being freed. (Never taken with prep's lock held the
+    // other way round: `placed_evict` asks prep with this one released.)
+    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get(&(address, placed_key(desc))).copied()
+}
+
+/// The key of a placed texture's description in [`PLACED_TEXTURES`].
+///
+/// Words 1 and 13 of the description are the filler of its layout (after
+/// the dimension, and at the end): the title leaves there what its stack
+/// held, and two views of one texture that differed only in them each got
+/// a resource and a host copy of their own, on a card that fills at world
+/// entry. They are not part of what a texture is.
+/// `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
+#[cfg(windows)]
+fn placed_key(desc: &[u32; 14]) -> [u32; 14] {
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
         key[1] = 0;
         key[13] = 0;
     }
+    key
+}
+
+/// The resource for a texture placed at `address` with the resource
+/// description `desc` (as words), made on first use.
+#[cfg(windows)]
+pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let raw = *desc;
+    let key = placed_key(desc);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
@@ -2348,6 +2598,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        placed_evict::asked(r);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -2369,6 +2620,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    placed_evict::made(out as usize, address, desc);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host

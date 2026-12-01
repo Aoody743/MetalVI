@@ -754,6 +754,16 @@ pub(crate) fn resource_gone(resource: usize) {
     with(|p| p.resource_gone(resource));
 }
 
+/// Whether a slot of ours names `resource` (resolved from a view of it).
+pub(crate) fn names_resource(resource: usize) -> bool {
+    with(|p| p.resources.get(&resource).is_some_and(|s| !s.is_empty()))
+}
+
+/// Whether slots are tracked by resource at all (prep on).
+pub(crate) fn tracks_resources() -> bool {
+    mode() != Mode::Off
+}
+
 /// A title heap was released (`metal::forget_heap`).
 pub(crate) fn heap_gone(heap: usize) {
     if mode() == Mode::Off {
@@ -875,6 +885,11 @@ fn dep_of(view: &View) -> Option<Dep> {
                 Some(Dep::Texture { resource: *r })
             }
         }
+        // The resource made for it, so freeing it invalidates the slot
+        // (`resource::placed_evict`).
+        View::Placed(_, resource, desc) if resource[0] != 1 => Some(Dep::Texture {
+            resource: crate::resource::placed_resource(crate::backend::metal_views::placed_address(desc), resource).unwrap_or(0),
+        }),
         View::Placed(..) => Some(Dep::Texture { resource: 0 }),
         View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => None,
     }
