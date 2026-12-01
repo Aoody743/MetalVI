@@ -14,6 +14,7 @@
 //! misses too. Nothing here decides when to save: the caller does
 //! ([`PipelineArchive::should_save`]).
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -152,7 +153,10 @@ impl PipelineArchive {
                 }
                 Err(e) => {
                     why = Some(e.to_string());
-                    let _ = std::fs::rename(&path, path.with_extension("bad"));
+                    // B4: move the unreadable file aside with a unique name,
+                    // never swallowing the rename error and never piling up
+                    // more than one side-car per path in this process launch.
+                    sidecar_corrupt_archive(&path, &e);
                     new_archive(device, None)?
                 }
             }
@@ -521,6 +525,75 @@ fn cancel_requested(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Acquire))
 }
 
+/// B4: paths already side-carred in this process launch, so a repeated
+/// `open()` of the same corrupt file does not pile up a directory of `.bad`
+/// files.
+static BAD_SIDED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+/// Claim the one side-car action for `path` in this launch. Returns `true`
+/// only on the first claim; later calls for the same path return `false`.
+fn claim_sidecar(handled: &mut HashSet<PathBuf>, path: &Path) -> bool {
+    if handled.contains(path) {
+        return false;
+    }
+    handled.insert(path.to_path_buf());
+    true
+}
+
+/// B4: choose a non-colliding side-car destination for a corrupt archive.
+/// The plain `<path>.bad` is preferred when free; otherwise a unique suffix
+/// from `suffix(n)` is appended (`<path>.bad-<n>`) until an unused name is
+/// found. `exists` and `suffix` are injected so the policy is CPU-testable
+/// without touching the filesystem; the returned path never already exists.
+fn bad_sidecar_candidate(
+    path: &Path,
+    exists: impl Fn(&Path) -> bool,
+    mut suffix: impl FnMut(u32) -> String,
+) -> PathBuf {
+    let base = path.with_extension("bad");
+    if !exists(&base) {
+        return base;
+    }
+    let mut n = 1u32;
+    loop {
+        let candidate = path.with_extension(format!("bad-{}", suffix(n)));
+        if !exists(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Move an unreadable archive aside (B4). At most one side-car per path per
+/// process launch; the destination is unique so an existing `.bad` is never
+/// overwritten; any rename failure is logged with kind/raw_os_error instead of
+/// being swallowed.
+fn sidecar_corrupt_archive(path: &Path, load_error: &dyn std::fmt::Display) {
+    let mut guard = BAD_SIDED.lock().unwrap_or_else(|e| e.into_inner());
+    let handled = guard.get_or_insert_with(HashSet::new);
+    if !claim_sidecar(handled, path) {
+        eprintln!(
+            "INFO Metal pipeline archive corrupt but already side-carred this launch: {}",
+            path.display()
+        );
+        return;
+    }
+    let candidate = bad_sidecar_candidate(path, |p| p.exists(), |n| n.to_string());
+    match std::fs::rename(path, &candidate) {
+        Ok(()) => eprintln!(
+            "WARN Metal pipeline archive unreadable, moved aside to {}: {load_error}",
+            candidate.display()
+        ),
+        Err(re) => eprintln!(
+            "WARN Metal pipeline archive side-car rename failed src={} dst={} kind={:?} os={:?}: {re}; load error: {load_error}",
+            path.display(),
+            candidate.display(),
+            re.kind(),
+            re.raw_os_error(),
+        ),
+    }
+}
+
 static GLOBAL: RwLock<Option<Arc<PipelineArchive>>> = RwLock::new(None);
 
 /// Makes `archive` the one every pipeline of this crate goes through
@@ -827,5 +900,50 @@ kernel void square(device uint* b [[buffer(0)]], uint i [[thread_position_in_gri
         assert!(!cancel_requested(Some(&flag)));
         flag.store(true, Ordering::Release);
         assert!(cancel_requested(Some(&flag)));
+    }
+
+    #[test]
+    fn bad_sidecar_prefers_plain_bad_when_free() {
+        let path = Path::new("/cache/foo.metalar");
+        let got = bad_sidecar_candidate(path, |_| false, |n| n.to_string());
+        assert_eq!(got, PathBuf::from("/cache/foo.bad"));
+    }
+
+    #[test]
+    fn bad_sidecar_unique_when_bad_exists_and_never_overwrites() {
+        let path = Path::new("/cache/foo.metalar");
+        // The plain .bad and .bad-1 already exist on disk; .bad-2 is free.
+        let existing: HashSet<PathBuf> = [
+            PathBuf::from("/cache/foo.bad"),
+            PathBuf::from("/cache/foo.bad-1"),
+        ]
+        .into_iter()
+        .collect();
+        let exists = |p: &Path| existing.contains(p);
+        let got = bad_sidecar_candidate(path, exists, |n| n.to_string());
+        assert_eq!(got, PathBuf::from("/cache/foo.bad-2"));
+        assert!(!existing.contains(&got), "must never return an existing destination");
+    }
+
+    #[test]
+    fn bad_sidecar_skips_every_existing_suffix_until_free() {
+        let path = Path::new("/cache/foo.metalar");
+        // Base .bad plus .bad-1..=4 all exist; .bad-5 is the first free name.
+        let mut existing: HashSet<PathBuf> = [PathBuf::from("/cache/foo.bad")].into_iter().collect();
+        for n in 1..=4 {
+            existing.insert(PathBuf::from(format!("/cache/foo.bad-{n}")));
+        }
+        let exists = |p: &Path| existing.contains(p);
+        let got = bad_sidecar_candidate(path, exists, |n| format!("{n}"));
+        assert_eq!(got, PathBuf::from("/cache/foo.bad-5"));
+    }
+
+    #[test]
+    fn sidecar_claim_is_once_per_launch_per_path() {
+        let mut handled = HashSet::new();
+        let p = Path::new("/cache/foo.metalar");
+        assert!(claim_sidecar(&mut handled, p));
+        assert!(!claim_sidecar(&mut handled, p), "same path only once per launch");
+        assert!(claim_sidecar(&mut handled, Path::new("/cache/bar.metalar")));
     }
 }
