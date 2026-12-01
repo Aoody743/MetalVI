@@ -617,7 +617,6 @@ const BIND_CACHE_CAP: usize = 256;
 /// Cache lookup outcome: a still-valid stage, a present-but-stale entry
 /// (an epoch advanced since it was stored), or no entry at all.
 #[cfg(windows)]
-#[derive(Debug)]
 enum CacheHit {
     Hit(MetalStage),
     Stale,
@@ -3084,8 +3083,12 @@ impl State {
                     BIND_CACHE[0].fetch_add(1, Ordering::Relaxed);
                     return Ok(stage);
                 }
-                CacheHit::Stale => BIND_CACHE[2].fetch_add(1, Ordering::Relaxed),
-                CacheHit::Miss => BIND_CACHE[1].fetch_add(1, Ordering::Relaxed),
+                CacheHit::Stale => {
+                    BIND_CACHE[2].fetch_add(1, Ordering::Relaxed);
+                }
+                CacheHit::Miss => {
+                    BIND_CACHE[1].fetch_add(1, Ordering::Relaxed);
+                }
             }
         } else {
             BIND_CACHE[3].fetch_add(1, Ordering::Relaxed);
