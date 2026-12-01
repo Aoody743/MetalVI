@@ -71,3 +71,6 @@ pub(crate) mod watch;
 // Record gate VICTORY_METAL_TVM=1; lazy-refill gate VICTORY_METAL_TVM_LAZY_REFILL=1;
 // both default off (legacy recheck scan keeps refreshing copies).
 pub(crate) mod texture_version;
+// m31 dispatch trace: env-gated ordered op dump / pipeline identity map.
+#[cfg(windows)]
+pub(crate) mod metal_trace;

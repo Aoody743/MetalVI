@@ -192,6 +192,7 @@ fn observer(ops: Vec<Arc<MetalOp>>) -> Observe {
 
 /// The segments that run `ops` (all compute: [`compute_only`]), in order.
 pub(crate) fn segments(ops: &[Arc<MetalOp>]) -> Vec<Segment> {
+    crate::backend::metal_trace::dump_compute(ops);
     let mut out = Vec::new();
     let mut i = 0;
     while i < ops.len() {

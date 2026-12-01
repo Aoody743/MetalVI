@@ -919,6 +919,7 @@ impl MetalBackend {
         }
         let made = made.ok().map(Arc::new);
         package::note_compute(&made, p);
+        super::metal_trace::note_pipeline(p);
         made
     }
 
@@ -1003,6 +1004,7 @@ impl MetalBackend {
 
     fn run_batch_with(&self, ops: &[Arc<MetalOp>], ext: Option<&mut External>) -> bool {
         let _split = super::metal_split::scope(super::metal_split::B::Encode);
+        super::metal_trace::dump_submission(ops);
         let external = ext.is_some();
         // Encoding for the timeline: no lane guard of `run` sets this
         // thread's lane idle afterwards, so every way out does (a label
