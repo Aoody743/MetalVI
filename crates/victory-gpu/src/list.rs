@@ -1065,7 +1065,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             record_buffer_copy(this, list, to, from, a.min(b) as usize);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    if let Some(command) = crate::backend::metal_native::Command::copy(dst, src) {
+        push_native_command(this, command);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, dst, src);
 }
 
@@ -1614,13 +1618,18 @@ extern "system" fn clear_rtv(
             left: r.left, top: r.top, right: r.right, bottom: r.bottom,
         }).collect();
         if let Some(command) = crate::backend::metal_native::Command::clear(record, color, rects) {
-            // SAFETY: the title supplied one of our live lists.
-            let list = unsafe { &*this.cast::<List>() };
-            list.native_commands.lock().unwrap_or_else(|e| e.into_inner()).push(command);
+            push_native_command(this, command);
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, handle, color, count, rects);
+}
+
+#[cfg(target_os = "macos")]
+fn push_native_command(this: This, command: crate::backend::metal_native::Command) {
+    // SAFETY: the title supplied one of our live lists.
+    let list = unsafe { &*this.cast::<List>() };
+    list.native_commands.lock().unwrap_or_else(|e| e.into_inner()).push(command);
 }
 
 #[cfg(target_os = "macos")]

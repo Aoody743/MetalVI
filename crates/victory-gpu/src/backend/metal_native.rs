@@ -135,11 +135,48 @@ fn backend() -> Option<&'static NativeMetal> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Command {
+pub(crate) enum Command {
+    Clear(Clear),
+    Copy { src: Texture, dst: Texture },
+}
+
+#[derive(Clone)]
+pub(crate) struct Clear {
     texture: Texture,
     pixel: WMTPixelFormat,
     color: [f32; 4],
     rects: Vec<ClearRect>,
+}
+
+fn color_target(resource: This) -> Option<Texture> {
+    let _pool = Pool::new();
+    let backend = backend()?;
+    crate::resource::native_texture(resource, |desc| {
+        if desc.dimension != 3
+            || desc.depth_or_array_size != 1
+            || desc.mip_levels != 1
+            || desc.sample_count != 1
+            || desc.flags & 1 == 0
+            || desc.flags & 2 != 0
+        {
+            return None;
+        }
+        let format = crate::resource::target_format(crate::resource::pc_format(desc.format));
+        let pixel_format =
+            WMTPixelFormat(super::metal_map::map_pixel_format(format as i32)? as u32);
+        backend
+            .device
+            .new_texture(&TextureDescriptor {
+                pixel_format,
+                width: u32::try_from(desc.width).ok()?,
+                height: desc.height,
+                usage: WMTTextureUsage(1 | 4),
+                type_: WMTTextureType::WMTTextureType2D,
+                options: WMTResourceOptions::WMTResourceStorageModePrivate,
+                ..Default::default()
+            })
+            .ok()
+    })
 }
 
 impl Command {
@@ -149,44 +186,57 @@ impl Command {
             return None;
         }
         let pixel = WMTPixelFormat(super::metal_map::map_pixel_format(words[0] as i32)? as u32);
-        let _pool = Pool::new();
-        let backend = backend()?;
-        let texture = crate::resource::native_texture(record.resource, |desc| {
-            if desc.dimension != 3
-                || desc.depth_or_array_size != 1
-                || desc.mip_levels != 1
-                || desc.sample_count != 1
-                || desc.flags & 1 == 0
-                || desc.flags & 2 != 0
-            {
-                return None;
-            }
-            let format = crate::resource::target_format(crate::resource::pc_format(desc.format));
-            let base = WMTPixelFormat(super::metal_map::map_pixel_format(format as i32)? as u32);
-            backend
-                .device
-                .new_texture(&TextureDescriptor {
-                    pixel_format: base,
-                    width: u32::try_from(desc.width).ok()?,
-                    height: desc.height,
-                    usage: WMTTextureUsage(1 | 4),
-                    type_: WMTTextureType::WMTTextureType2D,
-                    options: WMTResourceOptions::WMTResourceStorageModePrivate,
-                    ..Default::default()
-                })
-                .ok()
-        })?;
+        let texture = color_target(record.resource)?;
         if texture.pixel_format() != pixel {
             return None;
         }
-        Some(Self {
+        Some(Self::Clear(Clear {
             texture,
             pixel,
             color,
             rects,
-        })
+        }))
     }
 
+    pub(crate) fn copy(dst: This, src: This) -> Option<Self> {
+        if dst == src {
+            return None;
+        }
+        let (src, _) = crate::resource::native_present_texture(src)?;
+        let dst = color_target(dst)?;
+        if src.pixel_format() != dst.pixel_format()
+            || src.width() != dst.width()
+            || src.height() != dst.height()
+        {
+            return None;
+        }
+        Some(Self::Copy { src, dst })
+    }
+
+    fn encode(&self, backend: &NativeMetal, cb: &CommandBuffer) -> Result<()> {
+        match self {
+            Self::Clear(clear) => clear.encode(backend, cb),
+            Self::Copy { src, dst } => {
+                let mut blit = cb.blit_encoder()?;
+                blit.copy_from_texture_to_texture(
+                    src,
+                    0,
+                    0,
+                    [0; 3],
+                    [src.width(), src.height(), 1],
+                    dst,
+                    0,
+                    0,
+                    [0; 3],
+                );
+                blit.finish();
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Clear {
     fn encode(&self, backend: &NativeMetal, cb: &CommandBuffer) -> Result<()> {
         if self.rects.is_empty() {
             let mut pass = RenderPass {
@@ -279,26 +329,30 @@ mod tests {
         let _pool = Pool::new();
         let backend = backend().expect("native Metal backend");
         let pixel = WMTPixelFormat::WMTPixelFormatRGBA8Unorm;
-        let texture = backend
-            .device
-            .new_texture(&TextureDescriptor {
-                pixel_format: pixel,
-                width: 4,
-                height: 4,
-                usage: WMTTextureUsage(1 | 4),
-                type_: WMTTextureType::WMTTextureType2D,
-                options: WMTResourceOptions::WMTResourceStorageModePrivate,
-                ..Default::default()
-            })
-            .unwrap();
+        let make_texture = || {
+            backend
+                .device
+                .new_texture(&TextureDescriptor {
+                    pixel_format: pixel,
+                    width: 4,
+                    height: 4,
+                    usage: WMTTextureUsage(1 | 4),
+                    type_: WMTTextureType::WMTTextureType2D,
+                    options: WMTResourceOptions::WMTResourceStorageModePrivate,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let texture = make_texture();
+        let copied = make_texture();
         let commands = [
-            Command {
+            Command::Clear(Clear {
                 texture: texture.clone(),
                 pixel,
                 color: [1., 0., 0., 1.],
                 rects: vec![],
-            },
-            Command {
+            }),
+            Command::Clear(Clear {
                 texture: texture.clone(),
                 pixel,
                 color: [0., 1., 0., 1.],
@@ -308,6 +362,10 @@ mod tests {
                     right: 3,
                     bottom: 3,
                 }],
+            }),
+            Command::Copy {
+                src: texture.clone(),
+                dst: copied.clone(),
             },
         ];
         submit(&commands);
@@ -316,7 +374,7 @@ mod tests {
         let cb = backend.queue.command_buffer().unwrap();
         let mut blit = cb.blit_encoder().unwrap();
         blit.copy_from_texture_to_buffer(
-            &texture,
+            &copied,
             0,
             0,
             [0, 0, 0],
