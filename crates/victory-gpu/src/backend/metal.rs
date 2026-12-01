@@ -459,7 +459,7 @@ fn complete_checked(
     if !fuse::commit_if_open(cb) {
         return Err(victory_metal::Error("Metal safety stop already tripped".into()));
     }
-    let watch = inflight::watch(ops);
+    let watch = inflight::watch(ops, label, estimated_ns, encoded);
     metal_phase::here(Phase::WaitForCommandBuffer);
     let result = cb.wait();
     drop(flight);
@@ -3163,9 +3163,25 @@ mod inflight {
 
     /// An indirect dispatch's arguments: name, records, stride, max, count.
     type Args = (String, u64, u32, u32, Option<u64>);
-    /// (serial, started, what it holds, its first indirect dispatches) of
-    /// the command buffer waited for.
-    static NOW: Mutex<Option<(u64, Instant, String, Vec<Args>)>> = Mutex::new(None);
+
+    /// What the monitor needs to name a hung command buffer. Auxiliary
+    /// command buffers (present conversion/blit, texture uploads, writeback,
+    /// capture readback) carry real GPU work but no recorded [`MetalOp`]s;
+    /// their identity is their static site label plus the encoded-work summary,
+    /// so the record keeps both instead of deriving everything from `ops`.
+    struct Held {
+        serial: u64,
+        started: Instant,
+        label: &'static str,
+        estimate_ns: u64,
+        what: String,
+        ops: Vec<Arc<MetalOp>>,
+        encoded: victory_metal::EncodedWork,
+        args: Vec<Args>,
+    }
+
+    /// (serial, started, record) of the command buffer waited for.
+    static NOW: Mutex<Option<Held>> = Mutex::new(None);
 
     /// Up to `n` dwords of title memory at `va`, when committed.
     fn peek(va: u64, n: usize) -> Option<Vec<u32>> {
@@ -3192,6 +3208,47 @@ mod inflight {
             .collect::<Vec<_>>()
             .join("; ")
     }
+
+    /// Encoded-work summary for an auxiliary command buffer that has no recorded
+    /// operations: volumes the title list cannot name per op.
+    fn encoded_summary(e: &victory_metal::EncodedWork) -> String {
+        format!("groups={} inputs={} samples={} resolve_px={} blit_bytes={} blit_texels={}",
+            e.groups, e.draw_inputs, e.attachment_samples, e.resolve_pixels, e.blit_bytes, e.blit_texels)
+    }
+
+    /// Per-operation identity for the hang warning: program name (which embeds
+    /// the 16-hex shader hash) and group/record counts, the first eight, then
+    /// `…+N`. Built only on the warning path, never per submission.
+    fn describe_ops_detail(ops: &[Arc<MetalOp>]) -> String {
+        if ops.is_empty() {
+            return "(no recorded operations: auxiliary command buffer)".into();
+        }
+        use crate::backend::metal_draw::DrawKind;
+        let parts: Vec<String> = ops.iter().take(8).enumerate().map(|(i, op)| match &**op {
+            MetalOp::Dispatch(c) => format!("{i}: dispatch {} groups={:?}", c.pso.name, c.groups),
+            MetalOp::DispatchIndirect(c) => format!("{i}: indirect {} max={}", c.pso.name, c.max),
+            MetalOp::Draw(d) => match &d.kind {
+                DrawKind::Mesh { groups } => format!("{i}: draw {} mesh {groups:?}", d.pso.name),
+                DrawKind::Geometry { draw, .. } => format!("{i}: draw {} geometry {:?}", d.pso.name, draw.groups),
+                DrawKind::Indirect { max, .. } => format!("{i}: draw {} indirect max={max}", d.pso.name),
+                DrawKind::Vertices { count, instances, .. } => format!("{i}: draw {} vertices {count}x{instances}", d.pso.name),
+                DrawKind::Indexed { count, instances, .. } => format!("{i}: draw {} indexed {count}x{instances}", d.pso.name),
+                DrawKind::Generated { indices, instances, .. } => format!("{i}: draw {} generated {}x{instances}", d.pso.name, indices.len()),
+            },
+            MetalOp::Clear(_) => format!("{i}: clear"),
+            MetalOp::Copy(_) => format!("{i}: texture copy"),
+            MetalOp::FloatRowReadback { .. } => format!("{i}: readback"),
+            MetalOp::BufferCopy { bytes, .. } => format!("{i}: buffer copy {bytes} B"),
+            MetalOp::Resolve(_) => format!("{i}: resolve"),
+            MetalOp::Ambient(_) => format!("{i}: ambient"),
+        }).collect();
+        let mut parts = parts;
+        if ops.len() > 8 {
+            parts.push(format!("…+{}", ops.len() - 8));
+        }
+        parts.join("; ")
+    }
+
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     pub(super) struct Watch;
@@ -3250,8 +3307,12 @@ mod inflight {
     }
 
     /// Marks `ops` in flight until the returned guard drops; a monitor
-    /// thread logs them once if that takes over 8 s.
-    pub(super) fn watch(ops: &[Arc<MetalOp>]) -> Watch {
+    /// thread logs them once if that takes over 8 s. `label` is the static
+    /// submit site, `estimate_ns` the plan-side reservation, `encoded` the
+    /// encoded-work volumes (the only identity an auxiliary no-op-slice buffer
+    /// carries).
+    pub(super) fn watch(ops: &[Arc<MetalOp>], label: &'static str, estimate_ns: u64,
+        encoded: victory_metal::EncodedWork) -> Watch {
         static MONITOR: Once = Once::new();
         MONITOR.call_once(|| {
             let _ = std::thread::Builder::new().name("metal-hang-watch".into()).spawn(|| {
@@ -3275,16 +3336,22 @@ mod inflight {
                     let held = {
                         let now = NOW.lock().unwrap_or_else(|e| e.into_inner());
                         match &*now {
-                            Some((serial, started, what, args)) if *serial != told && started.elapsed() > Duration::from_secs(8) =>
-                                Some((*serial, started.elapsed().as_secs(), what.clone(), args.clone())),
+                            Some(h) if h.serial != told && h.started.elapsed() > Duration::from_secs(8) =>
+                                Some((h.serial, h.started.elapsed().as_secs(), h.label, h.estimate_ns,
+                                    h.what.clone(), h.ops.clone(), h.encoded, h.args.clone())),
                             _ => None,
                         }
                     };
-                    if let Some((serial, elapsed_s, what, args)) = held {
+                    if let Some((serial, elapsed_s, label, estimate_ns, what, ops, encoded, args)) = held {
                         told = serial;
-                        tracing::warn!(elapsed_s, ops = %what, "Metal: a command buffer has not completed (GPU hang?)");
+                        tracing::warn!(elapsed_s, seq = serial, site = label, ops = ops.len(),
+                            est_ns = estimate_ns, encoded = %encoded_summary(&encoded), what = %what,
+                            "Metal: a command buffer has not completed (GPU hang?)");
+                        tracing::warn!(elapsed_s, seq = serial, ops = %describe_ops_detail(&ops),
+                            "Metal: the hung command buffer's operations");
                         let args = args_now(&args);
-                        tracing::warn!(elapsed_s, indirect = %args, "Metal: the hung command buffer's indirect arguments");
+                        tracing::warn!(elapsed_s, seq = serial, indirect = %args,
+                            "Metal: the hung command buffer's indirect arguments");
                     }
                 }
             });
@@ -3299,7 +3366,16 @@ mod inflight {
                 args.push((c.pso.name.clone(), c.records_va, c.stride, c.max, c.count_va));
             }
         }
-        *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((serial, Instant::now(), describe(ops), args));
+        *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held {
+            serial,
+            started: Instant::now(),
+            label,
+            estimate_ns,
+            what: describe(ops),
+            ops: ops.to_vec(),
+            encoded,
+            args,
+        });
         Watch
     }
 }

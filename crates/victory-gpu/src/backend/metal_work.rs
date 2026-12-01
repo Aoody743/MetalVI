@@ -291,6 +291,16 @@ fn solo_estimate_of(key: usize) -> u64 {
     solo_estimate_with(key, false, guard())
 }
 
+#[cfg(test)]
+fn direct_solo_learn_test(cell: &AtomicU64, ns: u64) {
+    learn_direct_solo(cell, ns);
+}
+
+#[cfg(test)]
+fn direct_timeline_ns_test(cell: &AtomicU64, units: u64) -> u64 {
+    direct_timeline_ns(cell, units)
+}
+
 fn solo_estimate_with(key: usize, indirect: bool, g: Guard) -> u64 {
     solo_of(key).filter(|s| s.max_ns != 0 || s.heavy).map_or(WINDOW_NS, |s| g.estimate(s, indirect))
 }
@@ -298,6 +308,23 @@ fn solo_estimate_with(key: usize, indirect: bool, g: Guard) -> u64 {
 fn solo_learn_time(key: usize, ns: u64) {
     let mut map = SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry(key).or_default();
+    if e.heavy {
+        // Revisit the heavy mark: this program just completed a healthy solo
+        // command buffer (under the heavy threshold). The packed overrun it
+        // was blamed for was sharing/context rather than this operation, so
+        // shed the mark. Re-learn from this sighting: alone until seen twice
+        // again (`samples < 2`); a solo back over `heavy_ns` keeps the mark,
+        // and a packed overrun marks it heavy again. A genuinely heavy
+        // operation cannot be packed straight back in on this revocation
+        // alone.
+        if ns < guard().heavy_ns {
+            e.heavy = false;
+            e.warm_max_ns = ns;
+            e.samples = 1;
+        }
+        e.max_ns = e.max_ns.max(ns);
+        return;
+    }
     e.max_ns = e.max_ns.max(ns);
     if e.samples > 0 {
         e.warm_max_ns = e.warm_max_ns.max(ns);
@@ -324,6 +351,9 @@ pub(super) fn cost(op: &MetalOp) -> (u64, bool) {
         return c;
     }
     let Some((cost, units)) = profile(op) else { return (WINDOW_NS, false) };
+    if matches!(op, MetalOp::Dispatch(_)) {
+        return (direct_reservation_ns(cost, units), false);
+    }
     let measured = cost.load(Ordering::Relaxed);
     // Bootstrap only. Neither an estimate nor an observed time is a WCET.
     (if measured == 0 { WINDOW_NS } else { units.saturating_mul(measured).max(100_000) }, false)
@@ -365,6 +395,55 @@ fn learn_draw_ops(ops: &[Arc<MetalOp>], ns: u64) {
     }
 }
 
+/// Per direct-dispatch pipeline (its `cost_ns` cell's address): the whole GPU
+/// time of a command buffer that held only that one dispatch.
+///
+/// The per-group cost is learned from healthy solo samples and extrapolated
+/// linearly to the planned group count; a divergent kernel whose groups spin
+/// to their loop budget does not move that per-group number, so the linear
+/// estimate collapses to milliseconds (half-wave runaways: a 708 ms command
+/// buffer was estimated at 12 ms). The longest solo whole-buffer time seen
+/// for the pipeline is a lower bound the linear model cannot erode: a program
+/// once measured alone at N ms cannot be planned below N ms per dispatch.
+static DIRECT_SOLO_MAX_NS: std::sync::Mutex<Option<HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+fn direct_solo_max(cell: &AtomicU64) -> Option<u64> {
+    DIRECT_SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?
+        .get(&(std::ptr::from_ref(cell) as usize)).copied()
+}
+
+fn learn_direct_solo(cell: &AtomicU64, ns: u64) {
+    if ns == 0 { return; }
+    let mut map = DIRECT_SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = map.get_or_insert_with(HashMap::new).entry(std::ptr::from_ref(cell) as usize).or_default();
+    *e = (*e).max(ns);
+}
+
+/// Direct dispatch cost on the timeline: per-unit cost times units, floored by
+/// the longest solo whole-buffer time recorded for this pipeline.
+fn direct_timeline_ns(cell: &AtomicU64, units: u64) -> u64 {
+    let measured = cell.load(Ordering::Relaxed);
+    if measured == 0 {
+        return WINDOW_NS;
+    }
+    let mut ns = units.saturating_mul(measured).max(TIMELINE_FLOOR_NS);
+    if let Some(max_solo) = direct_solo_max(cell) {
+        ns = ns.max(max_solo);
+    }
+    ns
+}
+
+/// Direct dispatch cost on the old reservation path: same lower bound, the
+/// old 100 µs per-op floor.
+fn direct_reservation_ns(cell: &AtomicU64, units: u64) -> u64 {
+    let measured = cell.load(Ordering::Relaxed);
+    let mut ns = if measured == 0 { WINDOW_NS } else { units.saturating_mul(measured).max(100_000) };
+    if let Some(max_solo) = direct_solo_max(cell) {
+        ns = ns.max(max_solo);
+    }
+    ns
+}
+
 /// An operation's estimate for the execution timeline's batching
 /// (`exec::Segment::estimate_ns`), and whether it is a learned indirect
 /// operation (the packing guard's budget then holds for its whole command
@@ -391,6 +470,9 @@ pub(super) fn timeline_cost(op: &MetalOp) -> (u64, bool) {
             .map_or((WINDOW_NS, false), |s| (s.max_ns.saturating_mul(2).max(TIMELINE_FLOOR_NS), false));
     }
     let Some((cell, units)) = profile(op) else { return (WINDOW_NS, false) };
+    if matches!(op, MetalOp::Dispatch(_)) {
+        return (direct_timeline_ns(cell, units), false);
+    }
     let measured = cell.load(Ordering::Relaxed);
     if measured == 0 {
         return (WINDOW_NS, false);
@@ -459,6 +541,16 @@ pub(super) fn observe(ops: &[Arc<MetalOp>], seen: victory_metal::exec::Observed)
     }
     super::pass_merge::observe(ops, ns);
     learn_draw_ops(ops, ns);
+    // A one-op direct dispatch: remember its whole solo time as that pipeline's
+    // lower bound (the direct-dispatch floor in `direct_timeline_ns`). Mixed
+    // command buffers do not teach it: their time is not the operation's own.
+    if let [op] = ops
+        && ns != 0
+        && solo_learn()
+        && let MetalOp::Dispatch(c) = &**op
+    {
+        learn_direct_solo(&c.pso.cost_ns, ns);
+    }
     if ns >= LOG_NS {
         static LINES: AtomicU64 = AtomicU64::new(0);
         if LINES.fetch_add(1, Ordering::Relaxed) < 100 {
@@ -861,8 +953,16 @@ fn guarded_indirect_estimates_and_heavy_operations() {
     assert!(make_heavy(KEY));
     assert!(!make_heavy(KEY), "already heavy");
     assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS);
+    // A healthy solo revisits the heavy mark: it sheds heavy, but re-learns
+    // from scratch (alone until seen twice again).
     solo_learn_time(KEY, 10_000);
-    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "heavy for good");
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "revoked but seen once: alone");
+    solo_learn_time(KEY, 20_000);
+    assert_eq!(solo_estimate_with(KEY, true, g), 200_000, "second healthy sighting: packed again");
+    // A solo back over the heavy threshold keeps the mark.
+    make_heavy(KEY);
+    solo_learn_time(KEY, 3_000_000);
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "heavy solo keeps the mark");
 }
 
 #[test]
@@ -932,4 +1032,73 @@ fn packed_chunks_keep_order_and_bound_estimates() {
     assert_eq!(fit_packed(std::iter::repeat_n((200_000, false), 300), pack), 250);
     // 30 ms of draws, then a packed op: cut before it.
     assert_eq!(fit_packed([(30_000_000, false), (200_000, true)].into_iter(), pack), 1);
+}
+
+/// Defect 甲 (underestimate): a per-group cost learned from healthy small solo
+/// samples must not be linearly extrapolated to thousands of groups below the
+/// longest whole solo time seen for that pipeline.
+#[test]
+fn direct_dispatch_floored_by_longest_solo_time() {
+    // Two pipelines with a healthy per-group cost of 1 ns/group.
+    let a = AtomicU64::new(1);
+    let b = AtomicU64::new(1);
+    // Earlier solo whole-buffer times: A ~21 µs; B (CollectTriangles class) up
+    // to 21.282 ms on 1–11 groups.
+    direct_solo_learn_test(&a, 21_000);
+    direct_solo_learn_test(&b, 21_282_000);
+    // A at 4608 groups: linear extrapolation is 4608 ns, but the solo floor
+    // (21 µs) holds the estimate up.
+    let a_ns = direct_timeline_ns_test(&a, 4608);
+    assert!(a_ns >= 21_000, "A estimate {a_ns} ns below its solo floor");
+    // B at 32 groups: linear is 32 ns; the 21.282 ms solo floor dominates.
+    let b_ns = direct_timeline_ns_test(&b, 32);
+    assert_eq!(b_ns, 21_282_000);
+    // An unlearned cell still takes the whole window bootstrap.
+    let fresh = AtomicU64::new(0);
+    assert_eq!(direct_timeline_ns_test(&fresh, 4608), WINDOW_NS);
+}
+
+/// The m41 runaway chunk (seq=49066) replayed at the cost-model level:
+/// 18× A @4608, 12× B @32, 4 small dispatches. The fixed estimate must stay
+/// in the hundreds-of-ms band instead of collapsing to the 12 ms linear sum.
+#[test]
+fn runaway_chunk_estimate_stays_in_hundreds_of_ms() {
+    let a = AtomicU64::new(1);
+    let b = AtomicU64::new(1);
+    direct_solo_learn_test(&a, 21_000);
+    direct_solo_learn_test(&b, 21_282_000);
+    let mut total = 0u64;
+    for _ in 0..18 { total += direct_timeline_ns_test(&a, 4608); }
+    for _ in 0..12 { total += direct_timeline_ns_test(&b, 32); }
+    for _ in 0..4 { total += direct_timeline_ns_test(&a, 1); }
+    println!("runaway chunk estimate: {:.3} ms", total as f64 / 1e6);
+    // Every B op keeps its 21.282 ms solo floor.
+    assert!(total >= 12 * 21_282_000, "B solo floor not applied");
+    // Not the 12 ms linear collapse anymore: at least 100 ms.
+    assert!(total >= 100_000_000, "estimate still collapsed to milliseconds");
+    // Still within 6× the 707.967 ms GPU time.
+    assert!(total <= 6 * 707_967_000, "estimate over 6× GPU");
+}
+
+/// Defect 乙 (overestimate): a heavy mark sheds on a later healthy solo, but
+/// re-learns from scratch; a relapsing solo back over the threshold re-locks.
+#[test]
+fn heavy_mark_revokes_on_healthy_solo_and_relocks_on_relapse() {
+    const KEY: usize = 0x7_0000_0000_0001;
+    let g = Guard::DEFAULT;
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "unseen: alone");
+    solo_learn_time(KEY, 500_000); // first sighting
+    solo_learn_time(KEY, 400_000); // second: healthy, packable
+    assert_eq!(solo_estimate_with(KEY, true, g), 2_000_000); // 400 µs × 4
+    make_heavy(KEY);
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "heavy: alone");
+    // Healthy solo later: mark sheds, one sighting so still alone.
+    solo_learn_time(KEY, 300_000);
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "revoked, seen once: alone");
+    solo_learn_time(KEY, 350_000);
+    assert_eq!(solo_estimate_with(KEY, true, g), 1_400_000, "second healthy: packed again");
+    // Relapse: a heavy solo keeps / remakes the mark.
+    make_heavy(KEY);
+    solo_learn_time(KEY, 3_000_000);
+    assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "heavy solo relocks");
 }
