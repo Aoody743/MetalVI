@@ -2490,15 +2490,7 @@ impl MetalBackend {
     pub(crate) fn wave_scratch_gpu(&self) -> u64 {
         self.wave_scratch
             .get_or_init(|| {
-                use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-                let bytes = 32usize << 20;
-                // SAFETY: fresh page-aligned allocation kept for the run.
-                let mem = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-                if mem.is_null() {
-                    return None;
-                }
-                // SAFETY: lives for the run (never freed).
-                let buffer = unsafe { self.device.wrap(mem, bytes as u64) }.ok()?;
+                let (buffer, _) = self.wrap_zeroed(32 << 20)?;
                 self.add_resident(&[buffer.handle()]);
                 Some(buffer)
             })
@@ -2709,48 +2701,25 @@ impl MetalBackend {
     fn new_ring(&self, capacity: usize) -> Option<Ring> {
         #[cfg(test)]
         if work::FAULT.get() == Some("ring") { return None; }
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let bytes = (capacity * size_of::<DescriptorEntry>()).next_multiple_of(64 << 10);
-        // SAFETY: a fresh allocation, kept for the run (a smaller old ring
-        // is dropped with its buffer; nothing in flight uses it).
-        let mem = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        if mem.is_null() {
-            return None;
-        }
-        // SAFETY: as above.
-        let buffer = unsafe { self.device.wrap(mem, bytes as u64) }.ok()?;
+        let (buffer, mem) = self.wrap_zeroed(bytes)?;
         self.add_resident(&[buffer.handle()]);
         Some(Ring { buffer, entries: mem.cast(), capacity: bytes / size_of::<DescriptorEntry>() })
     }
 
     fn new_heap(&self, count: u32, samplers: bool) -> Option<MetalHeap> {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let capacity = if samplers {
             count
         } else {
             count.max(victory_shader::emit::SLOT_STRIDES_COUNT) + memory::slots() + 1
         };
         let bytes = (capacity as usize * size_of::<DescriptorEntry>()).next_multiple_of(64 << 10);
-        // SAFETY: a fresh allocation (zero: every slot empty), never freed
-        // (heaps live as long as the title's).
-        let mem = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        if mem.is_null() {
-            return None;
-        }
-        // SAFETY: as above.
-        let buffer = unsafe { self.device.wrap(mem, bytes as u64) }.ok()?;
+        let (buffer, mem) = self.wrap_zeroed(bytes)?;
         let strides = if samplers {
             None
         } else {
             let sbytes = (victory_shader::emit::SLOT_STRIDES_DWORDS as usize * 4).next_multiple_of(64 << 10);
-            // SAFETY: fresh allocation for the SLOT_STRIDES table: strides, then view addresses
-            // (zero-initialized).
-            let smem = unsafe { VirtualAlloc(std::ptr::null(), sbytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-            if smem.is_null() {
-                return None;
-            }
-            // SAFETY: as above.
-            let sbuf = unsafe { self.device.wrap(smem, sbytes as u64) }.ok()?;
+            let (sbuf, smem) = self.wrap_zeroed(sbytes)?;
             Some((sbuf, smem.cast::<u32>()))
         };
         if let Some((sbuf, _)) = &strides {
@@ -2759,6 +2728,20 @@ impl MetalBackend {
             self.add_resident(&[buffer.handle()]);
         }
         Some(MetalHeap { buffer, entries: mem.cast(), count, capacity, strides })
+    }
+
+    fn wrap_zeroed(&self, bytes: usize) -> Option<(Buffer, *mut u8)> {
+        use victory_platform::mem::{self, Protect};
+
+        // SAFETY: alloc chooses a fresh range and commits zero-filled pages.
+        let at = unsafe { mem::alloc(None, bytes, Protect::READ_WRITE) }.ok()?;
+        // SAFETY: the resulting allocation is kept for the life of the process.
+        if let Ok(buffer) = unsafe { self.device.wrap(at.cast(), bytes as u64) } {
+            return Some((buffer, at));
+        }
+        // SAFETY: the failed wrap did not take ownership of this allocation.
+        let _ = unsafe { mem::release(at, bytes) };
+        None
     }
 
     fn make_compute(&self, p: &HostPipeline) -> Result<MetalCompute, String> {
