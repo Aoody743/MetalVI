@@ -648,6 +648,57 @@ pub(crate) fn forget_heap(heap: usize) {
     }
 }
 
+/// Metal objects of freed placed textures, kept until running work is done
+/// with them: (when retired, out of the residency set yet, views, textures).
+#[allow(clippy::type_complexity)]
+static RETIRED: Mutex<Vec<(std::time::Instant, bool, Vec<victory_metal::Object>, Vec<Arc<super::metal_texture::MetalTexture>>)>> =
+    Mutex::new(Vec::new());
+pub(crate) static RETIRED_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Takes `resource`'s Metal texture and views out of the tables (before
+/// the resource is released) into [`RETIRED`]; [`sweep_retired`] takes
+/// them out of the residency set after 20 s and lets them go after 30 s.
+pub(crate) fn retire_resource_textures(resource: usize) {
+    let Some(Some(b)) = BACKEND.get() else { return };
+    let texture = b.textures.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource).flatten();
+    let mut objects = Vec::new();
+    b.views.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, v| {
+        if k.0 == resource {
+            objects.push(v.0.clone());
+            false
+        } else {
+            true
+        }
+    });
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((std::time::Instant::now(), false, objects, texture.into_iter().collect()));
+}
+
+/// Retired Metal objects 20 s old leave the residency set, 30 s old are
+/// let go (`placed_evict`'s sweep, every 10 s).
+pub(crate) fn sweep_retired() {
+    let Some(Some(b)) = BACKEND.get() else { return };
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut handles = Vec::new();
+    for (at, out, _, textures) in retired.iter_mut() {
+        if !*out && at.elapsed().as_secs() >= 20 {
+            *out = true;
+            for t in textures.iter() {
+                handles.push(t.texture.handle());
+                if let Some(twin) = &t.twin {
+                    handles.extend(twin.handles());
+                }
+            }
+        }
+    }
+    if !handles.is_empty() {
+        b.chunks().residency().remove(&handles);
+        b.residency_dirty.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let before = retired.len();
+    retired.retain(|(at, out, _, _)| !(*out && at.elapsed().as_secs() >= 30));
+    RETIRED_FREED.fetch_add((before - retired.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn forget_resource(resource: usize) {
     super::metal_slot_cache::stale();
     prep::resource_gone(resource);
@@ -1023,6 +1074,14 @@ impl MetalBackend {
             let timed = now_s >= LAST_S.load(std::sync::atomic::Ordering::Relaxed) + 30;
             if timed {
                 LAST_S.store(now_s, std::sync::atomic::Ordering::Relaxed);
+                crate::resource::placed_evict::start();
+                use crate::resource::placed_evict::{MADE_AGAIN, RELEASED};
+                tracing::info!(
+                    released = RELEASED.load(std::sync::atomic::Ordering::Relaxed),
+                    made_again = MADE_AGAIN.load(std::sync::atomic::Ordering::Relaxed),
+                    metal_freed = RETIRED_FREED.load(std::sync::atomic::Ordering::Relaxed),
+                    "Metal: placed textures freed"
+                );
             }
             // Saturating: `last` is u64::MAX once a capped count was logged,
             // and `last + 2048` wrapped to 2047 there: the line went out at
