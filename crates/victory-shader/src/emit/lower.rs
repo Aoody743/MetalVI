@@ -5254,6 +5254,52 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// The value an image store at `inst` writes to all four channels from
+    /// VGPRs `reg..reg + 4`, when that is one word assembled from bit fields
+    /// (through plain `v_mov_b32` copies).
+    fn packed_word(&self, inst: &Inst, reg: u8) -> Option<Value> {
+        let writer = |v: Value| {
+            self.x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { return v };
+                let Fields::Valu(f) = &w.fields else { return v };
+                match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => {
+                        match w.read(Reg::V(reg)) {
+                            Some(from) => v = from,
+                            None => return v,
+                        }
+                    }
+                    _ => return v,
+                }
+            }
+            v
+        };
+        let first = source(inst.read(Reg::V(reg))?);
+        for k in 1..4u8 {
+            if source(inst.read(Reg::V(reg + k))?) != first {
+                return None;
+            }
+        }
+        const ASSEMBLY: [&str; 7] = [
+            "v_or_b32",
+            "v_or3_b32",
+            "v_lshl_or_b32",
+            "v_and_or_b32",
+            "v_bfi_b32",
+            "v_perm_b32",
+            "v_alignbit_b32",
+        ];
+        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {

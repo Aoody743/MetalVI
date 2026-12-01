@@ -272,6 +272,26 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
+            // One word assembled from bit fields and written to every channel
+            // is a packed texel (R9G9B9E5 into R32_UINT). A float store can
+            // change bits that read as a NaN. Ported from
+            // pragyaangaur/VIctory-macOS@3b842a25.
+            if !*d16
+                && let Some(word) = self.packed_word(inst, reg)
+            {
+                let x = self.i32_of(word)?;
+                let h = self.handle(site, src, false, (props.0, 0x405))?;
+                let at = self.begin_guarded(guard);
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend([x; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s
+                    .op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.

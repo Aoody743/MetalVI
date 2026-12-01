@@ -690,6 +690,68 @@ fn ds_nop_and_ds_permute_lower() {
 }
 
 #[test]
+fn a_packed_image_store_keeps_the_integer_word() {
+    // LLVM bitcode stores the opcode name in its 6-bit character encoding.
+    let has = |dxil: &[u8], name: &str| {
+        let c = crate::Container::parse(dxil).unwrap();
+        let part = c.part(crate::FourCC::DXIL).unwrap();
+        let bits: Vec<_> = part
+            .data
+            .iter()
+            .flat_map(|&b| (0..8).map(move |k| (b >> k) & 1))
+            .collect();
+        let want: Vec<_> = name
+            .bytes()
+            .flat_map(|b| {
+                let word = u16::from(b & 31) | 32 | (u16::from(b >> 5) << 6);
+                (0..12).map(move |k| ((word >> k) & 1) as u8)
+            })
+            .collect();
+        bits.windows(want.len()).any(|s| s == want)
+    };
+    let layout = vec![root(RootType::Table, 0, 0)];
+    let used = vec![UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 8,
+        user_data: 0,
+        slot: 0,
+    }];
+    // s1 = 0; load the image UAV to s[8:15]; address in v8,v9.
+    let head = [
+        0xBE81_0380u32,
+        0xF40C_0200,
+        0xFA00_0000,
+        0x7E10_0280,
+        0x7E12_0280,
+    ];
+    let store = [0xF020_0F08, 0x0002_0108, S_ENDPGM];
+    // v_or_b32 v1, v5, v6, then copies of v1 into v2, v3, v4.
+    let mut packed = head.to_vec();
+    packed.extend_from_slice(&[
+        0x7E0A_0281,
+        0x7E0C_0282,
+        0x3802_0D05, // v_or_b32 v1, v5, v6
+        0x7E04_0301, // v_mov_b32 v2, v1
+        0x7E06_0301,
+        0x7E08_0301,
+    ]);
+    packed.extend_from_slice(&store);
+    let packed = lower_with(&packed, layout.clone(), used.clone()).expect("packed store");
+    assert!(has(&packed.dxil, "textureStore.i32"), "packed word stays an integer");
+    // Four independent channels stay a float store.
+    let mut plain = head.to_vec();
+    plain.extend_from_slice(&[0x7E02_0281, 0x7E04_0282, 0x7E06_0283, 0x7E08_0284]);
+    plain.extend_from_slice(&store);
+    let plain = lower_with(&plain, layout, used).expect("float store");
+    assert!(has(&plain.dxil, "textureStore.f32"));
+    assert!(!has(&plain.dxil, "textureStore.i32"));
+}
+
+#[test]
 fn a_clamped_unsigned_add_saturates() {
     // VOP3 v_add_nc_u32 v1, 1, 1 with the clamp bit. Opcode is the VOP2
     // opcode plus 0x100.
