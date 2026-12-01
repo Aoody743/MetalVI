@@ -35,10 +35,6 @@ pub mod fence;
 pub mod frame;
 #[cfg(windows)]
 mod fx;
-// Its count of the seconds is the same everywhere; only Windows builds
-// have threads to walk.
-#[cfg_attr(not(windows), allow(dead_code))]
-mod hangwatch;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -69,7 +65,7 @@ mod texture;
 mod watch;
 
 #[cfg(windows)]
-pub use hangwatch::on_stall;
+pub use backend::watch::on_stall;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]

@@ -599,7 +599,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| {
         // Frames that stop coming (`VICTORY_HANG_WATCH`): watched from here on.
-        crate::hangwatch::start();
+        crate::backend::watch::start();
         match create() {
             Ok(host) => Some(host),
             Err(e) => {

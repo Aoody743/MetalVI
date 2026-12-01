@@ -25,9 +25,14 @@ extern "system" fn create_device(
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     // What the GPU side's watch for frames that stop coming prints every
-    // thread's stack with (`VICTORY_HANG_WATCH`).
-    #[cfg(windows)]
-    victory_gpu::on_stall(victory_loader::dump_stacks);
+    // thread's stack with (`VICTORY_HANG_WATCH`). This fork's loader exposes
+    // `dump_stacks` in diagnostics builds only and returns `()`; the watcher
+    // wants a walked-thread count, so wrap it.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    victory_gpu::on_stall(|| {
+        victory_loader::dump_stacks();
+        0
+    });
     device::create(adapter, parameters, iid, out)
 }
 

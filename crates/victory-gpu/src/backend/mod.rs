@@ -63,3 +63,7 @@ pub(crate) mod metal_mirrors;
 pub(crate) mod metal_texown;
 // Plan v3 S3 "D": the frame split (VICTORY_METAL_FRAME_SPLIT).
 pub(crate) mod metal_split;
+// T0.6: frames that stop coming dump every thread's stack
+// (VICTORY_HANG_WATCH, ported from Ahmet-Dedeler/VIctory@0e6b145b).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod watch;

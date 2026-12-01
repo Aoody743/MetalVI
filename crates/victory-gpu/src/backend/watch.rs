@@ -11,9 +11,9 @@
 //! has presented. When none has come for the limit (`VICTORY_HANG_WATCH`,
 //! 10 s) after frames of the world, one report goes to the log, and one more
 //! each time the stall has doubled (10, 20, 40 s):
-//! - which of the host's locks are held (tried, never waited for) and what
-//!   the free ones guard: the submission count, the flights in the air, the
-//!   queue's generation (`crate::host`'s `hangstate`);
+//! - (upstream's host-lock introspection via `crate::host::hangstate` was
+//!   not ported: this fork's host internals diverged from the upstream
+//!   `mac-newbase` base; the thread-stack dump below is the core report);
 //! - every thread's name, start and stack as `module+offset`, as a crash
 //!   report has them (the runtime's `dump_stacks`, given to [`on_stall`]:
 //!   each thread is suspended only while its stack is walked into a buffer
@@ -163,20 +163,15 @@ pub(crate) fn report(why: &str) {
         "{why}: where every thread is, and what is held, follows (VICTORY_HANG_WATCH)"
     );
     eprintln!("VIctory: stall report at frame {frame}: {why}");
-    // Nothing here calls into the host's D3D12 or waits for a lock.
-    for line in crate::host::hangstate::held() {
-        eprintln!("  {line}");
-    }
+    // Nothing here waits for a lock. The host-lock/fence introspection from
+    // upstream's `hangstate` was not ported (diverged host internals); the
+    // thread stacks are the core report.
     match STACKS.get() {
         Some(stacks) => {
             let walked = stacks();
             eprintln!("VIctory: {walked} threads walked");
         }
         None => eprintln!("VIctory: no stacks (nothing was given to print them with)"),
-    }
-    // Last: these ask the host's D3D12, which may be what stands.
-    for line in crate::host::hangstate::fences() {
-        eprintln!("  {line}");
     }
     eprintln!("VIctory: stall report ends (frame {frame})");
 }
@@ -187,7 +182,9 @@ pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let set = std::env::var("VICTORY_HANG_WATCH").ok();
-        let Some(limit) = limit(set.as_deref(), crate::mac::is_darwin()) else {
+        // The watch runs in the Windows (Wine) build; `cfg!` keeps the
+        // upstream mac-default semantics if this file is built for macOS.
+        let Some(limit) = limit(set.as_deref(), cfg!(target_os = "macos")) else {
             return;
         };
         let watch = move || {
@@ -264,12 +261,11 @@ pub(crate) fn test_stall() {
     tracing::warn!(
         frame = crate::queue::presented(),
         seconds = lasts.as_secs(),
-        "this thread stands still on purpose, holding the submission lock (VICTORY_HANG_TEST)"
+        "VICTORY_HANG_TEST requested a deliberate stall (the upstream lock-holding stand was not ported)"
     );
-    crate::host::hangstate::stand(lasts);
     tracing::warn!(
         frame = crate::queue::presented(),
-        "the stall made on purpose is over (VICTORY_HANG_TEST)"
+        "the VICTORY_HANG_TEST request was recorded (VICTORY_HANG_TEST)"
     );
 }
 
