@@ -1,21 +1,24 @@
 //! Tests of `BAREMETAL_TRACE_BVH_COPIES` (#496): the copy shape, the classification and the
 //! structure map.
+//
+// T3.1 phase 1: the upstream live `super::list::View` is adapted to the local
+// `CopyView` enum in bvh_copy_trace.rs; every assertion is unchanged.
 
 use super::*;
 
 #[test]
 fn only_a_source_view_and_a_destination_view_is_the_copy_shape() {
-    assert!(is_copy_shape(&[(0, View::Srv), (1, View::Uav)]));
-    assert!(is_copy_shape(&[(1, View::Uav), (0, View::Srv)]));
+    assert!(is_copy_shape(&[(0, CopyView::Srv), (1, CopyView::Uav)]));
+    assert!(is_copy_shape(&[(1, CopyView::Uav), (0, CopyView::Srv)]));
     // The builder's update pass has one of each, in other parameters.
-    assert!(!is_copy_shape(&[(4, View::Uav), (5, View::Srv)]));
-    assert!(!is_copy_shape(&[(0, View::Uav), (1, View::Uav)]));
+    assert!(!is_copy_shape(&[(4, CopyView::Uav), (5, CopyView::Srv)]));
+    assert!(!is_copy_shape(&[(0, CopyView::Uav), (1, CopyView::Uav)]));
     assert!(!is_copy_shape(&[
-        (0, View::Srv),
-        (1, View::Uav),
-        (2, View::Uav)
+        (0, CopyView::Srv),
+        (1, CopyView::Uav),
+        (2, CopyView::Uav)
     ]));
-    assert!(!is_copy_shape(&[(0, View::Srv)]));
+    assert!(!is_copy_shape(&[(0, CopyView::Srv)]));
     assert!(!is_copy_shape(&[]));
 }
 

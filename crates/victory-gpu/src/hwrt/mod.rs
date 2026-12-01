@@ -39,6 +39,10 @@ pub(crate) mod meshlet;
 pub(crate) mod packed;
 pub(crate) mod positions;
 
+// BM BVH-copy trace pure classifier (BareMetalVI@9b1ad561). The live GPU
+// snapshot/present hooks are deferred to phase 2 after T2.4.
+pub(crate) mod bvh_copy_trace;
+
 // synth.rs is the upstream synthetic-BVH test fixture (Ahmet@434d4c3). It
 // depends on `hwrt::decode` (the D-group host ray-query route, deliberately
 // not ported in phase 1) and on `victory_shader::bvh` walk helpers. The file
