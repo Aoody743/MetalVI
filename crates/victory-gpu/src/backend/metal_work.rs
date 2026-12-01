@@ -1089,7 +1089,7 @@ fn heavy_mark_revokes_on_healthy_solo_and_relocks_on_relapse() {
     assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "unseen: alone");
     solo_learn_time(KEY, 500_000); // first sighting
     solo_learn_time(KEY, 400_000); // second: healthy, packable
-    assert_eq!(solo_estimate_with(KEY, true, g), 2_000_000); // 400 µs × 4
+    assert_eq!(solo_estimate_with(KEY, true, g), 1_600_000); // 400 µs × 4 (first sighting kept out of warm_max)
     make_heavy(KEY);
     assert_eq!(solo_estimate_with(KEY, true, g), WINDOW_NS, "heavy: alone");
     // Healthy solo later: mark sheds, one sighting so still alone.
