@@ -16,6 +16,7 @@
 //! their side effects are dropped too, and what they compute is only read
 //! through derivatives.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -406,6 +407,18 @@ pub enum LaneExit {
     Indirect,
 }
 
+/// Memoized answers of the emitter's repeated lane-block graph walks
+/// (`lane_regions` / `all_lane_blocks` in `emit/lower.rs`). The outer `Option`
+/// distinguishes "not computed yet" from a computed `None` (an indirect exit
+/// makes the lane-region analysis undefined). The cache lives inside the
+/// [`Structured`] it describes, so it is rebuilt per structured program and
+/// never shared across shaders; reuse only returns the same pure answer.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct LaneBlockCache {
+    pub regions: Option<Option<Vec<(usize, Vec<bool>)>>>,
+    pub all_lane: Option<Option<Vec<bool>>>,
+}
+
 /// A [`Program`] as one lane runs it: same blocks, per-lane branches.
 #[derive(Debug, Clone)]
 pub struct Structured {
@@ -450,6 +463,10 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// T1.1: per-program memoization of the lane-block analysis the emitter asks repeatedly
+    /// (`lane_regions` / `all_lane_blocks`). Pure functions of this structure; cached answers
+    /// are identical to a fresh walk, so lowering output is byte-for-byte unchanged.
+    pub(crate) lane_cache: RefCell<LaneBlockCache>,
 }
 
 impl Structured {
@@ -875,6 +892,7 @@ impl<'a> Lanes<'a> {
             exits,
             guards,
             reach: cond.to_vec(),
+            lane_cache: RefCell::default(),
         })
     }
 

@@ -419,6 +419,17 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+    // T1.1: memoized per structured program; `Lower::new` asks this several times and
+    // `half_sum` asks again, each previously rebuilding the post-dominator walk.
+    if let Some(cached) = st.lane_cache.borrow().all_lane.clone() {
+        return cached;
+    }
+    let computed = compute_all_lane_blocks(st);
+    st.lane_cache.borrow_mut().all_lane = Some(computed.clone());
+    computed
+}
+
+fn compute_all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions(st)? {
@@ -433,6 +444,17 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
+    // T1.1: one post-dominator fixed-point pass plus per-branch reachability per
+    // structured program, reused by `all_lane_blocks` and `branches_around`.
+    if let Some(cached) = st.lane_cache.borrow().regions.clone() {
+        return cached;
+    }
+    let computed = compute_lane_regions(st);
+    st.lane_cache.borrow_mut().regions = Some(computed.clone());
+    computed
+}
+
+fn compute_lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
