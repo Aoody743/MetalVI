@@ -94,9 +94,15 @@ pub use backend::metal::{title_memory_persistent, title_memory_persistent_gone};
 /// archive. The backend singleton is never dropped, so the host calls this on
 /// its normal exit path; it must not be wired to the circuit-breaker `stop()`
 /// / `stop_submissions` (the upstream `tripped()` path skips the flush).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn flush_pipeline_archive() {
     backend::metal_archive::flush_for_shutdown();
+}
+
+/// Opens the same Metal archive used by the graphics backend on macOS.
+#[cfg(target_os = "macos")]
+pub fn open_native_pipeline_archive(device: &victory_metal::Device, cache_dir: &std::path::Path) {
+    backend::metal_archive::open_at(device, Some(cache_dir));
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]

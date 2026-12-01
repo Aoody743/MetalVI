@@ -177,12 +177,12 @@ fn archive_name_for(device_name: &str) -> String {
 }
 
 /// The archive file `VICTORY_METAL_ARCHIVE` asks for, if any.
-fn wanted_path(device: &Device) -> Option<PathBuf> {
+fn wanted_path(device: &Device, cache_dir: Option<&Path>) -> Option<PathBuf> {
     match resolve_target(&|k| std::env::var_os(k)) {
         ArchiveTarget::Off => None,
         ArchiveTarget::Path(p) => Some(p),
         ArchiveTarget::Default => {
-            let dir = default_archive_dir()?;
+            let dir = cache_dir.map(Path::to_path_buf).or_else(default_archive_dir)?;
             let _ = crate::make_dir(&dir);
             // Log the raw name: the on-disk name is a slug+hash and must stay
             // traceable to the physical device.
@@ -195,8 +195,13 @@ fn wanted_path(device: &Device) -> Option<PathBuf> {
 /// Opens and installs the archive `VICTORY_METAL_ARCHIVE` asks for. With
 /// `VICTORY_METAL_ARCHIVE_READONLY=1` it may name several files separated
 /// by `;`, all looked in (filled offline from frame-package replays).
+#[cfg(windows)]
 pub(crate) fn open(device: &Device) {
-    let Some(path) = wanted_path(device) else { return };
+    open_at(device, None);
+}
+
+pub(crate) fn open_at(device: &Device, cache_dir: Option<&Path>) {
+    let Some(path) = wanted_path(device, cache_dir) else { return };
     let text = path.to_string_lossy().into_owned();
     // A directory: every `*.metalar` in it, looked in only (the offline
     // compute archives of `victory-warm-metal --archive <dir>`).
@@ -497,9 +502,9 @@ mod dir_tests {
     #[test]
     fn env_decision_table_defaults_on_and_kill_switch_wins() {
         use std::collections::HashMap;
-        let env = |map: &HashMap<&str, &str>| -> impl Fn(&str) -> Option<OsString> + '_ {
+        fn env<'a>(map: &'a HashMap<&str, &str>) -> impl Fn(&str) -> Option<OsString> + 'a {
             move |k| map.get(k).map(|v| OsString::from(*v))
-        };
+        }
         // Unset / empty / "1" -> default on.
         assert_eq!(resolve_target(&env(&HashMap::new())), ArchiveTarget::Default);
         assert_eq!(resolve_target(&env(&[("VICTORY_METAL_ARCHIVE", "")].into())), ArchiveTarget::Default);

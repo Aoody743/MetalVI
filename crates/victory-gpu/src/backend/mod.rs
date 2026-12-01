@@ -50,7 +50,7 @@ pub mod metal_warm;
 #[cfg(windows)]
 pub mod metal_ambient;
 // P8: pipeline binary archive (VICTORY_METAL_ARCHIVE).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal_archive;
 // Metal pipelines made ahead of their first use (VICTORY_METAL_PREBUILD_THREADS).
 #[cfg(windows)]

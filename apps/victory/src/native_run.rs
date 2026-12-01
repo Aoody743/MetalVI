@@ -63,6 +63,12 @@ pub fn run(
         "loading the native Metal event hook requires libvictorymetal.dylib"
     );
     let config = victory_core::Config::load()?;
+    let _pool = victory_metal::Pool::new();
+    let device = victory_metal::Device::first().context("selecting the native Metal device")?;
+    let metal_cache = std::env::var_os("VICTORY_METAL_CACHE")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| config.cache_dir.join("metal"), Into::into);
+    victory_gpu::open_native_pipeline_archive(&device, &metal_cache);
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let mut title = runtime::Title::from_manifest(&manifest);
@@ -104,6 +110,7 @@ pub fn run(
     let code = runner
         .join()
         .map_err(|_| anyhow::anyhow!("title launcher panicked"))??;
+    victory_gpu::flush_pipeline_archive();
     anyhow::ensure!(code == 0, "title exited with {code:#010x}");
     Ok(())
 }
