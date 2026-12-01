@@ -1125,28 +1125,87 @@ mod traverse_tests {
         inst: u32,
     }
 
-    /// Independent brute-force reference: test every triangle with the same
-    /// watertight [`triangle`] math, apply the same extent rule, keep nearest.
+    // ─────────────────────────────────────────────────────────────────────
+    // Independent reference intersection math.
+    //
+    // The brute-force oracle below MUST NOT call the reviewed [`triangle`]
+    // watertight shear/edge-function test: the traverser and the reference
+    // would then share the same intersection arithmetic, so a systematic
+    // error in `bvh::triangle` would be mirrored and the differential would
+    // be self-proving. Instead we use a hand-written classic double-sided
+    // Möller–Trumbore determinant/barycentric test (different algorithm),
+    // adapted from the standalone verification oracle
+    // `.dev/work/T3.2-oracle/oracle.rs`. The watertight math it contrasts
+    // with is ported from shitisix/native-victory-macos@0178d47e (GPL-3.0).
+    // ─────────────────────────────────────────────────────────────────────
+
+    fn mt_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+    fn mt_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+    fn mt_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    /// Classic double-sided Möller–Trumbore. Returns the ray parameter `t`
+    /// (`hit = origin + t * direction`) or `None` on a miss / parallel ray /
+    /// degenerate triangle / out-of-extent hit. The extent rule matches the
+    /// traverser's inclusive `0 <= t <= ray.extent`; the determinant and
+    /// barycentric weights are computed independently of [`triangle`].
+    fn mt_intersect(ray: &Ray, v: &[[f32; 3]; 3]) -> Option<f32> {
+        const EPS_DET: f32 = 1e-12;
+        const EPS_UV: f32 = 1e-6;
+
+        let e1 = mt_sub(v[1], v[0]);
+        let e2 = mt_sub(v[2], v[0]);
+        let p = mt_cross(ray.direction, e2);
+        let det = mt_dot(e1, p);
+        if det.abs() < EPS_DET || !det.is_finite() {
+            return None; // parallel to the triangle plane or degenerate
+        }
+        let inv_det = 1.0 / det;
+
+        let tv = mt_sub(ray.origin, v[0]);
+        let u = mt_dot(tv, p) * inv_det;
+        if u < -EPS_UV || u > 1.0 + EPS_UV {
+            return None;
+        }
+
+        let q = mt_cross(tv, e1);
+        let vv = mt_dot(ray.direction, q) * inv_det;
+        if vv < -EPS_UV || u + vv > 1.0 + EPS_UV {
+            return None;
+        }
+
+        let t = mt_dot(e2, q) * inv_det;
+        if !t.is_finite() || t < 0.0 || t > ray.extent {
+            return None;
+        }
+        Some(t)
+    }
+
+    /// Independent brute-force reference: test every triangle with the
+    /// [`mt_intersect`] Möller–Trumbore math (never [`triangle`]), keep the
+    /// nearest hit. Ties keep the first triangle in slice order (the fixed
+    /// scenes never tie exactly).
     fn brute_force(tris: &[FlatTri], ray: &Ray) -> Option<TraversalHit> {
         let mut best: Option<TraversalHit> = None;
         for tri in tris {
-            let r = triangle(&tri.verts, ray);
-            let num = r[0];
-            let det = r[1];
-            if num == f32::INFINITY || !num.is_finite() || !det.is_finite() || det == 0.0 {
-                continue;
-            }
-            let t = num / det;
-            if !t.is_finite() || t < 0.0 || t > ray.extent {
-                continue;
-            }
-            if best.map_or(true, |b| t < b.t) {
-                best = Some(TraversalHit {
-                    t,
-                    prim: tri.prim,
-                    geom: tri.geom,
-                    inst: tri.inst,
-                });
+            if let Some(t) = mt_intersect(ray, &tri.verts) {
+                if best.map_or(true, |b| t < b.t) {
+                    best = Some(TraversalHit {
+                        t,
+                        prim: tri.prim,
+                        geom: tri.geom,
+                        inst: tri.inst,
+                    });
+                }
             }
         }
         best
