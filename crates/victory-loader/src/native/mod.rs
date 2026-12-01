@@ -35,6 +35,12 @@ pub mod dump;
 // dispatch divergence merge (module + its 6 unit tests compile and pass on x86_64).
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod lookup_exit;
+// T2.1 M10: macOS load-time Rosetta loop scanner (R7/R8/R9/R10/R13); pure decoder,
+// scanner and trampoline builders plus its 2 unit tests. The image.rs load-time hook
+// (R11, must run before finalize() changes page protection) is deferred to the
+// image/dispatch divergence merge; until wired the module is dead-code.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(crate) mod rosetta_loops;
 #[cfg(target_arch = "x86_64")]
 mod run;
 #[cfg(target_arch = "x86_64")]

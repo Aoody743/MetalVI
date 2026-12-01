@@ -33,11 +33,13 @@ pub const CLZERO_LOOP_LEN: usize = 12;
 /// leaving `cmp rax, <reg>; jb clzero` at `site + 7..12` intact.
 pub const CLZERO_PATCH_LEN: usize = 7;
 
-/// `BAREMETAL_PATCH_ROSETTA_LOOPS`: on by default; `=0` leaves the image bytes
-/// untouched so `seh::signal` handles every loop trap as before.
+/// T2.1 adaptation: victory-core has no `switches` registry. Reuse the runtime
+/// trap engine's `VICTORY_INSN_PATCH` switch (default on; `=0` disables), so the
+/// load-time scanner and the first-trap patcher share one kill switch. When off,
+/// image bytes are left untouched and `seh::signal` handles every loop trap.
 pub fn patch_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| victory_core::switches::PATCH_ROSETTA_LOOPS.on())
+    *ON.get_or_init(|| std::env::var("VICTORY_INSN_PATCH").map_or(true, |v| v != "0"))
 }
 
 /// For `clzero; add rax, 0x40; cmp rax, <reg>; jb clzero` (12 bytes), the x86
