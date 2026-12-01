@@ -30,6 +30,7 @@ pub mod media;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
 pub mod net;
 pub mod speech;
+pub mod rpcrt4;
 pub mod storage;
 pub mod xasync;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
@@ -59,6 +60,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         dsp::module(),
         xg::module(),
     ];
+    all.push(rpcrt4::module());
     #[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
     all.push(apu::module());
     #[cfg(windows)]
