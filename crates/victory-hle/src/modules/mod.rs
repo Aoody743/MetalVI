@@ -19,6 +19,10 @@ pub mod dstorage;
 // T2.1: mac-only private block cache; wired into dstorage's mac branch during B-2 merge.
 #[cfg(target_os = "macos")]
 mod read_cache;
+// T2.1 A-7: fault-stack release history (x86_64/Rosetta); depends on victory_loader
+// native::seh::fault_stack (M8). mac+x86_64 only; diagnostic, not registered in all().
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(crate) mod xmem_released;
 #[cfg(windows)]
 pub mod files;
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]

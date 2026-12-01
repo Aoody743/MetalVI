@@ -7,10 +7,11 @@
 //! the switch.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
 use victory_loader::native::seh::fault_stack;
+use victory_platform::mem;
 
 /// How many releases are kept. A world frame unmaps a few hundred views at most, so this covers
 /// the seconds before a fault.
@@ -35,6 +36,45 @@ static RECENT: Mutex<VecDeque<Release>> = Mutex::new(VecDeque::new());
 /// Whether the fault-stack diagnostic keeps releases.
 pub(crate) use fault_stack::on;
 
+// T2.1 adaptation: our host_posix has no `try_region_containing`/`hold_regions`
+// region lock. A local lock plus a Mach region query preserves the upstream
+// "a held region reads as busy" semantics for the describer. Real owner/region
+// tracking lands with xmem_physical (A-5); this is a host-side shim.
+static REGION_LOCK: Mutex<()> = Mutex::new(());
+
+fn region_containing(at: usize) -> Result<Option<(usize, usize)>, ()> {
+    let _guard = REGION_LOCK.try_lock().map_err(|_| ())?;
+    Ok(mem::query(at).map(|r| (r.base, r.len)))
+}
+
+/// Test-only: hold the region lock so `describe` reports `region busy`.
+pub(crate) fn hold_regions() -> MutexGuard<'static, ()> {
+    REGION_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Active host API call name, tracked by host_posix's `enter` shim until
+/// xmem_physical (A-5) provides the real title call/return tracking.
+fn current_call() -> &'static str {
+    crate::host_posix::current_call()
+}
+/// Title return address of the active call; no-op until xmem_physical (A-5).
+fn title_return() -> usize {
+    0
+}
+
+/// Local read of the same `BAREMETAL_FAULT_STACK` switch the loader caches, for
+/// the in-process test that cannot rely on the cached `on()` across env changes.
+fn fault_stack_on() -> bool {
+    std::env::var("BAREMETAL_FAULT_STACK")
+        .map(|v| {
+            !matches!(
+                v.trim(),
+                "" | "0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Lets the dispatcher ask about faulting addresses, if the switch is on.
 pub(crate) fn install() {
     if on() {
@@ -49,10 +89,11 @@ pub(crate) fn note(what: &'static str, base: usize, len: usize) {
     }
     let release = Release {
         what,
-        call: super::xmem_physical::current_call(),
+        // T2.1: call/return tracking is a no-op until xmem_physical (A-5) lands.
+        call: current_call(),
         base,
         len,
-        ret: super::xmem_physical::title_return(),
+        ret: title_return(),
         when: Instant::now(),
     };
     keep(
@@ -85,7 +126,7 @@ fn over(recent: &VecDeque<Release>, at: usize) -> Vec<Release> {
 /// dispatch. A lock held elsewhere reads as `busy`.
 pub(crate) fn describe(at: usize) -> String {
     let now = Instant::now();
-    let region = match crate::host_posix::try_region_containing(at) {
+    let region = match region_containing(at) {
         Ok(Some((base, len))) => format!("region {base:#x}+{len:#x}"),
         Ok(None) => "no region".to_string(),
         Err(()) => "region busy".to_string(),
@@ -191,7 +232,7 @@ mod tests {
                 .is_some_and(|g| g.ends_with(" releases: busy")),
             "{got:?}"
         );
-        let held = crate::host_posix::hold_regions();
+        let held = super::hold_regions();
         let got = describe_elsewhere(0x3_0000_0000);
         drop(held);
         assert!(
@@ -213,7 +254,7 @@ mod tests {
                 let status = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "modules::xmem_released::tests::release_history_follows_the_fault_stack_switch"])
                     .env(CHILD, "1")
-                    .env(victory_core::switches::FAULT_STACK.name, setting)
+                    .env("BAREMETAL_FAULT_STACK", setting)
                     .status()
                     .unwrap();
                 assert!(status.success(), "fault-stack setting {setting}");
@@ -241,7 +282,7 @@ mod tests {
         );
         assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
         let got = describe_settled(at);
-        if !victory_core::switches::FAULT_STACK.on() {
+        if !fault_stack_on() {
             assert!(got.starts_with("no region released=[]"), "{got}");
             return;
         }
