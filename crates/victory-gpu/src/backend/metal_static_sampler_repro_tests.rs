@@ -118,6 +118,7 @@ fn make_r8_texture(backend: &MetalBackend, key: usize, value: u8) -> Arc<MetalTe
     desc.format = 61; // DXGI_FORMAT_R8_UNORM
     desc.sample_count = 1;
     let tex = Arc::new(MetalTexture {
+        bytes: 0,
         texture,
         pixel: P::WMTPixelFormatR8Unorm,
         desc,

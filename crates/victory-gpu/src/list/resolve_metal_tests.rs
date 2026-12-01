@@ -49,6 +49,7 @@ fn records_and_replays_clipped_resolve_before_copy() {
         desc.flags = u32::from(samples > 1);
         desc.sample_count = samples;
         Arc::new(MetalTexture {
+            bytes: 0,
             texture,
             pixel,
             desc,

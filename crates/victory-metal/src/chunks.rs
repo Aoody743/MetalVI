@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 
 use core::ffi::c_void;
 
+use crate::sys::obj_handle_t;
 use crate::{Buffer, Device, Error, ResidencySet, Result};
 
 mod evict;
@@ -98,6 +99,9 @@ pub struct Chunks {
     pub defer_commits: bool,
     pub batch_most: (u64, u64),
     pending: Pending,
+    /// Removals waiting for [`Chunks::commit_all`]; coalesced per batch
+    /// (T1.5 slice B, starsix55@8cdc79fa remove-side merge).
+    pending_removes: PendingRemoves,
     /// Called for every residency commit (or span wiring) that took longer
     /// than `slow_ns`, with what it was and what it carried.
     pub on_slow: Option<SlowHook>,
@@ -110,6 +114,43 @@ struct Pending {
     adds: u64,
     bytes: u64,
     spans: std::collections::HashSet<(u64, u64)>,
+}
+
+/// Residency removals deferred until the next commit. Consecutive releases of
+/// the same allocation coalesce into one `MTLResidencySet.removeAllocations`
+/// batch (T1.5 slice B, semantics from starsix55/rustory-vi @ `8cdc79fa`:
+/// the upstream `Heap` removal queue + `commit_heap_set`). The queue is pure
+/// bookkeeping; the FFI `remove` happens in [`Chunks::flush_removes`].
+#[derive(Debug, Default)]
+struct PendingRemoves {
+    handles: Vec<obj_handle_t>,
+}
+
+impl PendingRemoves {
+    fn push(&mut self, handle: obj_handle_t) {
+        // Coalesce repeated releases of the same handle within one batch.
+        if !self.handles.contains(&handle) {
+            self.handles.push(handle);
+        }
+    }
+
+    fn extend(&mut self, handles: &[obj_handle_t]) {
+        for &handle in handles {
+            self.push(handle);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    fn drain(&mut self) -> Vec<obj_handle_t> {
+        std::mem::take(&mut self.handles)
+    }
 }
 
 thread_local! {
@@ -371,6 +412,7 @@ impl Chunks {
             defer_commits: false,
             batch_most: (256, 1 << 30),
             pending: Pending::default(),
+            pending_removes: PendingRemoves::default(),
             on_slow: None,
             slow_ns: 100_000_000,
         })
@@ -424,6 +466,7 @@ impl Chunks {
             defer_commits: false,
             batch_most: (256, 1 << 30),
             pending: Pending::default(),
+            pending_removes: PendingRemoves::default(),
             on_slow: None,
             slow_ns: 100_000_000,
         })
@@ -767,11 +810,40 @@ impl Chunks {
         (self.pending.adds, self.pending.bytes)
     }
 
+    /// Removals waiting for the next commit (T1.5 slice B).
+    pub fn pending_removes_count(&self) -> u64 {
+        self.pending_removes.len() as u64
+    }
+
+    /// Defer a residency removal until the next [`Chunks::commit_all`] /
+    /// [`Chunks::commit_pending`]. Consecutive releases of the same handle
+    /// coalesce into one `removeAllocations` batch (T1.5 slice B, semantics
+    /// from starsix55/rustory-vi @ `8cdc79fa`: the upstream removal queue
+    /// merged into the residency commit). The caller must ensure the
+    /// allocation is no longer used by submitted/recorded work, as with
+    /// [`Chunks::invalidate_quiesced`]; the actual FFI call is flushed at
+    /// commit time, before `residency.commit()`.
+    pub fn remove_resident(&mut self, handles: &[obj_handle_t]) {
+        self.pending_removes.extend(handles);
+    }
+
+    /// Apply the coalesced removal batch to the residency set. Returns the
+    /// number of handles removed. Called immediately before `residency.commit()`
+    /// so the removals and any waiting additions land in one residency update.
+    fn flush_removes(&mut self) -> u64 {
+        let handles = self.pending_removes.drain();
+        if handles.is_empty() {
+            return 0;
+        }
+        self.residency.remove(&handles);
+        handles.len() as u64
+    }
+
     /// Commits the additions [`Chunks::defer_commits`] left waiting, if any
     /// (true then). The caller holds what [`Chunks::gate`] gives (the
     /// mapping gate, no GPU work in flight): it is a wiring like any other.
     pub fn commit_pending(&mut self) -> bool {
-        if self.pending.adds == 0 {
+        if self.pending.adds == 0 && self.pending_removes.is_empty() {
             return false;
         }
         self.commit_all("batch", 0);
@@ -780,15 +852,19 @@ impl Chunks {
 
     /// Commits the residency set now (`what` for the slow log; `extra`:
     /// allocations added by others, e.g. the backend's own buffers), the
-    /// waiting additions with it. Same rule as [`Chunks::commit_pending`].
+    /// waiting additions and coalesced removals with it. Same rule as
+    /// [`Chunks::commit_pending`].
     pub fn commit_all(&mut self, what: &'static str, extra: u64) {
         let started = std::time::Instant::now();
+        // Remove first, then commit: the batch's remove/add changes are all
+        // applied to the set before the single `commit()` flushes them.
+        let removes = self.flush_removes();
         self.residency.commit();
         let p = std::mem::take(&mut self.pending);
-        if p.adds != 0 {
+        if p.adds != 0 || removes != 0 {
             self.stats.batch_commits += 1;
         }
-        self.note_commit(what, started.elapsed(), p.adds + extra, p.bytes);
+        self.note_commit(what, started.elapsed(), p.adds + extra + removes, p.bytes);
     }
 
     /// Counts a residency commit and reports it if slow.
@@ -1280,5 +1356,34 @@ mod span_tests {
         }
         assert_eq!(GATES.load(Ordering::SeqCst), 1, "no more wiring");
         assert_eq!(chunks.stats.spans, 0);
+    }
+}
+
+#[cfg(test)]
+mod pending_removes_tests {
+    use super::PendingRemoves;
+
+    #[test]
+    fn consecutive_removes_coalesce_into_one_batch() {
+        let mut q = PendingRemoves::default();
+        // 10 released twice, 11 once, 12 once -> three distinct handles.
+        q.extend(&[10, 11, 10, 12]);
+        assert_eq!(q.len(), 3, "duplicate release of the same handle coalesced");
+        q.push(11);
+        assert_eq!(q.len(), 3, "a later duplicate push stays merged");
+        let batch = q.drain();
+        assert_eq!(batch, vec![10u64, 11, 12]);
+        assert!(q.is_empty());
+        // A drained queue stays empty; the next commit issues no remove FFI.
+        assert!(q.drain().is_empty());
+    }
+
+    #[test]
+    fn empty_remove_batch_is_a_noop() {
+        let mut q = PendingRemoves::default();
+        assert!(q.drain().is_empty());
+        q.extend(&[]);
+        assert_eq!(q.len(), 0);
+        assert!(q.is_empty());
     }
 }

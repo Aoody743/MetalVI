@@ -14,6 +14,11 @@ pub mod metal_heap;
 pub mod metal;
 #[cfg(any(windows, test))]
 mod metal_budget;
+// T1.5 slice A: real-allocation texture budget (Deya012@1a1903ca). Pure
+// accounting + tests compile on macOS `cargo test`; the Metal wiring is
+// windows-only (metal_texture.rs).
+#[cfg(any(windows, test))]
+mod metal_texture_budget;
 pub(crate) mod metal_defaults;
 #[cfg(any(windows, test))]
 mod metal_phase;

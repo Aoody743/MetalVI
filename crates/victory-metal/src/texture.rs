@@ -59,6 +59,21 @@ impl Texture {
         // SAFETY: a live texture.
         unsafe { sys::MTLTexture_mipmapLevelCount(self.handle()) }
     }
+
+    /// The texture's actual GPU allocation size in bytes
+    /// (`MTLTexture.allocatedSize`), if the Metal shim exports the query.
+    ///
+    /// Returns `None` when the shim/DLL does not export the selector (the
+    /// current Wine bridge only exposes the device-level
+    /// `currentAllocatedSize`); callers then fall back to the title/nominal
+    /// size, matching upstream Deya012 `1a1903ca` `held_bytes(backend, title)`.
+    pub fn allocated_size(&self) -> Option<u64> {
+        if sys::symbol(b"MTLTexture_allocatedSize\0").is_null() {
+            return None;
+        }
+        // SAFETY: the export exists and the texture is live.
+        Some(unsafe { sys::MTLTexture_allocatedSize(self.handle()) })
+    }
 }
 
 /// Safe mirror of the bindgen `WMTTextureInfo`; the bitfield getters/setters

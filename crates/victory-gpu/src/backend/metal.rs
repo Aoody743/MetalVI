@@ -508,7 +508,7 @@ pub(crate) fn timeline_gpu_busy(gpu_ns: u64) {
 /// (default 1000), each step on its own: the mapping gate, `IN_FLIGHT`, the
 /// timeline going idle, and `commit()` (always on; a few clock reads per
 /// commit).
-fn residency_timing(total: std::time::Duration, steps: [std::time::Duration; 4], adds: u64, bytes: u64) {
+fn residency_timing(total: std::time::Duration, steps: [std::time::Duration; 4], adds: u64, removes: u64, bytes: u64) {
     static MS: OnceLock<u64> = OnceLock::new();
     let limit = *MS.get_or_init(|| std::env::var("VICTORY_METAL_RESIDENCY_LOG_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000));
     if total.as_millis() as u64 <= limit {
@@ -520,7 +520,7 @@ fn residency_timing(total: std::time::Duration, steps: [std::time::Duration; 4],
         let ms = |d: std::time::Duration| d.as_millis() as u64;
         let slowest = ["mapping gate", "IN_FLIGHT", "timeline idle", "commit"][(0..4).max_by_key(|&i| steps[i]).unwrap_or(0)];
         tracing::warn!(n, total_ms = ms(total), gate_ms = ms(steps[0]), in_flight_ms = ms(steps[1]), timeline_ms = ms(steps[2]),
-            commit_ms = ms(steps[3]), slowest, adds, mb = bytes >> 20, frame = crate::frame::current(),
+            commit_ms = ms(steps[3]), slowest, adds, removes, mb = bytes >> 20, frame = crate::frame::current(),
             "Metal: slow residency commit (by step)");
     }
 }
@@ -565,6 +565,13 @@ pub(crate) struct MetalBackend {
     typed: Mutex<HashMap<(u64, u64, u32), (victory_metal::texture::Texture, DescriptorEntry)>>,
     /// Title textures by resource object (`None`: could not be made).
     pub(crate) textures: Mutex<HashMap<usize, Option<Arc<super::metal_texture::MetalTexture>>>>,
+    /// T1.5 slice A: real-allocation texture entity budget (Deya012@1a1903ca).
+    /// Stage 1 observe-only (`limit == 0`); a positive limit only soft-warns.
+    pub(crate) texture_budget: Mutex<super::metal_texture_budget::TextureBudget>,
+    /// T1.5 slice C: process-wide Metal allocated-size census (peak/steady).
+    pub(crate) memory_census: Mutex<victory_metal::memory_census::MemoryCensus>,
+    /// Throttle for emitting the `metal memory census` log line.
+    pub(crate) memory_census_last_emit: Mutex<Option<std::time::Instant>>,
     /// Texture views by (texture, view description words, unordered): the
     /// view (kept alive) and its entry.
     pub(crate) views: Mutex<HashMap<(usize, [u32; 10], bool), (victory_metal::Object, DescriptorEntry)>>,
@@ -653,7 +660,11 @@ pub(crate) fn forget_resource(resource: usize) {
     prep::resource_gone(resource);
     super::metal_texture::forget_resource_textures(resource);
     let Some(Some(b)) = BACKEND.get() else { return };
-    b.textures.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
+    let removed_texture = b.textures.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
+    // T1.5 slice A: release the destroyed texture's charge (saturating).
+    if let Some(Some(texture)) = removed_texture {
+        b.note_texture_freed(texture.bytes);
+    }
     b.views.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != resource);
     b.target_views.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != resource);
 }
@@ -797,6 +808,24 @@ impl MetalBackend {
             span_cap_mib = budgets.span >> 20,
             "Metal: title memory wrapper budgets"
         );
+        // T1.5 slice A (Deya012@1a1903ca): Metal texture entity budget. Stage 1
+        // defaults to observe-only (limit 0); VICTORY_METAL_TEXTURE_BUDGET_MB
+        // opts into the soft WARN cap. The suggested value is logged for the
+        // future default, but is not enforced until a run measures `live`.
+        let texture_budget_limit = std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.saturating_mul(1 << 20))
+            .unwrap_or(0);
+        let texture_budget_suggested = super::metal_texture_budget::suggested_texture_budget(
+            device.recommended_max_working_set_size().unwrap_or(0),
+            0,
+        );
+        tracing::info!(
+            texture_budget_limit_mb = texture_budget_limit >> 20,
+            texture_budget_suggested_mb = texture_budget_suggested >> 20,
+            "Metal texture entity budget"
+        );
         chunks.span_cap = budgets.span;
         chunks.alias = Some(physical_alias);
         chunks.mirror = Some(physical_mirror);
@@ -826,6 +855,9 @@ impl MetalBackend {
             uploads_pending: std::sync::atomic::AtomicUsize::new(0),
             ring: Mutex::new(None),
             textures: Mutex::new(HashMap::new()),
+            texture_budget: Mutex::new(super::metal_texture_budget::TextureBudget::new(texture_budget_limit)),
+            memory_census: Mutex::new(victory_metal::memory_census::MemoryCensus::new()),
+            memory_census_last_emit: Mutex::new(None),
             views: Mutex::new(HashMap::new()),
         })
     }
@@ -839,6 +871,53 @@ impl MetalBackend {
         self.residency_dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Defer residency removals to the next [`MetalBackend::commit_residency`].
+    /// Consecutive releases of the same handle are coalesced into one
+    /// `removeAllocations` batch inside [`Chunks::commit_all`] (T1.5 slice B,
+    /// starsix55@8cdc79fa remove-side merge). The caller must only release an
+    /// allocation after all submitted/recorded work that reads it is done;
+    /// the quiesced invalidation path ([`Chunks::invalidate_quiesced`]) still
+    /// removes immediately and is not routed through this queue.
+    pub(crate) fn remove_resident(&self, handles: &[victory_metal::sys::obj_handle_t]) {
+        if handles.is_empty() {
+            return;
+        }
+        let mut chunks = self.chunks();
+        chunks.remove_resident(handles);
+        self.residency_dirty.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// T1.5 slice C: sample the device Metal allocated size into the census and
+    /// emit a stable `metal memory census` line at most every ~2 s. Best-effort:
+    /// when the shim does not expose `currentAllocatedSize`, no sample/line is
+    /// produced (the Python parser still handles a missing census section).
+    pub(crate) fn sample_memory_census(&self) {
+        let now = std::time::Instant::now();
+        let emit = {
+            let mut last = self.memory_census_last_emit.lock().unwrap_or_else(|e| e.into_inner());
+            match *last {
+                None => {
+                    *last = Some(now);
+                    true
+                }
+                Some(prev) if now.duration_since(prev) >= std::time::Duration::from_secs(2) => {
+                    *last = Some(now);
+                    true
+                }
+                _ => false,
+            }
+        };
+        let Some(allocated) = self.device.current_allocated_size() else {
+            return;
+        };
+        let mut census = self.memory_census.lock().unwrap_or_else(|e| e.into_inner());
+        census.record(allocated);
+        if emit {
+            let recommended = self.device.recommended_max_working_set_size();
+            tracing::info!("{}", census.format_line(recommended));
+        }
+    }
+
     /// Commits what was added to the residency set: this backend's own
     /// buffers ([`MetalBackend::add_resident`]) and the spans whose commit
     /// waited for the batch (batched wiring), in one commit. Each wait for
@@ -848,7 +927,8 @@ impl MetalBackend {
         let mut chunks = self.chunks();
         let dirty = self.residency_dirty.swap(false, std::sync::atomic::Ordering::AcqRel);
         let (adds, bytes) = chunks.pending();
-        if !dirty && adds == 0 {
+        let removes = chunks.pending_removes_count();
+        if !dirty && adds == 0 && removes == 0 {
             return;
         }
         let _split = super::metal_split::scope(super::metal_split::B::Residency);
@@ -875,16 +955,26 @@ impl MetalBackend {
         drop(timeline_phase);
         let timeline = t.elapsed();
         note_gate_wait("residency commit", "timeline idle", timeline);
-        // One commit for the batch's spans and our own buffers.
+        // One commit for the batch's spans, our own buffers and the coalesced
+        // removals (remove side flushed first inside commit_all).
         let t = std::time::Instant::now();
         let commit_phase = metal_phase::within(Phase::ResidencyCommit);
-        chunks.commit_all(if adds != 0 { "batch" } else { "own buffers" }, u64::from(dirty));
+        let what = if adds != 0 {
+            "batch"
+        } else if removes != 0 {
+            "remove batch"
+        } else {
+            "own buffers"
+        };
+        chunks.commit_all(what, u64::from(dirty));
         drop(commit_phase);
         let commit = t.elapsed();
         set_waiter("");
         let ns = |d: std::time::Duration| d.as_nanos() as u64;
         super::metal_split::residency([ns(gate), ns(in_flight), ns(timeline), ns(commit)]);
-        residency_timing(start.elapsed(), [gate, in_flight, timeline, commit], adds, bytes);
+        residency_timing(start.elapsed(), [gate, in_flight, timeline, commit], adds, removes, bytes);
+        // T1.5 slice C: best-effort device allocated-size census (peak/steady).
+        self.sample_memory_census();
     }
 
     /// Retires mirror spans nobody holds (`VICTORY_METAL_MIRROR_EVICT=1`),

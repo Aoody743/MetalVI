@@ -32,6 +32,7 @@ fn companion_draw_clear_and_copy_replay() {
         desc.format = format;
         desc.sample_count = 1;
         let t = Arc::new(MetalTexture {
+            bytes: 0,
             companion: Default::default(),
             twin: None,
             texture,

@@ -86,7 +86,7 @@ fn light_texture(b: &MetalBackend, w: u32, h: u32, mips: u32, slices: u32) -> Me
     let mut d: crate::resource::ResourceDesc = unsafe { std::mem::zeroed() };
     d.flags = 4; // unordered access
     d.sample_count = 1;
-    MetalTexture { texture, pixel: desc.pixel_format, desc: d, mips, slices, companion: Default::default(), twin: None }
+    MetalTexture { bytes: 0, texture, pixel: desc.pixel_format, desc: d, mips, slices, companion: Default::default(), twin: None }
 }
 
 /// Every level and slice of `t`, as words.
