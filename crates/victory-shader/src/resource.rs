@@ -204,7 +204,13 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
-    let t = Tracer::new(p, layout, stage, lanes)?;
+    // BareMetalVI PR #673 (merge 1d67e53a, code eb1a9a28): widen a guessed
+    // vertex stage's trailing constant block through consecutive live scalar
+    // inputs. The standalone layer lives in `vertex_tail`; this call is the
+    // only integration point and sits outside the emit wave-lockstep files
+    // (`emit/lower.rs`, `emit/mod.rs`, `emit/wave.rs`).
+    let layout = crate::vertex_tail::extend_vertex_constant_tail(p, layout, stage);
+    let t = Tracer::new(p, &layout, stage, lanes)?;
     let mut out = Resources {
         params: p
             .inputs
