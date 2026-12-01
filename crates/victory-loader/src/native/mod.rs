@@ -19,6 +19,9 @@ pub mod seh;
 
 pub use image::{NativeImage, TlsTemplate};
 
+#[cfg(target_arch = "aarch64")]
+pub mod guest;
+
 #[cfg(target_arch = "x86_64")]
 mod bind;
 #[cfg(target_arch = "x86_64")]
@@ -47,3 +50,6 @@ pub use run::{
     register_thread_callbacks, run_entry, run_entry_with, spawn_title_thread,
     spawn_title_thread_with,
 };
+
+#[cfg(target_arch = "aarch64")]
+pub use guest::{call_win64, exit_title_thread, is_title_code};
