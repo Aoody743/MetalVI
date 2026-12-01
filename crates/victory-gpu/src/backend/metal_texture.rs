@@ -27,6 +27,8 @@ const UNORDERED: u32 = 4;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
 
+pub(crate) type TextureViewKey = (usize, [u32; 10], bool);
+
 /// Logs why a texture or view could not be made (first 96 times).
 fn fail(why: &'static str, d: Option<&ResourceDesc>, words: Option<&[u32]>) {
     // once per (reason, format, dimension, flags, view format, view dimension)
@@ -427,16 +429,28 @@ impl MetalBackend {
         // this thread on itself: the silent freezes of 2026-11-28
         // (stage-r-stall1/3/5, stage-r-ab-learn*), during captures, draws
         // and the loading screen.
-        let cached = self.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
-        if let Some(t) = cached {
-            if let Some(t) = &t {
-                self.maybe_refill_partial(key);
-                self.tvm_bind(t, key);
+        let lookup = || self.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let cached = if let Some(cached) = lookup() {
+            cached
+        } else {
+            let (texture, reused) = self.texture_allocations.with(key, || {
+                if let Some(cached) = lookup() {
+                    return (cached, true);
+                }
+                let made = self.make_texture(r).map(Arc::new);
+                self.textures.lock().unwrap_or_else(|e| e.into_inner()).insert(key, made.clone());
+                (made, false)
+            });
+            if !reused {
+                return texture;
             }
-            return t;
+            texture
+        };
+        if let Some(t) = &cached {
+            self.maybe_refill_partial(key);
+            self.tvm_bind(t, key);
         }
-        let made = self.make_texture(r).map(Arc::new);
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(made).clone()
+        cached
     }
 
     /// TVM bind-side check: record the bind; when the lazy gate is on and the
@@ -880,17 +894,33 @@ impl MetalBackend {
             super::metal_draw::note_write(r as usize, 5);
         }
         self.maybe_refill_partial(r as usize);
-        if let Some((_, e)) = self.views.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Some(*e);
+        self.cached_texture_entry(key, || {
+            let t = self.texture_for(r)?;
+            if unordered {
+                // TVM: shader UAV write through this texture view.
+                texture_version::mark_dirty(t.texture.handle() as usize, WriterClass::GpuUav, r as u64);
+            }
+            self.make_entry_or_sink(&t, words, unordered)
+        })
+    }
+
+    fn cached_texture_entry(
+        &self,
+        key: TextureViewKey,
+        allocate: impl FnOnce() -> Option<(victory_metal::Object, DescriptorEntry)>,
+    ) -> Option<DescriptorEntry> {
+        let lookup = || self.views.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(_, entry)| *entry);
+        if let Some(entry) = lookup() {
+            return Some(entry);
         }
-        let t = self.texture_for(r)?;
-        if unordered {
-            // TVM: shader UAV write through this texture view.
-            texture_version::mark_dirty(t.texture.handle() as usize, WriterClass::GpuUav, r as u64);
-        }
-        let (view, entry) = self.make_entry_or_sink(&t, words, unordered)?;
-        self.views.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (view, entry));
-        Some(entry)
+        self.view_allocations.with(key, || {
+            if let Some(entry) = lookup() {
+                return Some(entry);
+            }
+            let (view, entry) = allocate()?;
+            self.views.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (view, entry));
+            Some(entry)
+        })
     }
 
     fn make_entry_or_sink(&self, t: &MetalTexture, words: Option<&[u32]>, unordered: bool) -> Option<(victory_metal::Object, DescriptorEntry)> {
@@ -955,13 +985,13 @@ impl MetalBackend {
         );
         blit.finish();
         super::metal::submit_checked(&cb, &[], true, "partial texture upload").ok()?;
-        self.add_resident(&[staging.handle()]);
         if format == t.pixel {
             let id = staging.gpu_resource_id();
             if id == 0 {
                 fail("partial 3D UAV staging id", Some(&t.desc), Some(w));
                 return None;
             }
+            self.add_resident(&[staging.handle()]);
             return Some((staging.into_object(), DescriptorEntry::texture(id, 0.0, 0)));
         }
         let mut id = 0u64;
@@ -990,6 +1020,7 @@ impl MetalBackend {
             fail("partial 3D UAV staging view id", Some(&t.desc), Some(w));
             return None;
         }
+        self.add_resident(&[staging.handle()]);
         Some((view, DescriptorEntry::texture(id, 0.0, 0)))
     }
 }
@@ -1072,12 +1103,7 @@ impl MetalBackend {
     fn null_texture(&self, words: Option<&[u32]>, unordered: bool) -> Option<DescriptorEntry> {
         let (type_, slices, format) = null_texture_shape(words, unordered);
         let key = (0usize, [type_.0, format.0, u32::MAX, 0, 0, 0, 0, 0, 0, 0], unordered);
-        if let Some((_, e)) = self.views.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Some(*e);
-        }
-        let (view, entry) = self.allocate_null_texture(words, type_, slices, format)?;
-        self.views.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (view, entry));
-        Some(entry)
+        self.cached_texture_entry(key, || self.allocate_null_texture(words, type_, slices, format))
     }
 
     fn allocate_null_texture(

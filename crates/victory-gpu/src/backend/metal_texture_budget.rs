@@ -15,6 +15,10 @@
 //! correction the card asks for. Enforcement (soft WARN) and LRU eviction are
 //! later stages and must not touch the `metal_work.rs` fuse constants.
 
+use std::collections::HashSet;
+use std::hash::Hash;
+use std::sync::{Condvar, Mutex};
+
 const MIB: u64 = 1 << 20;
 
 /// Upstream `MIN_TEXTURE_BUDGET = 1536 MiB`: the suggested budget never drops
@@ -80,6 +84,44 @@ impl TextureBudget {
     }
 }
 
+/// Serializes allocation for a cache key without blocking creation of other
+/// keys during a Metal upload. Keep only the keys currently being built.
+pub(super) struct AllocationGate<K> {
+    pending: Mutex<HashSet<K>>,
+    ready: Condvar,
+}
+
+impl<K> Default for AllocationGate<K> {
+    fn default() -> Self {
+        Self { pending: Mutex::new(HashSet::new()), ready: Condvar::new() }
+    }
+}
+
+impl<K: Copy + Eq + Hash> AllocationGate<K> {
+    /// The caller must recheck its cache inside `allocate`.
+    pub(super) fn with<T>(&self, key: K, allocate: impl FnOnce() -> T) -> T {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while !pending.insert(key) {
+            pending = self.ready.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(pending);
+        let _claim = AllocationClaim { gate: self, key };
+        allocate()
+    }
+}
+
+struct AllocationClaim<'a, K: Eq + Hash> {
+    gate: &'a AllocationGate<K>,
+    key: K,
+}
+
+impl<K: Eq + Hash> Drop for AllocationClaim<'_, K> {
+    fn drop(&mut self) {
+        self.gate.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        self.gate.ready.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +178,37 @@ mod tests {
         assert!(!b.over_limit());
         b.add(200); // 1110 > 1000: a second crossing
         assert_eq!(b.over_limit_events, 2);
+    }
+
+    #[test]
+    fn concurrent_misses_publish_one_allocation() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = AllocationGate::default();
+        let start = Barrier::new(8);
+        let built = AtomicUsize::new(0);
+        let cached = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    assert_eq!(cached.load(Ordering::Relaxed), 0);
+                    start.wait();
+                    let id = gate.with(1, || {
+                        let id = cached.load(Ordering::Relaxed);
+                        if id != 0 {
+                            return id;
+                        }
+                        let id = built.fetch_add(1, Ordering::Relaxed) + 1;
+                        // Aliases may recursively create a different cache key.
+                        gate.with(2, || cached.store(id, Ordering::Relaxed));
+                        id
+                    });
+                    assert_eq!(id, 1);
+                });
+            }
+        });
+        assert_eq!(built.into_inner(), 1);
+        assert!(gate.pending.into_inner().unwrap().is_empty());
     }
 }

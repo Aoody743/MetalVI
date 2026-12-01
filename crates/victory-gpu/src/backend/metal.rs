@@ -560,11 +560,13 @@ pub(crate) struct MetalBackend {
     compute: super::metal_prebuild::Cache<usize, MetalCompute>,
     /// Metal view heaps (bind point 0), by title heap object.
     heaps: Mutex<HashMap<usize, MetalHeap>>,
+    heap_allocations: super::metal_texture_budget::AllocationGate<usize>,
     /// Texture buffer views for typed buffer views, by (title address,
     /// bytes, DXGI format): the entry to write (it keeps the view alive).
     typed: Mutex<HashMap<(u64, u64, u32), (victory_metal::texture::Texture, DescriptorEntry)>>,
     /// Title textures by resource object (`None`: could not be made).
     pub(crate) textures: Mutex<HashMap<usize, Option<Arc<super::metal_texture::MetalTexture>>>>,
+    pub(super) texture_allocations: super::metal_texture_budget::AllocationGate<usize>,
     /// T1.5 slice A: real-allocation texture entity budget (Deya012@1a1903ca).
     /// Stage 1 observe-only (`limit == 0`); a positive limit only soft-warns.
     pub(crate) texture_budget: Mutex<super::metal_texture_budget::TextureBudget>,
@@ -574,7 +576,8 @@ pub(crate) struct MetalBackend {
     pub(crate) memory_census_last_emit: Mutex<Option<std::time::Instant>>,
     /// Texture views by (texture, view description words, unordered): the
     /// view (kept alive) and its entry.
-    pub(crate) views: Mutex<HashMap<(usize, [u32; 10], bool), (victory_metal::Object, DescriptorEntry)>>,
+    pub(crate) views: Mutex<HashMap<super::metal_texture::TextureViewKey, (victory_metal::Object, DescriptorEntry)>>,
+    pub(super) view_allocations: super::metal_texture_budget::AllocationGate<super::metal_texture::TextureViewKey>,
     /// The one-view tables' memory; the lock also serializes submissions.
     ring: Mutex<Option<Ring>>,
     /// Sampler states by their D3D12 description words.
@@ -840,6 +843,7 @@ impl MetalBackend {
             prewire_cap: budgets.prewire,
             compute: Default::default(),
             heaps: Mutex::new(HashMap::new()),
+            heap_allocations: Default::default(),
             typed: Mutex::new(HashMap::new()),
             samplers: Mutex::new(HashMap::new()),
             sampler_states: Mutex::new(HashMap::new()),
@@ -855,10 +859,12 @@ impl MetalBackend {
             uploads_pending: std::sync::atomic::AtomicUsize::new(0),
             ring: Mutex::new(None),
             textures: Mutex::new(HashMap::new()),
+            texture_allocations: Default::default(),
             texture_budget: Mutex::new(super::metal_texture_budget::TextureBudget::new(texture_budget_limit)),
             memory_census: Mutex::new(victory_metal::memory_census::MemoryCensus::new()),
             memory_census_last_emit: Mutex::new(None),
             views: Mutex::new(HashMap::new()),
+            view_allocations: Default::default(),
         })
     }
 
@@ -2352,14 +2358,20 @@ impl MetalBackend {
     }
 
     fn ensure_heap(&self, heap: usize, count: u32, samplers: bool) -> bool {
-        if self.heaps.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&heap) {
+        let cached = || self.heaps.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&heap);
+        if cached() {
             return true;
         }
-        let Some(made) = self.new_heap(count, samplers) else {
-            return false;
-        };
-        self.heaps.lock().unwrap_or_else(|e| e.into_inner()).entry(heap).or_insert(made);
-        true
+        self.heap_allocations.with(heap, || {
+            if cached() {
+                return true;
+            }
+            let Some(made) = self.new_heap(count, samplers) else {
+                return false;
+            };
+            self.heaps.lock().unwrap_or_else(|e| e.into_inner()).insert(heap, made);
+            true
+        })
     }
 
     /// The run of title-memory view slots after the `count` slots of view
