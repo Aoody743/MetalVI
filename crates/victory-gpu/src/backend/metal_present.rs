@@ -54,6 +54,7 @@ struct Presenter {
     /// The blit pipeline for the drawable's pixel format.
     pipeline: Option<(u32, RenderPipeline)>,
     size: (u32, u32),
+    reported_planes: Option<(usize, usize)>,
 }
 
 // Only used under the presenter lock.
@@ -101,7 +102,9 @@ impl MetalBackend {
                 let _ = victory_metal::present::convert::PresentConverter::configure_sdr_layer(&layer);
             }
             tracing::info!(converter = converter.is_some(), "Metal present: drawing into the window's layer");
-            *guard = Some(Presenter { layer, converter, library, pipeline: None, size: (0, 0) });
+            *guard = Some(Presenter {
+                layer, converter, library, pipeline: None, size: (0, 0), reported_planes: None,
+            });
         }
         let p = guard.as_mut().expect("made above");
         // The drawable follows the window's client area.
@@ -119,14 +122,23 @@ impl MetalBackend {
             if let Ok(cb) = self.queue.command_buffer() {
                 match conv.draw(&cb, &source.texture, dxgi, &target, Default::default()) {
                     Ok(()) => {
+                        let mut encoded_planes = 1;
                         for (plane, overlay) in &overlays {
                             let format = crate::resource::pc_format(overlay.desc.format);
-                            if let Err(error) = conv.overlay(&cb, &overlay.texture, format, &target, Default::default()) {
-                                warn_overlay(*plane, format, &overlay.texture, &error);
+                            match conv.overlay(&cb, &overlay.texture, format, &target, Default::default()) {
+                                Ok(()) => encoded_planes += 1,
+                                Err(error) => warn_overlay(*plane, format, &overlay.texture, &error),
                             }
                         }
                         cb.present(&drawable);
-                        return super::metal::submit_checked(&cb, &[], true, "present conversion").is_ok();
+                        let submitted = super::metal::submit_checked(&cb, &[], true, "present conversion").is_ok();
+                        if submitted && p.reported_planes != Some((planes.len(), encoded_planes)) {
+                            p.reported_planes = Some((planes.len(), encoded_planes));
+                            tracing::info!(requested = planes.len(), encoded = encoded_planes,
+                                scene_width = source.desc.width, scene_height = source.desc.height,
+                                "Metal present: composited planes");
+                        }
+                        return submitted;
                     }
                     Err(e) => warn_once("colour conversion refused the source, plain blit instead", &e),
                 }
