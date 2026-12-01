@@ -579,6 +579,134 @@ pub(crate) fn metal_prep() -> [u64; 4] {
     METAL_PREP.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
+// ---------------------------------------------------------------------------
+// P4: indirect record sub-site timers and a descriptor-stage binding cache.
+
+/// Indirect dispatch record sub-sites: pipeline lookup, records window,
+/// count window, bind, op push. [`indirect_sites`] returns (calls, ns).
+#[cfg(windows)]
+static IND_SITE_CALLS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+#[cfg(windows)]
+static IND_SITE_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[cfg(windows)]
+fn ind_site(phase: usize, elapsed: std::time::Duration) {
+    IND_SITE_CALLS[phase].fetch_add(1, Ordering::Relaxed);
+    IND_SITE_NS[phase].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Binding cache counters: [hit, miss, epoch evict, bypass] where bypass
+/// covers a descriptor-table root, shadow mode, or the cache being off.
+#[cfg(windows)]
+static BIND_CACHE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[cfg(windows)]
+struct CachedStage {
+    epoch_gen: u64,
+    epoch_bufs: u64,
+    stage: MetalStage,
+}
+
+#[cfg(windows)]
+static STAGE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<u64, CachedStage>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+const BIND_CACHE_CAP: usize = 256;
+
+/// Cache lookup outcome: a still-valid stage, a present-but-stale entry
+/// (an epoch advanced since it was stored), or no entry at all.
+#[cfg(windows)]
+#[derive(Debug)]
+enum CacheHit {
+    Hit(MetalStage),
+    Stale,
+    Miss,
+}
+
+#[cfg(windows)]
+fn cache_lookup(key: u64, epochs: (u64, u64)) -> CacheHit {
+    let map = STAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match map.as_ref().and_then(|m| m.get(&key)) {
+        Some(entry) if entry.epoch_gen == epochs.0 && entry.epoch_bufs == epochs.1 => {
+            CacheHit::Hit(entry.stage.clone())
+        }
+        Some(_) => CacheHit::Stale,
+        None => CacheHit::Miss,
+    }
+}
+
+#[cfg(windows)]
+fn cache_store(key: u64, epochs: (u64, u64), stage: &MetalStage) {
+    let mut map = STAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = map.as_mut() && map.len() >= BIND_CACHE_CAP {
+        map.clear();
+    }
+    let map = map.get_or_insert_with(std::collections::HashMap::new);
+    map.insert(key, CachedStage { epoch_gen: epochs.0, epoch_bufs: epochs.1, stage: stage.clone() });
+}
+
+#[cfg(all(windows, test))]
+fn cache_reset_for_test() {
+    *STAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The cache key: pipeline name/id, the translated stage, every root, the
+/// bound heaps, limit, group origin, and the top-level words. Root constants
+/// and view addresses are hashed by value; table roots are bypassed by the
+/// caller rather than keyed here.
+#[cfg(windows)]
+fn stage_cache_key(
+    name: &str,
+    pipeline: usize,
+    t: &crate::pipeline::Translated,
+    roots: &[Root],
+    heaps: [usize; 2],
+    limit: u32,
+    groups_xy: [u32; 2],
+    top: &victory_metal::ir::TopLevel,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    name.hash(&mut h);
+    pipeline.hash(&mut h);
+    std::ptr::from_ref(t).hash(&mut h);
+    t.used.len().hash(&mut h);
+    heaps.hash(&mut h);
+    limit.hash(&mut h);
+    groups_xy.hash(&mut h);
+    top.bytes.hash(&mut h);
+    for (slot, root) in roots.iter().enumerate() {
+        slot.hash(&mut h);
+        match root {
+            Root::None => 0u8.hash(&mut h),
+            Root::Table(v) => (1u8, v).hash(&mut h),
+            Root::View(v) => (2u8, v).hash(&mut h),
+            Root::Constants(w) => (3u8, &w[..]).hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+/// Sub-site timers for the indirect record path: (calls, nanoseconds).
+pub(crate) fn indirect_sites() -> ([u64; 5], [u64; 5]) {
+    #[cfg(windows)]
+    {
+        (IND_SITE_CALLS.each_ref().map(|c| c.load(Ordering::Relaxed)),
+         IND_SITE_NS.each_ref().map(|c| c.load(Ordering::Relaxed)))
+    }
+    #[cfg(not(windows))]
+    ([0; 5], [0; 5])
+}
+
+/// Binding cache counters: [hit, miss, epoch evict, bypass].
+pub(crate) fn bind_cache_stats() -> [u64; 4] {
+    #[cfg(windows)]
+    { BIND_CACHE.each_ref().map(|c| c.load(Ordering::Relaxed)) }
+    #[cfg(not(windows))]
+    [0; 4]
+}
+
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
 }
@@ -2318,6 +2446,7 @@ impl State {
     fn metal_dispatch_indirect(&mut self, p: &crate::pipeline::host::HostPipeline, records: u64, stride: u32, max: u32, count: Option<u64>) -> bool {
         use crate::backend::metal::{Drop, MetalDispatchIndirect, MetalOp, backend, count as count_outcome};
         let scope = crate::backend::metal_mirrors::record_scope();
+        let t_pipe = std::time::Instant::now();
         let Some(m) = backend() else {
             count_outcome(Drop::NoBackend);
             return false;
@@ -2326,13 +2455,17 @@ impl State {
             count_outcome(Drop::NoPipeline);
             return false;
         };
+        ind_site(0, t_pipe.elapsed());
         let bytes = u64::from(max.saturating_sub(1)) * u64::from(stride) + 12;
         let (rb, ro, count_buf) = {
             let mut chunks = m.chunks();
+            let t_rec = std::time::Instant::now();
             let Some((rb, ro)) = chunks.window_buffer(records, bytes) else {
                 count_outcome(Drop::SlotUnmapped);
                 return false;
             };
+            ind_site(1, t_rec.elapsed());
+            let t_cnt = std::time::Instant::now();
             let cb = match count {
                 Some(at) => match chunks.window_buffer(at, 4) {
                     Some(c) => Some(c),
@@ -2343,9 +2476,11 @@ impl State {
                 },
                 None => None,
             };
+            ind_site(2, t_cnt.elapsed());
             (rb, ro, cb)
         };
         let _pool = victory_metal::Pool::new();
+        let t_bind = std::time::Instant::now();
         let bound = match self.metal_bind(m, &p.name, p.stages[0].translated(), mp.top_level.clone(), 0, [1, 1]) {
             Ok(b) => b,
             Err(d) => {
@@ -2353,7 +2488,9 @@ impl State {
                 return false;
             }
         };
+        ind_site(3, t_bind.elapsed());
         count_outcome(bound.outcome);
+        let t_push = std::time::Instant::now();
         self.metal.push(crate::backend::metal_mirrors::attach(scope, std::sync::Arc::new(MetalOp::DispatchIndirect(MetalDispatchIndirect {
             pso: mp,
             heap: bound.heap,
@@ -2369,6 +2506,7 @@ impl State {
             count_va: count,
             group_base_at: bound.group_base_at,
         }))));
+        ind_site(4, t_push.elapsed());
         true
     }
 
@@ -2921,21 +3059,67 @@ impl State {
     ) -> Result<MetalStage, crate::backend::metal::Drop> {
         use crate::backend::metal::prep;
         let mode = prep::mode();
-        if mode == prep::Mode::Off {
-            return self.metal_stage_of(m, name, t, true, top, limit, groups_xy);
+        // P4 stage cache: reuse a bound stage whose pipeline, roots, heaps and
+        // top-level words match, and whose slot/buffer epochs still hold.
+        // Stages naming a descriptor-table root are bypassed (table slots are
+        // refreshed per bind); shadow mode bypasses so the comparison still
+        // runs; the cache is off in tests and while a package is recorded.
+        #[cfg(windows)]
+        let cacheable = crate::backend::metal_slot_cache::on()
+            && mode != prep::Mode::Shadow
+            && !self.compute.iter().any(|r| matches!(r, Root::Table(_)));
+        #[cfg(windows)]
+        let key = cacheable.then(|| {
+            stage_cache_key(name, self.pipeline, t, &self.compute, self.heaps, limit, groups_xy, &top)
+        });
+        #[cfg(windows)]
+        let epochs = (
+            crate::backend::metal_slot_cache::generation(),
+            crate::shadow::buffers_version(),
+        );
+        #[cfg(windows)]
+        if let Some(key) = key {
+            match cache_lookup(key, epochs) {
+                CacheHit::Hit(stage) => {
+                    BIND_CACHE[0].fetch_add(1, Ordering::Relaxed);
+                    return Ok(stage);
+                }
+                CacheHit::Stale => BIND_CACHE[2].fetch_add(1, Ordering::Relaxed),
+                CacheHit::Miss => BIND_CACHE[1].fetch_add(1, Ordering::Relaxed),
+            }
+        } else {
+            BIND_CACHE[3].fetch_add(1, Ordering::Relaxed);
         }
-        let input = prep::Input { name, t, roots: &self.compute, heaps: self.heaps, limit, groups_xy, compute: true };
-        if mode == prep::Mode::On
-            && let Some(bound) = prep::bind_on(m, &input, top.clone())
+
+        let result = if mode == prep::Mode::Off {
+            self.metal_stage_of(m, name, t, true, top, limit, groups_xy)
+        } else {
+            let input = prep::Input { name, t, roots: &self.compute, heaps: self.heaps, limit, groups_xy, compute: true };
+            if mode == prep::Mode::On
+                && let Some(bound) = prep::bind_on(m, &input, top.clone())
+            {
+                bound
+            } else {
+                let old = self.metal_stage_of(m, name, t, true, top.clone(), limit, groups_xy);
+                if mode == prep::Mode::Shadow {
+                    let new = prep::bind(m, &input, top.clone());
+                    prep::compare(m, &input, &top, &old, &new);
+                }
+                old
+            }
+        };
+
+        // Keep only a successful, ran stage; failures and dropped slots are
+        // rebuilt next time. The map is capped and cleared wholesale on
+        // overflow rather than evicting by age.
+        #[cfg(windows)]
+        if let Ok(stage) = &result
+            && stage.outcome == crate::backend::metal::Drop::Ran
+            && let Some(key) = key
         {
-            return bound;
+            cache_store(key, epochs, stage);
         }
-        let old = self.metal_stage_of(m, name, t, true, top.clone(), limit, groups_xy);
-        if mode == prep::Mode::Shadow {
-            let new = prep::bind(m, &input, top.clone());
-            prep::compare(m, &input, &top, &old, &new);
-        }
-        old
+        result
     }
 
     /// One stage's Metal bindings (`compute`: the compute roots, else the
@@ -4445,6 +4629,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 /// One stage's Metal bindings ([`State::metal_stage_of`]).
 #[cfg(windows)]
+#[derive(Clone)]
 pub(crate) struct MetalStage {
     pub(crate) top: Vec<u8>,
     pub(crate) tables: Vec<(u32, victory_metal::ir::DescriptorEntry)>,

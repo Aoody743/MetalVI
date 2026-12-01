@@ -506,6 +506,8 @@ fn log_stats(t: &Timeline) {
         timeline_other_ops = super::metal::exec_compute::GENERAL[0].load(std::sync::atomic::Ordering::Relaxed),
         routed = ?super::metal::exec_compute::ROUTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)),
         d3d12_prep = ?crate::draw::metal_prep(),
+        indirect_sites = ?crate::draw::indirect_sites(),
+        bind_cache = ?crate::draw::bind_cache_stats(),
         "Metal: execution timeline"
     );
 }
