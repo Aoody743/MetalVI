@@ -11045,6 +11045,28 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Whether some interpolation reads channel `ch` of input row `row`
+    /// with barycentric mode `center` (2: perspective, 4: linear center).
+    fn read_at_center_too(&self, row: u8, ch: u8, center: u8) -> bool {
+        self.interps.values().any(|i| match **i {
+            Interp::Interpolated {
+                attribute,
+                barycentric,
+                ..
+            } => {
+                attribute.row == row
+                    && attribute.channel == ch
+                    && !attribute.high
+                    && match barycentric {
+                        Barycentric::PerspectiveCenter => center == 2,
+                        Barycentric::LinearCenter => center == 4,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        })
+    }
+
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
         let (id, col) = self
@@ -11054,6 +11076,36 @@ impl<'a> Lower<'a> {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
         };
+        // Read at both center and centroid of one kind: declared at center,
+        // and the centroid read uses evalCentroid, in either order.
+        // Ported from pragyaangaur/VIctory-macOS@ac864e6c.
+        let center_too = matches!(mode, 3 | 5) && self.read_at_center_too(row, ch, mode - 1);
+        let take_centroid = {
+            let e = &self.s.inputs[id];
+            center_too && e.comp == 9 && (e.usage == 0 || e.interp == mode - 1)
+        };
+        if take_centroid {
+            {
+                let e = &mut self.s.inputs[id];
+                e.interp = mode - 1;
+                e.usage |= 1 << col;
+            }
+            let entry = self.s.entry;
+            let args = [
+                self.s.m.i32(id as u32),
+                self.s.m.i32(0),
+                self.s.m.i8(col),
+            ];
+            let v = self.s.op(
+                entry,
+                "evalCentroid.f32",
+                Attr::ReadNone,
+                self.s.t.f32,
+                89,
+                &args,
+            );
+            return Ok(self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.i32));
+        }
         let e = &mut self.s.inputs[id];
         if e.interp != mode && e.usage != 0 {
             return Err("one input interpolated two ways");

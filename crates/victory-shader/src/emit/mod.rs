@@ -2232,6 +2232,55 @@ mod barycentric_tests {
         validate(&shader);
     }
 
+    #[test]
+    fn mixed_center_and_centroid_reads_evaluate_the_centroid() {
+        let has = |dxil: &[u8], op: &str| {
+            let c = Container::parse(dxil).unwrap();
+            let part = c.part(FourCC::DXIL).unwrap();
+            let bits: Vec<_> = part
+                .data
+                .iter()
+                .flat_map(|&b| (0..8).map(move |k| (b >> k) & 1))
+                .collect();
+            let name: Vec<_> = op
+                .bytes()
+                .flat_map(|b| {
+                    let word = u16::from(b & 31) | 32 | (u16::from(b >> 5) << 6);
+                    (0..12).map(move |k| ((word >> k) & 1) as u8)
+                })
+                .collect();
+            bits.windows(name.len()).any(|s| s == name)
+        };
+        for input_addr in [1 << 1 | 1 << 2, 1 << 5 | 1 << 6] {
+            for [first, second] in [[0u32, 2], [2, 0]] {
+                let words = [
+                    0xC810_0000 | first,
+                    0xC811_0000 | (first + 1),
+                    0xC814_0000 | second,
+                    0xC815_0000 | (second + 1),
+                    0xF800_180F,
+                    0x0504_0504,
+                    0xBF81_0000,
+                ];
+                let out = pixel(&words, input_addr)
+                    .unwrap_or_else(|e| panic!("{input_addr:#x} {first}: {e}"));
+                assert!(
+                    has(&out.dxil, "dx.op.evalCentroid.f32"),
+                    "{input_addr:#x} {first}"
+                );
+            }
+        }
+        let centroid_only = [
+            0xC808_0000u32,
+            0xC809_0001,
+            0xF800_180F,
+            0x0202_0202,
+            0xBF81_0000,
+        ];
+        let out = pixel(&centroid_only, 1 << 2).unwrap();
+        assert!(!has(&out.dxil, "dx.op.evalCentroid.f32"));
+    }
+
     /// Custom interpolation reads I and J (v0, v1 with PERSP_CENTER) as
     /// plain floats: they are channels y and z of `SV_Barycentrics`, the
     /// weights of vertices 1 and 2.
