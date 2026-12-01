@@ -672,6 +672,24 @@ fn a_buffer_load_through_the_code_table_lowers() {
 }
 
 #[test]
+fn ds_nop_and_ds_permute_lower() {
+    let nop = [0xD800_0000 | 0x14 << 18, 0, S_ENDPGM];
+    lowers(&nop, 0x8000).expect("ds_nop");
+    // v0 = 0, v2 = 1, ds_permute_b32 v1, v0, v2; the result feeds a compare.
+    let words = [
+        0x7E00_0080u32,
+        0x7E04_0281,
+        0xD800_0000 | 0xB2 << 18,
+        1 << 24 | 2 << 8,
+        0x7D8A_0280,
+        0xBF87_0001,
+        0xBF80_0000,
+        S_ENDPGM,
+    ];
+    lowers(&words, 0x8000).expect("ds_permute_b32");
+}
+
+#[test]
 fn a_clamped_unsigned_add_saturates() {
     // VOP3 v_add_nc_u32 v1, 1, 1 with the clamp bit. Opcode is the VOP2
     // opcode plus 0x100.

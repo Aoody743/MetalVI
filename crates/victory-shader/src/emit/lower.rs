@@ -5294,6 +5294,9 @@ impl<'a> Lower<'a> {
         }
         let name = inst.name();
         let guard = self.guard(b, i)?;
+        if name == "ds_nop" {
+            return Ok(());
+        }
         let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
         let dst_reg = match dst {
             Some(Operand::Vector { reg, .. }) => Some(*reg),
@@ -5382,6 +5385,53 @@ impl<'a> Lower<'a> {
                 None => x,
             };
             let r = self.read_lane(x, src);
+            let reg = dst_reg.ok_or("a permute result")?;
+            self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
+        if name == "ds_permute_b32" {
+            // Each active lane sends `data` to the lane its address plus the
+            // offset names, within its 32-lane half. Where nobody sends, the
+            // result is 0; where two send, the higher lane wins.
+            // Ported from pragyaangaur/VIctory-macOS@0810d08c.
+            self.cross_lane(false)?;
+            let a = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
+            let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
+            let me = self.lane_index();
+            let c = self.cur;
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (o, two, k31, z) = (k(self, offset), k(self, 2), k(self, 31), k(self, 0));
+            let at = self.s.m.bin(c, Bin::Add, a, o);
+            let to = self.s.m.bin(c, Bin::LShr, at, two);
+            let mut to = self.s.m.bin(c, Bin::And, to, k31);
+            // In halves the host wave is already one half. A real wave64
+            // host keeps lanes 32..63 in the upper half of the same wave.
+            let host_wave64 = self.x.native.wave64 && self.halves.is_none();
+            if host_wave64 {
+                let hi = k(self, !31);
+                let base = self.s.m.bin(c, Bin::And, me, hi);
+                to = self.s.m.bin(c, Bin::Or, base, to);
+            }
+            let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+            let i32t = self.s.t.i32;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+            let offb = self.s.m.bool(false);
+            let mut r = z;
+            let lanes = if host_wave64 { 64 } else { 32 };
+            for src in 0..lanes {
+                let ks = k(self, src);
+                let word = if src < 32 { lo } else { hi };
+                let bit = k(self, 1u32 << (src & 31));
+                let m = self.s.m.bin(c, Bin::And, word, bit);
+                let running = self.s.m.cmp(c, pred::NE, m, z);
+                let t = self.read_lane(to, ks);
+                let v = self.read_lane(x, ks);
+                let eq = self.s.m.cmp(c, pred::EQ, t, me);
+                let hit = self.s.m.select(c, running, eq, offb);
+                r = self.s.m.select(c, hit, v, r);
+            }
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
