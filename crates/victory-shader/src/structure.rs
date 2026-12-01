@@ -72,7 +72,7 @@ type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
 /// FxHash's multiply-rotate step.
 #[derive(Default)]
-struct Fx(u64);
+pub struct Fx(u64);
 
 impl Hasher for Fx {
     fn finish(&self) -> u64 {
@@ -446,18 +446,18 @@ pub struct Structured {
     /// edges; a loop header forgets what its loop redefines).
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
-    pub masks: HashMap<Value, Bool>,
+    pub masks: HashMap<Value, Bool, BuildHasherDefault<Fx>>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
-    pub highs: HashMap<Value, Value>,
+    pub highs: HashMap<Value, Value, BuildHasherDefault<Fx>>,
     /// Wave64 pairs read as masks: the high dword's value by the low
     /// dword's, as their uses read the pair (none where two uses pair one
     /// low dword with different high ones). The two dwords may be written
     /// by different instructions (`s_mov_b32` each), so the write of the low
     /// one need not name the high one (`Lower::pair_high`). After
     /// halfwave50/VIctory-macOS-halfwave50 a3948c3 (GPL-3.0).
-    pub other_highs: HashMap<Value, Value>,
+    pub other_highs: HashMap<Value, Value, BuildHasherDefault<Fx>>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
     /// they are written: every such lane reaches the writing block, so a
     /// ballot there gives the mask as data. No split low dword, as in
@@ -465,7 +465,7 @@ pub struct Structured {
     pub active: HashSet<Value>,
     /// Incoming lane boolean per predecessor edge (in block predecessor order)
     /// for each [`Atom::Phi`] id.
-    pub phi_masks: HashMap<Value, Vec<Bool>>,
+    pub phi_masks: HashMap<Value, Vec<Bool>, BuildHasherDefault<Fx>>,
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
@@ -474,7 +474,7 @@ pub struct Structured {
     pub wave_any: Vec<Option<bool>>,
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
-    pub scc_some: HashMap<Value, Bool>,
+    pub scc_some: HashMap<Value, Bool, BuildHasherDefault<Fx>>,
     /// T1.1: per-program memoization of the lane-block analysis the emitter asks repeatedly
     /// (`lane_regions` / `all_lane_blocks`). Pure functions of this structure; cached answers
     /// are identical to a fresh walk, so lowering output is byte-for-byte unchanged.
@@ -823,7 +823,8 @@ impl<'a> Lanes<'a> {
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
-        let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        let mut phi_masks =
+            Map::with_capacity_and_hasher(phi_joins.len(), BuildHasherDefault::default());
         for pj in phi_joins {
             let incoming: Vec<Bool> = pj
                 .args
