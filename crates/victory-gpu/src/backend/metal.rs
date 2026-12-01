@@ -914,7 +914,14 @@ impl MetalBackend {
         census.record(allocated);
         if emit {
             let recommended = self.device.recommended_max_working_set_size();
-            tracing::info!("{}", census.format_line(recommended));
+            let (texture_live, texture_limit) = {
+                let budget = self.texture_budget.lock().unwrap_or_else(|e| e.into_inner());
+                (budget.live, budget.limit)
+            };
+            tracing::info!(
+                "{} texture_entity_live_bytes={texture_live} texture_entity_limit_bytes={texture_limit}",
+                census.format_line(recommended)
+            );
         }
     }
 
