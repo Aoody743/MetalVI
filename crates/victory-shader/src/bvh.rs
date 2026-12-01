@@ -286,6 +286,408 @@ pub fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// M1 offline full traversal (T3.2).
+//
+// The instruction above tests one ray against one node. The stack walk,
+// instance transforms, culling and nearest-hit bookkeeping are the program's
+// own code; this module is the offline CPU reference for differential
+// testing. It does not read title memory: a [`NodeSource`] resolves a node
+// pointer to its 28 dwords and a kind-6 instance payload, and [`NodeArena`]
+// is the synthetic in-memory stand-in used by the tests. The pointer's low
+// three bits are the node kind (see [`kind`]); child pointers of box nodes
+// are u32 and are zero-extended to u64 in the offline arena.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// A decoded kind-6 instance node: local-to-parent row-major 3×4 transform
+/// (three 3×3 basis rows plus the translation column), the BLAS root pointer,
+/// and the instance id written back on a hit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InstanceNode {
+    pub transform: [[f32; 4]; 3],
+    pub blas_root: u64,
+    pub id: u32,
+}
+
+/// A nearest hit the full traversal reports, in the top-level ray's space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TraversalHit {
+    /// Hit distance along the original (top-level) ray, in its direction units.
+    pub t: f32,
+    /// Triangle index within its triangle node (kind 0..3, or [`NodeSource::primitive`]).
+    pub prim: u32,
+    /// Geometry id of the hit triangle's node ([`NodeSource::geometry`]).
+    pub geom: u32,
+    /// Instance id of the enclosing TLAS instance; 0 for the root BLAS.
+    pub inst: u32,
+}
+
+/// Outcome of [`traverse`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TraversalResult {
+    /// Nearest hit, or `None` when the ray missed every triangle.
+    pub hit: Option<TraversalHit>,
+    /// Number of nodes popped and examined (box / triangle / instance).
+    pub nodes_visited: u32,
+    /// Maximum stack depth reached (root frame is depth 0).
+    pub depth_reached: u32,
+    /// True when the depth or node cap stopped the walk before exhaustion.
+    pub truncated: bool,
+}
+
+/// Safety limits for [`traverse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkConfig {
+    /// Maximum frame depth; children beyond it are not pushed.
+    pub max_depth: u32,
+    /// Maximum nodes popped; the walk stops when reached (cycle guard).
+    pub max_nodes: u32,
+    /// Pass box sorting through to [`boxes`] (nearest child first).
+    pub sort_boxes: bool,
+}
+
+impl Default for WalkConfig {
+    fn default() -> Self {
+        Self {
+            max_depth: 64,
+            max_nodes: 1_000_000,
+            sort_boxes: true,
+        }
+    }
+}
+
+/// Resolves node pointers for the walker. The offline [`NodeArena`] and a
+/// future title-memory adapter both implement this.
+pub trait NodeSource {
+    /// The 28 dwords of the node named by `pointer` (kind in its low 3 bits);
+    /// `None` means an empty/missing node, which the walker prunes.
+    fn words(&self, pointer: u64) -> Option<[u32; 28]>;
+    /// The decoded payload of a kind-6 instance node; `None` prunes it.
+    fn instance(&self, pointer: u64) -> Option<InstanceNode>;
+    /// Geometry id of a triangle node (kind 0..3); defaults to 0.
+    fn geometry(&self, _pointer: u64) -> u32 {
+        0
+    }
+    /// Primitive id of triangle `k` (0..3) in a triangle node; defaults to `k`.
+    fn primitive(&self, _pointer: u64, k: u32) -> u32 {
+        k
+    }
+}
+
+/// In-memory [`NodeSource`] for synthetic scenes and tests. Pointers are
+/// keyed by `pointer & !7` (the node base), matching the format where the low
+/// three kind bits do not participate in addressing.
+#[derive(Debug, Default)]
+pub struct NodeArena {
+    words: std::collections::BTreeMap<u64, [u32; 28]>,
+    instances: std::collections::BTreeMap<u64, InstanceNode>,
+    geometry: std::collections::BTreeMap<u64, u32>,
+    prim_base: std::collections::BTreeMap<u64, u32>,
+}
+
+impl NodeArena {
+    /// Register a box or triangle node (kind 4/5/0..3 share one base word).
+    pub fn insert_node(&mut self, pointer: u64, words: [u32; 28], geom: u32, prim_base: u32) {
+        let base = pointer & !7;
+        self.words.insert(base, words);
+        self.geometry.insert(base, geom);
+        self.prim_base.insert(base, prim_base);
+    }
+
+    /// Register a kind-6 instance node.
+    pub fn insert_instance(&mut self, pointer: u64, instance: InstanceNode) {
+        self.instances.insert(pointer & !7, instance);
+    }
+
+    /// Number of registered nodes (box/triangle nodes plus instances).
+    pub fn node_count(&self) -> usize {
+        self.words.len() + self.instances.len()
+    }
+}
+
+impl NodeSource for NodeArena {
+    fn words(&self, pointer: u64) -> Option<[u32; 28]> {
+        self.words.get(&(pointer & !7)).copied()
+    }
+
+    fn instance(&self, pointer: u64) -> Option<InstanceNode> {
+        self.instances.get(&(pointer & !7)).copied()
+    }
+
+    fn geometry(&self, pointer: u64) -> u32 {
+        self.geometry.get(&(pointer & !7)).copied().unwrap_or(0)
+    }
+
+    fn primitive(&self, pointer: u64, k: u32) -> u32 {
+        self.prim_base.get(&(pointer & !7)).copied().unwrap_or(0) + k
+    }
+}
+
+/// Apply a row-major 3×4 affine (local→parent) to a point.
+fn transform_point(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+    ]
+}
+
+/// Apply only the 3×3 linear part of an affine to a direction.
+fn transform_dir(m: &[[f32; 4]; 3], d: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * d[0] + m[0][1] * d[1] + m[0][2] * d[2],
+        m[1][0] * d[0] + m[1][1] * d[1] + m[1][2] * d[2],
+        m[2][0] * d[0] + m[2][1] * d[1] + m[2][2] * d[2],
+    ]
+}
+
+fn identity_affine() -> [[f32; 4]; 3] {
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
+}
+
+/// Inverse of a row-major 3×4 affine (local→parent); `None` when singular.
+fn inverse_affine(m: &[[f32; 4]; 3]) -> Option<[[f32; 4]; 3]> {
+    let r = [
+        [m[0][0], m[0][1], m[0][2]],
+        [m[1][0], m[1][1], m[1][2]],
+        [m[2][0], m[2][1], m[2][2]],
+    ];
+    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+        - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = [
+        [
+            (r[1][1] * r[2][2] - r[1][2] * r[2][1]) / det,
+            (r[0][2] * r[2][1] - r[0][1] * r[2][2]) / det,
+            (r[0][1] * r[1][2] - r[0][2] * r[1][1]) / det,
+        ],
+        [
+            (r[1][2] * r[2][0] - r[1][0] * r[2][2]) / det,
+            (r[0][0] * r[2][2] - r[0][2] * r[2][0]) / det,
+            (r[0][2] * r[1][0] - r[0][0] * r[1][2]) / det,
+        ],
+        [
+            (r[1][0] * r[2][1] - r[1][1] * r[2][0]) / det,
+            (r[0][1] * r[2][0] - r[0][0] * r[2][1]) / det,
+            (r[0][0] * r[1][1] - r[0][1] * r[1][0]) / det,
+        ],
+    ];
+    let t = [m[0][3], m[1][3], m[2][3]];
+    let it = [
+        -(inv[0][0] * t[0] + inv[0][1] * t[1] + inv[0][2] * t[2]),
+        -(inv[1][0] * t[0] + inv[1][1] * t[1] + inv[1][2] * t[2]),
+        -(inv[2][0] * t[0] + inv[2][1] * t[1] + inv[2][2] * t[2]),
+    ];
+    Some([
+        [inv[0][0], inv[0][1], inv[0][2], it[0]],
+        [inv[1][0], inv[1][1], inv[1][2], it[1]],
+        [inv[2][0], inv[2][1], inv[2][2], it[2]],
+    ])
+}
+
+/// Compose `a ∘ b` (apply `b` first, then `a`), both local→parent affines.
+fn compose_affine(a: &[[f32; 4]; 3], b: &[[f32; 4]; 3]) -> [[f32; 4]; 3] {
+    let mut c = [[0.0; 4]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            c[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+        c[i][3] =
+            a[i][0] * b[0][3] + a[i][1] * b[1][3] + a[i][2] * b[2][3] + a[i][3];
+    }
+    c
+}
+
+/// One stack frame: the node pointer to pop, the ray in that node's space,
+/// the frame depth, the active instance id and the accumulated local→top
+/// transform for converting a hit distance back to the top ray.
+struct WalkFrame {
+    pointer: u64,
+    ray: Ray,
+    depth: u32,
+    inst: u32,
+    to_top: [[f32; 4]; 3],
+}
+
+/// Full stack walk from `root` (a TLAS or BLAS root pointer) along `ray`.
+///
+/// Box nodes (kind 4/5) push their entering children in order; triangle
+/// nodes (kind 0..3) test their named triangle and keep the nearest hit;
+/// instance nodes (kind 6) transform the ray into the BLAS local space and
+/// push its root; kind 7 and unknown kinds are skipped. The returned
+/// [`TraversalResult::hit`] is `None` on a miss.
+pub fn traverse<S: NodeSource + ?Sized>(
+    source: &S,
+    root: u64,
+    ray: &Ray,
+    config: &WalkConfig,
+) -> TraversalResult {
+    let mut result = TraversalResult::default();
+    let mut stack: Vec<WalkFrame> = Vec::new();
+    stack.push(WalkFrame {
+        pointer: root,
+        ray: Ray {
+            extent: ray.extent,
+            origin: ray.origin,
+            direction: ray.direction,
+            inverse: ray.inverse,
+        },
+        depth: 0,
+        inst: 0,
+        to_top: identity_affine(),
+    });
+
+    // Best hit in top-level ray space: (t, prim, geom, inst).
+    let mut best: Option<(f32, u32, u32, u32)> = None;
+    let o_top = ray.origin;
+    let d_top = ray.direction;
+    let d_top_len2 = d_top[0] * d_top[0] + d_top[1] * d_top[1] + d_top[2] * d_top[2];
+
+    while let Some(frame) = stack.pop() {
+        if result.nodes_visited >= config.max_nodes {
+            result.truncated = true;
+            break;
+        }
+        result.nodes_visited += 1;
+        result.depth_reached = result.depth_reached.max(frame.depth);
+
+        let k = kind(frame.pointer);
+        // Instance nodes (kind 6) carry no node words: decode their payload,
+        // transform the ray into the BLAS local space and push its root.
+        if k == 6 {
+            let Some(instance) = source.instance(frame.pointer) else {
+                continue;
+            };
+            let Some(inv) = inverse_affine(&instance.transform) else {
+                // Singular/degenerate instance transform: pruned.
+                continue;
+            };
+            let o_local = transform_point(&inv, frame.ray.origin);
+            let d_local = transform_dir(&inv, frame.ray.direction);
+            // Convert the parent-space extent to a local ray parameter by
+            // mapping the far endpoint through the inverse affine.
+            let far_parent = [
+                frame.ray.origin[0] + frame.ray.extent * frame.ray.direction[0],
+                frame.ray.origin[1] + frame.ray.extent * frame.ray.direction[1],
+                frame.ray.origin[2] + frame.ray.extent * frame.ray.direction[2],
+            ];
+            let far_local = transform_point(&inv, far_parent);
+            let extent_local = {
+                let v = [
+                    far_local[0] - o_local[0],
+                    far_local[1] - o_local[1],
+                    far_local[2] - o_local[2],
+                ];
+                let dl2 = d_local[0] * d_local[0] + d_local[1] * d_local[1]
+                    + d_local[2] * d_local[2];
+                if dl2 > 0.0 {
+                    (v[0] * d_local[0] + v[1] * d_local[1] + v[2] * d_local[2]) / dl2
+                } else {
+                    frame.ray.extent
+                }
+            };
+            let depth = frame.depth + 1;
+            if depth > config.max_depth {
+                result.truncated = true;
+                continue;
+            }
+            let to_top = compose_affine(&frame.to_top, &instance.transform);
+            stack.push(WalkFrame {
+                pointer: instance.blas_root,
+                ray: Ray::new(o_local, d_local, extent_local.max(0.0)),
+                depth,
+                inst: instance.id,
+                to_top,
+            });
+            continue;
+        }
+        let Some(words) = source.words(frame.pointer) else {
+            // Empty/missing node: pruned.
+            continue;
+        };
+        match k {
+            4 | 5 => {
+                let children = children(&words);
+                let box_bounds = if k == 4 {
+                    boxes16(&words)
+                } else {
+                    boxes32(&words)
+                };
+                let ids = boxes(&children, &box_bounds, &frame.ray, config.sort_boxes);
+                // Reverse push so the first returned child (nearest when sorted)
+                // is popped first; `NONE` slots are already filtered by `boxes`.
+                for &child in ids.iter().rev() {
+                    if child == NONE {
+                        continue;
+                    }
+                    let depth = frame.depth + 1;
+                    if depth > config.max_depth {
+                        result.truncated = true;
+                        continue;
+                    }
+                    stack.push(WalkFrame {
+                        pointer: u64::from(child),
+                        ray: frame.ray,
+                        depth,
+                        inst: frame.inst,
+                        to_top: frame.to_top,
+                    });
+                }
+            }
+            0..=3 => {
+                let verts = triangle_vertices(&words, k);
+                let r = triangle(&verts, &frame.ray);
+                let num = r[0];
+                let det = r[1];
+                if num == f32::INFINITY || !num.is_finite() || !det.is_finite() || det == 0.0 {
+                    continue;
+                }
+                let t_local = num / det;
+                // The instruction does not test the ray extent for triangles;
+                // the walker does, inclusively at the far boundary.
+                if !t_local.is_finite() || t_local < 0.0 || t_local > frame.ray.extent {
+                    continue;
+                }
+                let p_local = [
+                    frame.ray.origin[0] + t_local * frame.ray.direction[0],
+                    frame.ray.origin[1] + t_local * frame.ray.direction[1],
+                    frame.ray.origin[2] + t_local * frame.ray.direction[2],
+                ];
+                let p_top = transform_point(&frame.to_top, p_local);
+                let t_top = if d_top_len2 > 0.0 {
+                    ((p_top[0] - o_top[0]) * d_top[0]
+                        + (p_top[1] - o_top[1]) * d_top[1]
+                        + (p_top[2] - o_top[2]) * d_top[2])
+                        / d_top_len2
+                } else {
+                    t_local
+                };
+                if !t_top.is_finite() || t_top < 0.0 {
+                    continue;
+                }
+                let prim = source.primitive(frame.pointer, k);
+                let geom = source.geometry(frame.pointer);
+                let inst = frame.inst;
+                if best.map_or(true, |(bt, _, _, _)| t_top < bt) {
+                    best = Some((t_top, prim, geom, inst));
+                }
+            }
+            _ => {
+                // kind 7 procedural primitives and unknown kinds: the
+                // instruction returns a triangle miss; the walker skips them.
+            }
+        }
+    }
+
+    if let Some((t, prim, geom, inst)) = best {
+        result.hit = Some(TraversalHit { t, prim, geom, inst });
+    }
+    result
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
