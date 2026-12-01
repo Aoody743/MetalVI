@@ -1110,3 +1110,803 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod traverse_tests {
+    use super::tests::{box16, box32, triangles};
+    use super::*;
+
+    /// One world-space triangle the brute-force oracle enumerates.
+    #[derive(Debug, Clone)]
+    struct FlatTri {
+        verts: [[f32; 3]; 3],
+        geom: u32,
+        prim: u32,
+        inst: u32,
+    }
+
+    /// Independent brute-force reference: test every triangle with the same
+    /// watertight [`triangle`] math, apply the same extent rule, keep nearest.
+    fn brute_force(tris: &[FlatTri], ray: &Ray) -> Option<TraversalHit> {
+        let mut best: Option<TraversalHit> = None;
+        for tri in tris {
+            let r = triangle(&tri.verts, ray);
+            let num = r[0];
+            let det = r[1];
+            if num == f32::INFINITY || !num.is_finite() || !det.is_finite() || det == 0.0 {
+                continue;
+            }
+            let t = num / det;
+            if !t.is_finite() || t < 0.0 || t > ray.extent {
+                continue;
+            }
+            if best.map_or(true, |b| t < b.t) {
+                best = Some(TraversalHit {
+                    t,
+                    prim: tri.prim,
+                    geom: tri.geom,
+                    inst: tri.inst,
+                });
+            }
+        }
+        best
+    }
+
+    fn assert_same_hit(got: &TraversalResult, want: &Option<TraversalHit>, tol: f32, label: &str) {
+        match (&got.hit, want) {
+            (None, None) => {}
+            (Some(g), Some(w)) => {
+                assert_eq!(g.prim, w.prim, "{label}: prim");
+                assert_eq!(g.geom, w.geom, "{label}: geom");
+                assert_eq!(g.inst, w.inst, "{label}: inst");
+                let scale = w.t.abs().max(1.0);
+                assert!(
+                    (g.t - w.t).abs() <= tol * scale,
+                    "{label}: t {} vs {} (tol {})",
+                    g.t,
+                    w.t,
+                    tol * scale
+                );
+            }
+            _ => panic!("{label}: hit mismatch traversal={:?} brute={:?}", got.hit, want),
+        }
+    }
+
+    fn aabb_of(verts: &[[f32; 3]; 3]) -> [f32; 6] {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for v in verts {
+            for a in 0..3 {
+                lo[a] = lo[a].min(v[a]);
+                hi[a] = hi[a].max(v[a]);
+            }
+        }
+        // Expand slightly so f32 slab rounding never prunes a real hit.
+        for a in 0..3 {
+            let pad = 1e-3 * (hi[a] - lo[a]).max(1.0);
+            lo[a] -= pad;
+            hi[a] += pad;
+        }
+        [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
+    }
+
+    fn aabb_of_slice(points: &[[f32; 3]]) -> [f32; 6] {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in points {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+        for a in 0..3 {
+            let pad = 1e-3 * (hi[a] - lo[a]).max(1.0);
+            lo[a] -= pad;
+            hi[a] += pad;
+        }
+        [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
+    }
+
+    /// Deterministic LCG so the sweep is reproducible.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f32) / ((1u64 << 31) as f32)
+        }
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + self.next() * (hi - lo)
+        }
+    }
+
+    /// Recursively build a 4-ary box tree over leaf `(pointer, aabb)` items.
+    /// Every third internal node is a kind-4 (16-bit half-float) box node to
+    /// exercise the mixed kind 4/5 walk. Returns `(root pointer, union aabb)`.
+    fn build_tree(
+        arena: &mut NodeArena,
+        items: &[(u64, [f32; 6])],
+        next: &mut u64,
+    ) -> (u64, [f32; 6]) {
+        if items.len() == 1 {
+            return items[0];
+        }
+        // Split into at most four balanced groups so every box node has
+        // ≤4 children; each group is built recursively.
+        let group_count = items.len().min(4);
+        let chunk_size = items.len().div_ceil(group_count);
+        let mut children = [NONE; 4];
+        let mut boxes = [[0.0f32; 6]; 4];
+        let mut union = [f32::INFINITY; 6];
+        for g in 0..group_count {
+            let start = g * chunk_size;
+            let end = (start + chunk_size).min(items.len());
+            if start >= end {
+                break;
+            }
+            let (ptr, aabb) = build_tree(arena, &items[start..end], next);
+            children[g] = ptr as u32;
+            boxes[g] = aabb;
+            for a in 0..3 {
+                union[a] = union[a].min(aabb[a]);
+                union[3 + a] = union[3 + a].max(aabb[3 + a]);
+            }
+        }
+        let kind: u64 = if *next % 3 == 0 { 4 } else { 5 };
+        let ptr = (*next) * 16 | kind;
+        *next += 1;
+        let words = if kind == 4 {
+            box16(children, boxes)
+        } else {
+            box32(children, boxes)
+        };
+        arena.insert_node(ptr, words, 0, 0);
+        (ptr, union)
+    }
+
+    /// Scene A: 18 scattered non-degenerate triangles in a correct mixed
+    /// kind-4/5 box tree, plus degenerate (zero-thickness / NaN) box slots.
+    fn build_scene_a(arena: &mut NodeArena) -> (u64, Vec<FlatTri>) {
+        let mut rng = Lcg(0x1234_5678_9abc_def0);
+        let mut tris = Vec::new();
+        let mut leaves = Vec::new();
+        for i in 0..18u32 {
+            let c = [
+                rng.range(-10.0, 10.0),
+                rng.range(-10.0, 10.0),
+                rng.range(2.0, 18.0),
+            ];
+            let s = rng.range(0.5, 2.0);
+            let v = [
+                [c[0] - s, c[1] - s, c[2]],
+                [c[0] + s, c[1] - s, c[2] + rng.range(-0.5, 0.5) * s],
+                [c[0], c[1] + s, c[2] + rng.range(-0.5, 0.5) * s],
+            ];
+            let ptr = u64::from(i) * 16 | 0;
+            arena.insert_node(ptr, triangles(&v, 9), 1, i);
+            leaves.push((ptr, aabb_of(&v)));
+            tris.push(FlatTri {
+                verts: v,
+                geom: 1,
+                prim: i,
+                inst: 0,
+            });
+        }
+        let mut next = 100u64;
+        let (root, _) = build_tree(arena, &leaves, &mut next);
+        (root, tris)
+    }
+
+    #[test]
+    fn differential_synthetic_sweep_matches_brute_force() {
+        let mut arena = NodeArena::default();
+        let (root, tris) = build_scene_a(&mut arena);
+        let cfg = WalkConfig::default();
+        let mut rng = Lcg(0x0fed_cba9_8765_4321);
+        let rays = 30_000u32;
+        let mut mismatches = 0u32;
+        let mut hits = 0u32;
+        for n in 0..rays {
+            let origin = if n % 10 < 7 {
+                // Aim at the scene volume for a high hit rate.
+                let target = [
+                    rng.range(-10.0, 10.0),
+                    rng.range(-10.0, 10.0),
+                    rng.range(2.0, 18.0),
+                ];
+                let o = [
+                    rng.range(-30.0, 30.0),
+                    rng.range(-30.0, 30.0),
+                    rng.range(-30.0, 0.0),
+                ];
+                let d = [target[0] - o[0], target[1] - o[1], target[2] - o[2]];
+                Ray::new(o, d, 200.0)
+            } else {
+                Ray::new(
+                    [rng.range(-40.0, 40.0), rng.range(-40.0, 40.0), rng.range(-40.0, 40.0)],
+                    [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)],
+                    200.0,
+                )
+            };
+            let got = traverse(&arena, root, &origin, &cfg);
+            let want = brute_force(&tris, &origin);
+            if got.hit.is_some() {
+                hits += 1;
+            }
+            if std::env::var("T32_DUMP").is_ok() && n < 5 {
+                eprintln!("ray {n}: got={:?} want={:?}", got.hit, want);
+            }
+            match (&got.hit, &want) {
+                (None, None) => {}
+                (Some(g), Some(w)) => {
+                    let ok = g.prim == w.prim
+                        && g.geom == w.geom
+                        && g.inst == w.inst
+                        && (g.t - w.t).abs() <= 1e-4 * w.t.abs().max(1.0);
+                    if !ok {
+                        mismatches += 1;
+                        if mismatches <= 5 {
+                            eprintln!("MISMATCH ray {n}: got={g:?} want={w:?}");
+                        }
+                    }
+                }
+                _ => {
+                    mismatches += 1;
+                    if mismatches <= 5 {
+                        eprintln!("MISMATCH ray {n}: got={:?} want={:?}", got.hit, want);
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "T3.2 sweep: rays={rays} triangles={} triangle_tests={} hits={hits} mismatches={mismatches}",
+            tris.len(),
+            rays as usize * tris.len()
+        );
+        assert_eq!(mismatches, 0, "traversal vs brute force disagreements");
+    }
+
+    #[test]
+    fn nested_instances_write_back_innermost_id_and_world_t() {
+        let mut arena = NodeArena::default();
+
+        // BLAS1: one triangle at local z=5, geom 100 / prim 0.
+        let tri1 = [[-1.0, -1.0, 5.0], [1.0, -1.0, 5.0], [0.0, 1.0, 5.0]];
+        let blas1 = 0x100u64 | 0;
+        arena.insert_node(blas1, triangles(&tri1, 9), 100, 0);
+
+        // I1: BLAS1 local -> BLAS0 parent: 90° rotation about z + translation.
+        let m1 = [[0.0, -1.0, 0.0, 3.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let i1 = 0x200u64 | 6;
+        arena.insert_instance(
+            i1,
+            InstanceNode {
+                transform: m1,
+                blas_root: blas1,
+                id: 11,
+            },
+        );
+
+        // I0: BLAS0 -> TLAS world: translation z +10.
+        let m0 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 10.0]];
+        let i0 = 0x300u64 | 6;
+        arena.insert_instance(
+            i0,
+            InstanceNode {
+                transform: m0,
+                blas_root: i1,
+                id: 22,
+            },
+        );
+
+        // A second outer instance with its own BLAS, id 23.
+        let tri2 = [[-1.0, -1.0, 20.0], [1.0, -1.0, 20.0], [0.0, 1.0, 20.0]];
+        let blas2 = 0x110u64 | 0;
+        arena.insert_node(blas2, triangles(&tri2, 9), 101, 0);
+        let i0b = 0x310u64 | 6;
+        arena.insert_instance(
+            i0b,
+            InstanceNode {
+                transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                blas_root: blas2,
+                id: 23,
+            },
+        );
+
+        // TLAS root box enclosing both instances.
+        let world1: Vec<[f32; 3]> = tri1
+            .iter()
+            .map(|v| transform_point(&m0, transform_point(&m1, *v)))
+            .collect();
+        let world2 = tri2;
+        let mut all = world1.clone();
+        all.extend(world2);
+        let root_box = aabb_of_slice(&all);
+        let root = 0x400u64 | 5;
+        let children = [i0 as u32, i0b as u32, NONE, NONE];
+        let boxes = [root_box, aabb_of(&tri2), [0.0; 6], [0.0; 6]];
+        arena.insert_node(root, box32(children, boxes), 0, 0);
+
+        // Brute-force flattened world triangles.
+        let flat = vec![
+            FlatTri {
+                verts: [world1[0], world1[1], world1[2]],
+                geom: 100,
+                prim: 0,
+                inst: 11,
+            },
+            FlatTri {
+                verts: tri2,
+                geom: 101,
+                prim: 0,
+                inst: 23,
+            },
+        ];
+
+        let cfg = WalkConfig::default();
+        // Ray at the nested triangle (world center ~ (3,0,15)).
+        let ray = Ray::new([3.0, 0.0, 0.0], [0.0, 0.0, 1.0], 100.0);
+        let got = traverse(&arena, root, &ray, &cfg);
+        let want = brute_force(&flat, &ray);
+        assert_same_hit(&got, &want, 1e-3, "nested instance ray");
+        let hit = got.hit.expect("nested instance hit");
+        assert_eq!(hit.inst, 11, "innermost instance id written back");
+        assert_eq!(hit.geom, 100);
+        assert!((hit.t - 15.0).abs() < 1e-3, "world t {}", hit.t);
+
+        // Ray at the second outer instance.
+        let ray2 = Ray::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 100.0);
+        let got2 = traverse(&arena, root, &ray2, &cfg);
+        let want2 = brute_force(&flat, &ray2);
+        assert_same_hit(&got2, &want2, 1e-3, "outer instance ray");
+        assert_eq!(got2.hit.expect("outer hit").inst, 23);
+
+        // A ray missing both structures.
+        let miss = Ray::new([100.0, 100.0, 0.0], [0.0, 0.0, 1.0], 100.0);
+        let got3 = traverse(&arena, root, &miss, &cfg);
+        assert_eq!(got3.hit, None);
+        assert_eq!(brute_force(&flat, &miss), None);
+    }
+
+    #[test]
+    fn origin_inside_box_and_degenerate_boxes_agree_with_brute_force() {
+        let mut arena = NodeArena::default();
+        let tri = [[-1.0, -1.0, 5.0], [1.0, -1.0, 5.0], [0.0, 1.0, 5.0]];
+        let tptr = 0x500u64 | 0;
+        arena.insert_node(tptr, triangles(&tri, 9), 7, 3);
+        let root = 0x510u64 | 5;
+        let children = [tptr as u32, NONE, NONE, NONE];
+        // Box encloses the origin (ray starts inside).
+        let boxes = [[-10.0, -10.0, -10.0, 10.0, 10.0, 10.0], [0.0; 6], [0.0; 6], [0.0; 6]];
+        arena.insert_node(root, box32(children, boxes), 0, 0);
+        let flat = vec![FlatTri {
+            verts: tri,
+            geom: 7,
+            prim: 3,
+            inst: 0,
+        }];
+        let cfg = WalkConfig::default();
+
+        let inside = Ray::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 100.0);
+        let got = traverse(&arena, root, &inside, &cfg);
+        let want = brute_force(&flat, &inside);
+        assert_same_hit(&got, &want, 1e-4, "origin inside box");
+        assert_eq!(got.hit.expect("hit from inside").t, 5.0);
+
+        // Pointing away: the triangle is behind the origin.
+        let away = Ray::new([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 100.0);
+        assert_eq!(traverse(&arena, root, &away, &cfg).hit, None);
+        assert_eq!(brute_force(&flat, &away), None);
+
+        // Zero-thickness and NaN boxes with NONE children never false-hit.
+        let degen_root = 0x520u64 | 5;
+        let dchildren = [NONE; 4];
+        let dboxes = [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [f32::NAN, -1.0, -1.0, 1.0, 1.0, 1.0],
+            [5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
+            [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
+        ];
+        arena.insert_node(degen_root, box32(dchildren, dboxes), 0, 0);
+        let ray = Ray::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0);
+        assert_eq!(traverse(&arena, degen_root, &ray, &cfg).hit, None);
+    }
+
+    #[test]
+    fn direction_anomalies_agree_with_brute_force() {
+        let mut arena = NodeArena::default();
+        let (root, tris) = build_scene_a(&mut arena);
+        let cfg = WalkConfig::default();
+        let rays = [
+            Ray::new([-50.0, 0.0, 8.0], [1.0, 0.0, 0.0], 200.0),
+            Ray::new([0.0, 0.0, -10.0], [0.0, 0.0, 4.0], 200.0), // non-unit
+            Ray::new([0.0, -50.0, 8.0], [0.0, 1.0, 0.0], 200.0),
+            Ray::new([-50.0, 0.0, 8.0], [1.0, 0.0, 0.0], 0.0), // zero extent
+            Ray::new([0.0, 0.0, 8.0], [0.0, 0.0, 0.0], 200.0), // zero direction
+            Ray::new([50.0, 0.0, 8.0], [-1.0, 0.0, 0.0], 200.0),
+        ];
+        for (i, ray) in rays.iter().enumerate() {
+            let got = traverse(&arena, root, ray, &cfg);
+            let want = brute_force(&tris, ray);
+            assert_same_hit(&got, &want, 1e-4, &format!("anomaly ray {i}"));
+        }
+    }
+
+    #[test]
+    fn depth_and_node_caps_truncate_without_panic() {
+        let mut arena = NodeArena::default();
+        let big_box = [-100.0, -100.0, -100.0, 100.0, 100.0, 100.0];
+        // A chain of 8 box nodes, one child each.
+        for i in 0..8u64 {
+            let ptr = 0x600u64 + i * 16 | 5;
+            let child: u32 = if i == 7 { NONE } else { (ptr + 16) as u32 };
+            let words = box32(
+                [child, NONE, NONE, NONE],
+                [big_box, [0.0; 6], [0.0; 6], [0.0; 6]],
+            );
+            arena.insert_node(ptr, words, 0, 0);
+        }
+        let cfg = WalkConfig {
+            max_depth: 3,
+            ..WalkConfig::default()
+        };
+        let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
+        let res = traverse(&arena, 0x600u64 | 5, &ray, &cfg);
+        assert!(res.truncated, "depth cap must flag truncation");
+        assert!(res.depth_reached <= 3);
+
+        // A cycle triggers the node cap.
+        let mut cyc = NodeArena::default();
+        let a = 0x700u64 | 5;
+        let b = 0x710u64 | 5;
+        cyc.insert_node(a, box32([b as u32, NONE, NONE, NONE], [big_box, [0.0; 6], [0.0; 6], [0.0; 6]]), 0, 0);
+        cyc.insert_node(b, box32([a as u32, NONE, NONE, NONE], [big_box, [0.0; 6], [0.0; 6], [0.0; 6]]), 0, 0);
+        let cfg2 = WalkConfig {
+            max_nodes: 10,
+            ..WalkConfig::default()
+        };
+        let res2 = traverse(&cyc, a, &ray, &cfg2);
+        assert!(res2.truncated, "node cap must flag truncation");
+        assert!(res2.nodes_visited <= 10);
+    }
+
+    #[test]
+    fn missing_root_and_none_pointer_miss() {
+        let arena = NodeArena::default();
+        let cfg = WalkConfig::default();
+        let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
+        assert_eq!(traverse(&arena, 0xdead_beef, &ray, &cfg).hit, None);
+        assert_eq!(traverse(&arena, NONE as u64, &ray, &cfg).hit, None);
+    }
+
+    /// Independent brute-force oracle copied (test-only) from the verification
+    /// worker's standalone `.dev/work/T3.2-oracle/oracle.rs`. It deliberately
+    /// uses a classic Möller–Trumbore determinant test rather than the
+    /// watertight shear math in [`triangle`], plus a splitmix64 generator, so a
+    /// shared systematic error in the reviewed traversal cannot be mirrored.
+    mod worker_oracle {
+        type V3 = [f32; 3];
+
+        fn sub(a: V3, b: V3) -> V3 {
+            [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+        }
+        fn cross(a: V3, b: V3) -> V3 {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        }
+        fn dot(a: V3, b: V3) -> f32 {
+            a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        pub struct Ray {
+            pub origin: V3,
+            pub direction: V3,
+            pub extent: f32,
+        }
+        impl Ray {
+            pub fn new(origin: V3, direction: V3, extent: f32) -> Self {
+                Self { origin, direction, extent }
+            }
+        }
+
+        #[derive(Debug, Clone)]
+        pub struct Tri {
+            pub verts: [V3; 3],
+            pub geom: u32,
+            pub prim: u32,
+            pub inst: u32,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub struct Hit {
+            pub t: f32,
+            pub prim: u32,
+            pub geom: u32,
+            pub inst: u32,
+        }
+
+        /// Classic double-sided Möller–Trumbore; inclusive far extent.
+        pub fn mt_intersect(ray: &Ray, v: &[V3; 3]) -> Option<f32> {
+            const EPS_DET: f32 = 1e-12;
+            const EPS_UV: f32 = 1e-6;
+            let e1 = sub(v[1], v[0]);
+            let e2 = sub(v[2], v[0]);
+            let p = cross(ray.direction, e2);
+            let det = dot(e1, p);
+            if det.abs() < EPS_DET || !det.is_finite() {
+                return None;
+            }
+            let inv_det = 1.0 / det;
+            let tv = sub(ray.origin, v[0]);
+            let u = dot(tv, p) * inv_det;
+            if u < -EPS_UV || u > 1.0 + EPS_UV {
+                return None;
+            }
+            let q = cross(tv, e1);
+            let vv = dot(ray.direction, q) * inv_det;
+            if vv < -EPS_UV || u + vv > 1.0 + EPS_UV {
+                return None;
+            }
+            let t = dot(e2, q) * inv_det;
+            if !t.is_finite() {
+                return None;
+            }
+            let far = ray.extent;
+            if t < -EPS_UV * far.max(1.0) || t > far + EPS_UV * far.max(1.0) {
+                return None;
+            }
+            Some(t.max(0.0))
+        }
+
+        pub fn brute_force(scene: &[Tri], ray: &Ray) -> Option<Hit> {
+            let mut best: Option<Hit> = None;
+            for tri in scene {
+                if let Some(t) = mt_intersect(ray, &tri.verts) {
+                    if best.map_or(true, |b| t < b.t) {
+                        best = Some(Hit { t, prim: tri.prim, geom: tri.geom, inst: tri.inst });
+                    }
+                }
+            }
+            best
+        }
+
+        pub struct Rng(u64);
+        impl Rng {
+            pub fn new(seed: u64) -> Self {
+                Self(seed)
+            }
+            pub fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                z ^ (z >> 31)
+            }
+            pub fn f32(&mut self) -> f32 {
+                ((self.next_u64() >> 40) as u32) as f32 / ((1u32 << 24) as f32)
+            }
+            pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
+                lo + self.f32() * (hi - lo)
+            }
+        }
+
+        pub fn build_soup(seed: u64, n: u32) -> Vec<Tri> {
+            let mut rng = Rng::new(seed);
+            let mut out = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let c = [rng.range(-12.0, 12.0), rng.range(-12.0, 12.0), rng.range(2.0, 20.0)];
+                let s = rng.range(0.5, 2.2);
+                let tilt = rng.range(-0.6, 0.6);
+                let verts = [
+                    [c[0] - s, c[1] - s, c[2]],
+                    [c[0] + s, c[1] - s, c[2] + tilt * s],
+                    [c[0], c[1] + s, c[2] + rng.range(-0.5, 0.5) * s],
+                ];
+                out.push(Tri { verts, geom: 100 + (i % 3), prim: i, inst: 0 });
+            }
+            out
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub enum RayKind {
+            Aimed,
+            Random,
+            Miss,
+            Degenerate,
+        }
+
+        pub fn build_rays(seed: u64, kind: RayKind, n: u32) -> Vec<Ray> {
+            let mut rng = Rng::new(seed);
+            let mut out = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let ray = match kind {
+                    RayKind::Aimed => {
+                        let target = [
+                            rng.range(-12.0, 12.0),
+                            rng.range(-12.0, 12.0),
+                            rng.range(2.0, 20.0),
+                        ];
+                        let o = [
+                            rng.range(-30.0, 30.0),
+                            rng.range(-30.0, 30.0),
+                            rng.range(-30.0, -2.0),
+                        ];
+                        Ray::new(o, sub(target, o), 200.0)
+                    }
+                    RayKind::Random => Ray::new(
+                        [rng.range(-40.0, 40.0), rng.range(-40.0, 40.0), rng.range(-40.0, 40.0)],
+                        [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)],
+                        200.0,
+                    ),
+                    RayKind::Miss => {
+                        let o = [
+                            rng.range(-60.0, 60.0),
+                            rng.range(-60.0, 60.0),
+                            rng.range(40.0, 80.0),
+                        ];
+                        Ray::new(o, [rng.range(-0.2, 0.2), rng.range(-0.2, 0.2), -1.0], 200.0)
+                    }
+                    RayKind::Degenerate => match i % 6 {
+                        0 => Ray::new([0.0, 0.0, -10.0], [0.0, 0.0, 0.0], 200.0),
+                        1 => Ray::new([0.0, 0.0, -10.0], [0.0, 0.0, 4.0], 200.0),
+                        2 => Ray::new([0.0, 0.0, 8.0], [0.0, 0.0, -1.0], 200.0),
+                        3 => Ray::new([0.0, 0.0, -10.0], [0.0, 0.0, 1.0], 0.0),
+                        4 => Ray::new([-50.0, 0.0, 8.0], [1.0, 0.0, 0.0], 200.0),
+                        _ => Ray::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 200.0),
+                    },
+                };
+                out.push(ray);
+            }
+            out
+        }
+
+        pub type Affine = [[f32; 4]; 3];
+
+        pub fn apply_affine(m: &Affine, p: V3) -> V3 {
+            [
+                m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+                m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+                m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+            ]
+        }
+
+        pub fn flatten_instance_tri(
+            local_verts: [V3; 3],
+            chain: &[Affine],
+            geom: u32,
+            prim: u32,
+            inst: u32,
+        ) -> Tri {
+            let mut world = local_verts;
+            for m in chain {
+                world = [
+                    apply_affine(m, world[0]),
+                    apply_affine(m, world[1]),
+                    apply_affine(m, world[2]),
+                ];
+            }
+            Tri { verts: world, geom, prim, inst }
+        }
+    }
+
+    #[test]
+    fn worker_oracle_mt_soup_and_nested_instance_match_traverse() {
+        // --- Flat soup: encode the worker's world triangles into a mixed
+        // kind-4/5 BVH and compare against the independent MT brute force. ---
+        let mut arena = NodeArena::default();
+        let soup = worker_oracle::build_soup(0x5433_3201, 24);
+        let mut leaves = Vec::new();
+        for (i, tri) in soup.iter().enumerate() {
+            let ptr = (i as u64) * 16 | 0;
+            arena.insert_node(ptr, triangles(&tri.verts, 9), tri.geom, tri.prim);
+            leaves.push((ptr, aabb_of(&tri.verts)));
+        }
+        let mut next = 1000u64;
+        let (root, _) = build_tree(&mut arena, &leaves, &mut next);
+        let cfg = WalkConfig::default();
+
+        let mut total_rays = 0u32;
+        let mut total_hits = 0u32;
+        let mut mismatches = 0u32;
+        for (label, kind, seed, n) in [
+            ("soup-aimed", worker_oracle::RayKind::Aimed, 0x1001u64, 1200u32),
+            ("soup-random", worker_oracle::RayKind::Random, 0x1002u64, 600u32),
+            ("soup-miss", worker_oracle::RayKind::Miss, 0x1003u64, 400u32),
+            ("soup-degenerate", worker_oracle::RayKind::Degenerate, 0x1004u64, 24u32),
+        ] {
+            let rays = worker_oracle::build_rays(seed, kind, n);
+            let mut family_mm = 0u32;
+            for wr in &rays {
+                total_rays += 1;
+                let ray = Ray::new(wr.origin, wr.direction, wr.extent);
+                let got = traverse(&arena, root, &ray, &cfg);
+                let want = worker_oracle::brute_force(&soup, wr);
+                if got.hit.is_some() {
+                    total_hits += 1;
+                }
+                match (&got.hit, want) {
+                    (None, None) => {}
+                    (Some(g), Some(w)) => {
+                        let ok = g.prim == w.prim
+                            && g.geom == w.geom
+                            && g.inst == w.inst
+                            && (g.t - w.t).abs() <= 1e-4 * w.t.abs().max(1.0);
+                        if !ok {
+                            mismatches += 1;
+                            family_mm += 1;
+                            if mismatches <= 5 {
+                                eprintln!("WORKER MISMATCH {label}: got={g:?} want={w:?}");
+                            }
+                        }
+                    }
+                    _ => {
+                        mismatches += 1;
+                        family_mm += 1;
+                        if mismatches <= 5 {
+                            eprintln!("WORKER MISMATCH {label}: got={:?} want={:?}", got.hit, want);
+                        }
+                    }
+                }
+            }
+            eprintln!("T3.2 worker-oracle {label}: rays={n} triangles={} family_mismatches={family_mm}", soup.len());
+        }
+        eprintln!(
+            "T3.2 worker-oracle sweep: rays={total_rays} triangles={} hits={total_hits} mismatches={mismatches}",
+            soup.len()
+        );
+        assert_eq!(mismatches, 0, "worker MT oracle vs traverse disagreements");
+
+        // --- Nested instance with a non-uniform scale (z*2) + rotation:
+        // native kind-6 walk vs flattened MT brute force. ---
+        let mut ia = NodeArena::default();
+        let leaf = [[-1.0, -1.0, 5.0], [1.0, -1.0, 5.0], [0.0, 1.0, 5.0]];
+        let blas = 0x800u64 | 0;
+        ia.insert_node(blas, triangles(&leaf, 9), 100, 0);
+        let m1: worker_oracle::Affine = [
+            [0.0, -1.0, 0.0, 3.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let i1 = 0x810u64 | 6;
+        ia.insert_instance(i1, InstanceNode { transform: m1, blas_root: blas, id: 11 });
+        let m0: worker_oracle::Affine = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 10.0],
+        ];
+        let i0 = 0x820u64 | 6;
+        ia.insert_instance(i0, InstanceNode { transform: m0, blas_root: i1, id: 22 });
+        let world_leaf = [
+            worker_oracle::apply_affine(&m0, worker_oracle::apply_affine(&m1, leaf[0])),
+            worker_oracle::apply_affine(&m0, worker_oracle::apply_affine(&m1, leaf[1])),
+            worker_oracle::apply_affine(&m0, worker_oracle::apply_affine(&m1, leaf[2])),
+        ];
+        let root_box = aabb_of_slice(&world_leaf);
+        let iroot = 0x830u64 | 5;
+        ia.insert_node(
+            iroot,
+            box32([i0 as u32, NONE, NONE, NONE], [root_box, [0.0; 6], [0.0; 6], [0.0; 6]]),
+            0,
+            0,
+        );
+        let flat = vec![worker_oracle::flatten_instance_tri(leaf, &[m0, m1], 100, 0, 11)];
+        let ray = Ray::new([3.0, 0.0, 0.0], [0.0, 0.0, 1.0], 200.0);
+        let got = traverse(&ia, iroot, &ray, &cfg);
+        let wr = worker_oracle::Ray::new([3.0, 0.0, 0.0], [0.0, 0.0, 1.0], 200.0);
+        let want = worker_oracle::brute_force(&flat, &wr);
+        let g = got.hit.expect("nested worker instance hit");
+        let w = want.expect("MT flattened instance hit");
+        assert_eq!(g.prim, w.prim);
+        assert_eq!(g.geom, w.geom);
+        assert_eq!(g.inst, w.inst);
+        assert!((g.t - w.t).abs() <= 1e-3 * w.t.abs().max(1.0), "instance t {} vs {}", g.t, w.t);
+        assert_eq!(g.inst, 11, "innermost instance id");
+        assert!((g.t - 20.0).abs() < 1e-3, "world t {}", g.t);
+    }
+}
