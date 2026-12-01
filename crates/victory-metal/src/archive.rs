@@ -239,6 +239,19 @@ impl PipelineArchive {
         Ok(bytes)
     }
 
+    /// Explicit synchronous save for process exit. No-op when nothing was added
+    /// since the last save (idempotent): returns the bytes written, or `0` when
+    /// skipped. The backend's exit hook calls this so pipelines added in the
+    /// final seconds are not lost; the periodic [`Self::save`] path is unchanged.
+    /// Semantic port of Deya012/gta6-macos-metal@1a1903ca `save_pipeline_archives`
+    /// and starsix55/rustory-vi@bdb05dea `flush_all`.
+    pub fn flush(&self) -> Result<u64> {
+        if !flush_needed(self.unsaved.load(Ordering::Relaxed)) {
+            return Ok(0);
+        }
+        self.save()
+    }
+
     /// Makes one pipeline through the archive (see the module docs).
     /// `make(lookup, &mut err)` runs the creation call with `lookup` copied
     /// into its info struct and returns the new (+1) pipeline handle or 0.
@@ -301,6 +314,11 @@ pub fn add_failures() -> u64 {
     unsafe { core::mem::transmute::<*const core::ffi::c_void, unsafe extern "C" fn() -> u64>(f)() }
 }
 
+/// Whether an explicit flush has work to write (the idempotency gate).
+fn flush_needed(unsaved: u64) -> bool {
+    unsaved > 0
+}
+
 static GLOBAL: RwLock<Option<Arc<PipelineArchive>>> = RwLock::new(None);
 
 /// Makes `archive` the one every pipeline of this crate goes through
@@ -330,6 +348,28 @@ pub fn force_read_only() {
 /// The installed archive, if any.
 pub fn installed() -> Option<Arc<PipelineArchive>> {
     GLOBAL.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Explicit process-level save for exit / normal shutdown. Writes the
+/// installed archive's pending pipelines synchronously. Returns the number of
+/// pipelines still unsaved (`0` means everything was written, or nothing was
+/// installed). `budget` is accepted to align with upstream
+/// `save_pipeline_archives(Duration)`; phase one ignores it because our FFI
+/// `serialize` writes the whole archive in one call (no split/budget queue).
+///
+/// Semantic port of Deya012/gta6-macos-metal@1a1903ca `save_pipeline_archives`.
+/// The upstream `OPEN: Vec<Weak<Archive>>` is unnecessary here: our process
+/// holds at most one installed archive in [`GLOBAL`]. The backend exit hook
+/// calls this on a bounded thread (see `victory_gpu::backend::metal_archive::flush`).
+pub fn save_installed(_budget: Duration) -> usize {
+    let Some(archive) = installed() else { return 0 };
+    match archive.flush() {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("Metal pipeline archive save_installed failed: {e}");
+            archive.stats().unsaved as usize
+        }
+    }
 }
 
 /// One pipeline creation through the installed archive, or straight
@@ -405,5 +445,31 @@ kernel void square(device uint* b [[buffer(0)]], uint i [[thread_position_in_gri
         assert_eq!(unix_path(Path::new("/tmp/x")).as_deref(), Some("/tmp/x"));
         assert_eq!(unix_path(Path::new(r"C:\x")), None);
         assert_eq!(windows_path(Path::new("/tmp/a b/x")), PathBuf::from(r"Z:\tmp\a b\x"));
+    }
+
+    #[test]
+    fn save_installed_without_archive_is_noop_and_flush_gate_is_idempotent() {
+        assert!(!flush_needed(0));
+        assert!(flush_needed(1));
+        // No archive installed in a plain `--lib` test process: exit flush is a no-op.
+        assert_eq!(save_installed(Duration::from_secs(3)), 0);
+    }
+
+    #[test]
+    #[ignore = "needs a real Metal device; run with VICTORY_ARCHIVE_TEST=<Z: path> under Wine/macOS"]
+    fn flush_after_compile_is_idempotent() {
+        let Some(path) = std::env::var_os("VICTORY_ARCHIVE_TEST") else { return };
+        let _pool = Pool::new();
+        let device = Device::first().unwrap();
+        let (archive, _) = PipelineArchive::open(&device, Path::new(&path)).unwrap();
+        install(Some(Arc::new(archive)));
+        let library = device.library_msl(SOURCE).unwrap();
+        device.compute_pipeline_from_library(&library, "twice").unwrap();
+        let archive = installed().unwrap();
+        let first = archive.flush().unwrap();
+        assert!(first > 0, "the first flush writes the added pipeline");
+        let second = archive.flush().unwrap();
+        assert_eq!(second, 0, "a second flush after a successful save is a no-op");
+        install(None);
     }
 }

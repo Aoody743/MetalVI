@@ -13,6 +13,7 @@
 #![cfg(any(windows, target_os = "macos"))]
 
 pub mod archive;
+pub use archive::save_installed;
 pub mod blit;
 pub mod chunks;
 pub mod clear_resolve;
