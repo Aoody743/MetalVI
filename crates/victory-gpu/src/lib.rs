@@ -33,6 +33,9 @@ mod draw;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+// T3.1 phase 1: CPU BVH rehydration expansion core + BM copy-trace classifier.
+// Pure-CPU modules; live rehydrate/trace hooks are wired only after T2.4.
+mod hwrt;
 #[cfg(windows)]
 mod fx;
 #[cfg(windows)]
