@@ -101,7 +101,7 @@ impl RecordArea {
             self.dropped += 1;
             return false;
         }
-        let header = payload.len().to_le_bytes();
+        let header = (payload.len() as u16).to_le_bytes();
         let needed = 2 + 2 + payload.len();
         if self.put + needed > self.buf.len() {
             self.overflow = true;
@@ -536,8 +536,8 @@ mod tests {
     #[test]
     fn overflow_drops_and_counts_without_partial_writes() {
         let mut area = RecordArea::new();
-        let big = vec![0u8; CAPACITY];
-        // First record fills the buffer; every later one is dropped.
+        let big = vec![0u8; CAPACITY - 4];
+        // First record fills the buffer, header included; every later one is dropped.
         assert!(area.push(1, &big));
         assert!(!area.push(2, &[1, 2, 3]));
         assert!(area.overflowed());
