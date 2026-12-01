@@ -510,11 +510,11 @@ const MEET_AFTER_LOOP: &[u32] = &[
     0x3404_0082, // v_lshlrev_b32 v2, 2, v0
     0x7E06_0285, // v_mov_b32 v3, 5
     0x7DA8_0000, // v_cmpx_gt_u32 s0, v0
-    0xBF88_000A, // s_cbranch_execz END
+    0xBF88_0009, // s_cbranch_execz END
     0xBE94_0380, // s_mov_b32 s20, 0
     0x8014_8114, // LOOP: s_add_u32 s20, s20, 1
     0xBF06_0014, // s_cmp_eq_u32 s20, s0
-    0xBF84_FFFC, // s_cbranch_scc0 LOOP
+    0xBF84_FFFD, // s_cbranch_scc0 LOOP
     0xD760_0015, 0x0001_4103, // v_readlane_b32 s21, v3, 32
     0x7E02_0285, // v_mov_b32 v1, v3
     0xE070_1000, 0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen

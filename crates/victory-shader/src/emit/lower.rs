@@ -1818,25 +1818,36 @@ impl<'a> Lower<'a> {
         // Forward CFG meeting map (read-only); the coupled branch rule and
         // invariant 3 both read it.
         let coupled = coupled_map(p, x.st, split_lds);
-        let end_coupled: HashSet<usize> = x
-            .st
-            .exits
-            .iter()
-            .enumerate()
-            .filter_map(|(b, e)| match *e {
-                LaneExit::Branch { taken, not_taken, .. } => {
-                    let other = match () {
-                        _ if matches!(x.st.exits[taken], LaneExit::End) => Some(not_taken),
-                        _ if matches!(x.st.exits[not_taken], LaneExit::End) => Some(taken),
-                        _ => None,
-                    };
-                    other
-                        .filter(|&o| coupled[o] && !x.st.wide.contains(&b))
-                        .map(|_| b)
-                }
-                _ => None,
-            })
-            .collect();
+        // Invariant 3 engages only on the real half-sync path: a half-sync slot
+        // present, not local waves, and the old-control switch off. On the
+        // local-waves approximate form or a native 32-lane wave there are no two
+        // halves to keep in step, so a branch to End beside a coupled successor
+        // is not refused and the End arm must not assert it either.
+        let end_coupled_active = half_sync_slot.is_some()
+            && !LOCAL_WAVES.get()
+            && std::env::var_os("VICTORY_WAVE_LOOP_EXITS").is_none_or(|v| v != "0");
+        let end_coupled: HashSet<usize> = if end_coupled_active {
+            x.st
+                .exits
+                .iter()
+                .enumerate()
+                .filter_map(|(b, e)| match *e {
+                    LaneExit::Branch { taken, not_taken, .. } => {
+                        let other = match () {
+                            _ if matches!(x.st.exits[taken], LaneExit::End) => Some(not_taken),
+                            _ if matches!(x.st.exits[not_taken], LaneExit::End) => Some(taken),
+                            _ => None,
+                        };
+                        other
+                            .filter(|&o| coupled[o] && !x.st.wide.contains(&b))
+                            .map(|_| b)
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
         Lower {
             s,
             x,
