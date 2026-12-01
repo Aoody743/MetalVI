@@ -461,7 +461,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     // at once when nothing holds the submission). Without a host GPU they
     // run now.
     #[cfg(windows)]
-    if crate::host::host().is_none() {
+    if !crate::sink::command_sink().d3d12_host_present() {
         // SAFETY: the title passes `count` lists.
         run_metal(&metal_ops(unsafe { std::slice::from_raw_parts(lists, count as usize) }));
     }
