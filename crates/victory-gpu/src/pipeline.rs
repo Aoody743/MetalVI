@@ -1077,8 +1077,14 @@ static FUNCTIONS: Table<24> = {
 /// Architecture-neutral pipeline description (T2.3a); compiles on every
 /// target, unlike the Windows-only D3D12 host module below.
 pub(crate) mod desc;
-#[cfg(windows)]
+/// Cross-platform host-pipeline handle: Windows re-exports the D3D12
+/// implementation (`host_d3d12`); non-Windows exposes a description-only
+/// handle (`host_macos`).
 pub(crate) mod host;
+#[cfg(windows)]
+mod host_d3d12;
+#[cfg(not(windows))]
+mod host_macos;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
