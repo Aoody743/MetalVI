@@ -115,16 +115,25 @@ pub struct Meets {
 
 impl Bools {
     fn new() -> Self {
+        Self::with_capacity(0, 0, 0)
+    }
+
+    /// Pre-allocate the BDD tables for a shader of roughly `inst_count`
+    /// instructions. `unique`/`memo`/`ids` are pure lookup caches (never
+    /// iterated for emission; atom ids are assigned by insertion order in
+    /// [`Bools::atom`]), and `nodes`/`atoms`/`born` are append-only, so the
+    /// capacity hints change allocation shape only, never results.
+    fn with_capacity(node_hint: usize, memo_hint: usize, atom_hint: usize) -> Self {
+        let mut nodes = Vec::with_capacity(node_hint.max(2));
+        nodes.push((TERMINAL, Bool::FALSE, Bool::FALSE));
+        nodes.push((TERMINAL, Bool::TRUE, Bool::TRUE));
         Bools {
-            nodes: vec![
-                (TERMINAL, Bool::FALSE, Bool::FALSE),
-                (TERMINAL, Bool::TRUE, Bool::TRUE),
-            ],
-            unique: Map::default(),
-            memo: Map::default(),
-            atoms: Vec::new(),
-            born: Vec::new(),
-            ids: Map::default(),
+            nodes,
+            unique: Map::with_capacity_and_hasher(node_hint, BuildHasherDefault::default()),
+            memo: Map::with_capacity_and_hasher(memo_hint, BuildHasherDefault::default()),
+            atoms: Vec::with_capacity(atom_hint),
+            born: Vec::with_capacity(atom_hint),
+            ids: Map::with_capacity_and_hasher(atom_hint, BuildHasherDefault::default()),
             overflow: false,
         }
     }
@@ -532,6 +541,11 @@ struct Lanes<'a> {
     /// back edges), carried across resets so their joins stay in `masks`.
     derived_phis: HashSet<Value>,
     b: Bools,
+    /// Capacity hints for `b`, derived from the program size; reused on
+    /// every [`Lanes::reset`] so a re-run pass does not regrow the tables.
+    bools_node_cap: usize,
+    bools_memo_cap: usize,
+    bools_atom_cap: usize,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
     /// Other values read as masks: constants, uniform selects, opaque ones.
@@ -618,6 +632,10 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+        let inst_count: usize = blocks.iter().map(|b| b.insts.len()).sum();
+        let bools_node_cap = (inst_count * 2).clamp(32, 1 << 18);
+        let bools_memo_cap = (inst_count * 4).clamp(64, 1 << 19);
+        let bools_atom_cap = inst_count.clamp(32, 4096);
         Ok(Lanes {
             p,
             order,
@@ -627,7 +645,10 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::new(),
             derived_phis: HashSet::new(),
-            b: Bools::new(),
+            b: Bools::with_capacity(bools_node_cap, bools_memo_cap, bools_atom_cap),
+            bools_node_cap,
+            bools_memo_cap,
+            bools_atom_cap,
             masks: Map::default(),
             other: Map::default(),
             seen: Vec::new(),
@@ -645,7 +666,11 @@ impl<'a> Lanes<'a> {
     }
 
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b = Bools::with_capacity(
+            self.bools_node_cap,
+            self.bools_memo_cap,
+            self.bools_atom_cap,
+        );
         self.masks.clear();
         self.other.clear();
         self.seen.clear();
