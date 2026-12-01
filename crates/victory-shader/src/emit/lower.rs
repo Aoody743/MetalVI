@@ -1528,6 +1528,18 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
+/// The unified half-wave meeting gate ([`Lower::meeting`]) refuses with a [`Stop::Fail`]
+/// carrying its static reason. Why-returning callers (wave reductions, ballot, `valu`)
+/// carry that reason as their `&'static str`, the same carrier their own caller prechecks
+/// used; the `need(ir)` side effect inside `meeting` still drives the widen fixed point.
+fn stop_to_why(s: Stop) -> Why {
+    match s {
+        Stop::Fail(ShaderError::Unsupported { what, .. }) => what,
+        Stop::Fail(_) => "a half-wave meeting is unsupported",
+        Stop::Retry(..) => "a half-wave meeting retries",
+    }
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
@@ -2329,7 +2341,8 @@ impl<'a> Lower<'a> {
                     let total = self.s.op(self.cur, &format!("waveActiveOp.{sfx}"), Attr::NoUnwind, ty, 119, &[arg, k0, ku]);
                     let tb = bits(self, total);
                     let c = self.cur;
-                    let (lo, _, c) = self.exchange_halves(c, tb);
+                    let (lo, _, c) =
+                        self.exchange_halves(c, self.cur_ir, tb).map_err(stop_to_why)?;
                     let lo = back(self, lo);
                     let cl = self.console_lane();
                     let k32 = self.s.m.i32(32);
@@ -2341,7 +2354,8 @@ impl<'a> Lower<'a> {
                 None => {
                     let rb = bits(self, r);
                     let c = self.cur;
-                    let (lo, hi, c) = self.exchange_halves(c, rb);
+                    let (lo, hi, c) =
+                        self.exchange_halves(c, self.cur_ir, rb).map_err(stop_to_why)?;
                     let (lo, hi) = (back(self, lo), back(self, hi));
                     match op {
                         Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
@@ -2414,7 +2428,8 @@ impl<'a> Lower<'a> {
                     return Err("a wave reduction where not every lane runs");
                 }
                 let sum_bits = self.s.m.cast(c, Cast::Bitcast, sum, self.s.t.i32);
-                let (b0, b1, c) = self.exchange_halves(self.cur, sum_bits);
+                let (b0, b1, c) =
+                    self.exchange_halves(self.cur, self.cur_ir, sum_bits).map_err(stop_to_why)?;
                 let f0 = self.s.m.cast(c, Cast::Bitcast, b0, self.s.t.f32);
                 let f1 = self.s.m.cast(c, Cast::Bitcast, b1, self.s.t.f32);
                 sum = self.s.m.bin(c, Bin::Add, f0, f1);
@@ -2446,8 +2461,10 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1, c) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1, c) = self.exchange_halves(c, r_hi);
+            let (lo0, lo1, c) =
+                self.exchange_halves(self.cur, self.cur_ir, r_lo).map_err(stop_to_why)?;
+            let (hi0, hi1, c) =
+                self.exchange_halves(c, self.cur_ir, r_hi).map_err(stop_to_why)?;
             let d0 = self
                 .s
                 .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo0, hi0]);
@@ -2557,7 +2574,7 @@ impl<'a> Lower<'a> {
         if !halves {
             return Ok(mine);
         }
-        let (lo, hi, c) = self.exchange_halves(c, mine);
+        let (lo, hi, c) = self.exchange_halves(c, self.cur_ir, mine).map_err(stop_to_why)?;
         let total = self.add_halves(lo, hi);
         let total = self.s.m.bin(c, Bin::And, total, low);
         let first = self.s.m.bin(c, Bin::And, lo, high);
@@ -3744,7 +3761,9 @@ impl<'a> Lower<'a> {
                         need(b.unwrap_or(0));
                         return Err("a lane mask exchanged where not every lane runs");
                     }
-                    let (nx, ny, _) = self.exchange_halves(at, xy.0);
+                    let (nx, ny, _) = self
+                        .exchange_halves(at, b.unwrap_or(self.cur_ir), xy.0)
+                        .map_err(stop_to_why)?;
                     xy = (nx, ny);
                 }
                 self.ballots.insert(lo, xy);
@@ -4475,14 +4494,19 @@ impl<'a> Lower<'a> {
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's, continuation block). A group with no upper half gets 0 for it.
-    fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V, usize) {
+    fn exchange_halves(
+        &mut self,
+        at: usize,
+        ir: usize,
+        mine: V,
+    ) -> Result<(V, V, usize), Stop> {
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
-            return (mine, z, at);
+            return Ok((mine, z, at));
         };
         if small {
             let z = self.s.m.i32(0);
-            return (mine, z, at);
+            return Ok((mine, z, at));
         }
         if self.local {
             // each host wave on its own: its half holds `mine`, the other nothing
@@ -4491,7 +4515,7 @@ impl<'a> Lower<'a> {
             let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
             let lo = self.s.m.select(at, upper, z, mine);
             let hi = self.s.m.select(at, upper, mine, z);
-            return (lo, hi, at);
+            return Ok((lo, hi, at));
         }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
@@ -4500,14 +4524,17 @@ impl<'a> Lower<'a> {
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
         self.scratch_store(at, index, mine);
-        let at2 = self.half_sync_at(at);
+        // both halves meet at the unified gate (every lane of IR block `ir`); where they
+        // do not, `meeting` names the block for the widen fixed point instead of emitting
+        // the meeting half-watched.
+        let at2 = self.meeting(at, ir)?;
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at2, Bin::Add, pair, one);
         let lo = self.scratch_load(at2, pair);
         let hi = self.scratch_load(at2, k1);
         // the slots are written again only after every thread read them
-        let at3 = self.half_sync_at(at2);
-        (lo, hi, at3)
+        let at3 = self.meeting(at2, ir)?;
+        Ok((lo, hi, at3))
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -4564,7 +4591,8 @@ impl<'a> Lower<'a> {
             return Err("a lane mask exchanged where not every lane runs");
         }
         let some = self.s.m.cast(at, Cast::ZExt, some, i32t);
-        let (lo, hi, at) = self.exchange_halves(at, some);
+        let (lo, hi, at) =
+            self.exchange_halves(at, made.unwrap_or(self.cur_ir), some).map_err(stop_to_why)?;
         let both = self.s.m.bin(at, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(at, pred::NE, both, z))
@@ -4608,7 +4636,7 @@ impl<'a> Lower<'a> {
         let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
         self.s.flags |= flags::WAVE_OPS;
         let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
-        let (lo, hi, c) = self.exchange_halves(c, some);
+        let (lo, hi, c) = self.exchange_halves(c, b, some).map_err(stop_to_why)?;
         let both = self.s.m.bin(c, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z))
@@ -8740,9 +8768,9 @@ impl<'a> Lower<'a> {
                     let at = self.begin_guarded(Some(is));
                     self.scratch_store(self.cur, k, a);
                     self.end_guarded(at, &[]);
-                    let c2 = self.half_sync_at(self.cur);
+                    let c2 = self.meeting(self.cur, self.cur_ir).map_err(stop_to_why)?;
                     let r = self.scratch_load(c2, k);
-                    let _ = self.half_sync_at(c2);
+                    let _ = self.meeting(c2, self.cur_ir).map_err(stop_to_why)?;
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);
@@ -8819,13 +8847,16 @@ impl<'a> Lower<'a> {
                         // has. No half needs to ask the other whether it has
                         // a lane (an exchange of the constant 1: two group
                         // barriers), and the lower half's value is the answer.
-                        let (lo, _, _) = self.exchange_halves(c, mine);
+                        let (lo, _, _) =
+                            self.exchange_halves(c, self.cur_ir, mine).map_err(stop_to_why)?;
                         lo
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has, c) = self.exchange_halves(c, has);
-                        let (lo, hi, c) = self.exchange_halves(c, mine);
+                        let (lo_has, hi_has, c) =
+                            self.exchange_halves(c, self.cur_ir, has).map_err(stop_to_why)?;
+                        let (lo, hi, c) =
+                            self.exchange_halves(c, self.cur_ir, mine).map_err(stop_to_why)?;
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
