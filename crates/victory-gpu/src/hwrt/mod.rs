@@ -38,3 +38,14 @@ pub(crate) mod geometry;
 pub(crate) mod meshlet;
 pub(crate) mod packed;
 pub(crate) mod positions;
+
+// synth.rs is the upstream synthetic-BVH test fixture (Ahmet@434d4c3). It
+// depends on `hwrt::decode` (the D-group host ray-query route, deliberately
+// not ported in phase 1) and on `victory_shader::bvh` walk helpers. The file
+// is copied verbatim for the phase-2 / offline-harness work but is intentionally
+// not compiled yet: `#[cfg(any())]` is always false. Its two `#[test]` cases
+// (`half_bounds_are_conservative`, `the_walk_hits_what_it_is_aimed_at`) are
+// skipped in phase 1. Unblock by porting decode.rs (D-group) or aligning with
+// the T3.2 bvh traversal API, then register `mod synth;` (and drop this gate).
+#[cfg(any())]
+mod synth;
