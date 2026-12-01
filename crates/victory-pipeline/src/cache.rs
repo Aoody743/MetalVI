@@ -1,5 +1,7 @@
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -15,6 +17,17 @@ impl CacheKey {
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
+        // Converter setup state (switches/flags) must be part of the key: a
+        // conversion made with a different setup is a different output even
+        // for identical input (BM #554: a mesh key missing the converter
+        // switch served a stale pipeline). Empty settings add no bytes, so
+        // converters that do not override `settings` keep their old key.
+        let settings = converter.settings();
+        if !settings.is_empty() {
+            h.update(&[1]);
+            h.update(&(settings.len() as u64).to_le_bytes());
+            h.update(settings);
+        }
         h.update(input);
         CacheKey(h.finalize())
     }
@@ -28,16 +41,6 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
-}
-
-/// Whether a finished entry is at `path`. On Windows a folder does not
-/// open as a file, so opening tells; elsewhere `is_file` is fine.
-fn published(path: &std::path::Path) -> bool {
-    if cfg!(windows) {
-        std::fs::File::open(path).is_ok()
-    } else {
-        path.is_file()
-    }
 }
 
 impl Cache {
@@ -55,11 +58,13 @@ impl Cache {
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
+    ///
+    /// Asks for no file's or folder's metadata, which under Wine is a call
+    /// to its mount manager: the pipeline workers look up every shader here,
+    /// and such calls have hung them (VIctory-macOS issue #50).
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        // Asks for no metadata (a Wine mount-manager call that has hung the
-        // pipeline workers, see `victory_gpu::read_file`): opened instead.
         if published(&path) {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
@@ -68,17 +73,9 @@ impl Cache {
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
-        match std::fs::create_dir(dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
-            made => made?,
-        }
+        make_dir(dir)?;
         // Write-then-rename so readers never see partial output.
-        let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
@@ -90,11 +87,53 @@ impl Cache {
     }
 }
 
-fn tempfile_in(dir: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
+/// Whether `path` holds an entry. On Windows the file is opened instead of
+/// asked for its metadata (`Path::is_file`), whose volume serial number Wine
+/// gets from its mount manager. A folder does not open as a file there.
+fn published(path: &Path) -> bool {
+    if cfg!(windows) {
+        File::open(path).is_ok()
+    } else {
+        path.is_file()
+    }
+}
+
+/// Makes folder `dir` unless it is there. Not `create_dir_all` alone, which
+/// asks for the metadata of a folder that is there (`Path::is_dir`); the
+/// cache's 256 folders are there after the first few hundred entries.
+fn make_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(dir),
+        made => made,
+    }
+}
+
+fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".tmp-{}-{n}", std::process::id()))
+    create_tempfile_in(dir, &COUNTER)
+}
+
+fn create_tempfile_in(dir: &Path, counter: &AtomicU64) -> io::Result<(PathBuf, File)> {
+    // An interrupted writer can leave a file behind, and process IDs are
+    // reused. Keep it intact and try a new name rather than failing a miss.
+    for _ in 0..128 {
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".tmp-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique cache staging file after 128 attempts",
+    ))
 }
 
 #[cfg(test)]
@@ -155,6 +194,87 @@ mod tests {
     }
 
     #[test]
+    fn staging_retries_collisions_without_changing_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = AtomicU64::new(0);
+        for n in 0..2 {
+            std::fs::write(
+                dir.path().join(format!(".tmp-{}-{n}", std::process::id())),
+                b"stale",
+            )
+            .unwrap();
+        }
+
+        let (path, mut file) = create_tempfile_in(dir.path(), &counter).unwrap();
+        file.write_all(b"fresh").unwrap();
+        drop(file);
+        assert_eq!(
+            path.file_name().unwrap(),
+            format!(".tmp-{}-2", std::process::id()).as_str()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
+        for n in 0..2 {
+            assert_eq!(
+                std::fs::read(dir.path().join(format!(".tmp-{}-{n}", std::process::id()))).unwrap(),
+                b"stale"
+            );
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn staging_collision_retries_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = AtomicU64::new(0);
+        for n in 0..128 {
+            std::fs::write(
+                dir.path().join(format!(".tmp-{}-{n}", std::process::id())),
+                b"stale",
+            )
+            .unwrap();
+        }
+
+        let error = create_tempfile_in(dir.path(), &counter).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(counter.load(Ordering::Relaxed), 128);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 128);
+    }
+
+    #[test]
+    fn staging_does_not_retry_other_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = AtomicU64::new(0);
+        let missing = dir.path().join("missing");
+
+        let error = create_tempfile_in(&missing, &counter).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn folders_are_made_once_with_their_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a").join("b");
+        make_dir(&deep).unwrap();
+        assert!(deep.is_dir());
+        make_dir(&deep).unwrap();
+        std::fs::write(deep.join("kept"), b"kept").unwrap();
+        make_dir(&deep).unwrap();
+        assert_eq!(std::fs::read(deep.join("kept")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn only_files_count_as_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(published(&file));
+        assert!(!published(&dir.path().join("missing")));
+        assert!(!published(dir.path()));
+    }
+
+    #[test]
     fn version_bump_invalidates() {
         let v1 = Upper {
             version: 1,
@@ -165,6 +285,69 @@ mod tests {
             runs: AtomicUsize::new(0),
         };
         assert_ne!(CacheKey::new(&v1, b"x"), CacheKey::new(&v2, b"x"));
+    }
+
+    struct WithSettings {
+        version: u32,
+        settings: Vec<u8>,
+    }
+
+    impl Converter for WithSettings {
+        fn id(&self) -> &'static str {
+            "test.settings"
+        }
+        fn version(&self) -> u32 {
+            self.version
+        }
+        fn settings(&self) -> &[u8] {
+            &self.settings
+        }
+        fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+            Ok(input.to_vec())
+        }
+    }
+
+    // Same id/version as `WithSettings`, but does NOT override `settings`,
+    // exercising the trait default (empty slice).
+    struct DefaultSettings {
+        version: u32,
+    }
+
+    impl Converter for DefaultSettings {
+        fn id(&self) -> &'static str {
+            "test.settings"
+        }
+        fn version(&self) -> u32 {
+            self.version
+        }
+        fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+            Ok(input.to_vec())
+        }
+    }
+
+    #[test]
+    fn converter_settings_are_part_of_the_key() {
+        // Same id/version/input, different converter setup => different key
+        // (BM #554: a mesh conversion cached without the converter switch was
+        // served to a run with the switch on).
+        let off = WithSettings { version: 1, settings: vec![0] };
+        let on = WithSettings { version: 1, settings: vec![1] };
+        assert_ne!(CacheKey::new(&off, b"dxil"), CacheKey::new(&on, b"dxil"));
+
+        // Default (unoverridden) settings and an explicit empty slice both add
+        // no settings bytes, so the historical key is preserved.
+        let by_default = DefaultSettings { version: 1 };
+        let explicit_empty = WithSettings { version: 1, settings: Vec::new() };
+        assert_eq!(
+            CacheKey::new(&by_default, b"x"),
+            CacheKey::new(&explicit_empty, b"x")
+        );
+
+        // Settings are length-framed, so a settings/input concatenation
+        // cannot collide with a different split.
+        let a = WithSettings { version: 1, settings: b"ab".to_vec() };
+        let b = WithSettings { version: 1, settings: b"a".to_vec() };
+        assert_ne!(CacheKey::new(&a, b"b"), CacheKey::new(&b, b"b"));
     }
 
     #[test]
