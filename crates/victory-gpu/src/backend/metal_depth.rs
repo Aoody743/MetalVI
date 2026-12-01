@@ -364,6 +364,7 @@ impl StencilTwin {
                 options: WMTResourceOptions(0x20), // private, hazard tracked
             })?;
             Ok(MetalTexture {
+                bytes: 0,
                 texture,
                 pixel,
                 desc: d,

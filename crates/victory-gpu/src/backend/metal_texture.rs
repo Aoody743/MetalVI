@@ -73,6 +73,11 @@ pub(crate) struct MetalTexture {
     /// Mip levels and array slices of the texture.
     pub(crate) mips: u32,
     pub(crate) slices: u32,
+    /// Bytes this texture charges to the entity budget: the Metal
+    /// `allocatedSize` when reported, else the title/nominal layout size
+    /// (Deya012@1a1903ca `held_bytes`). Zero for a non-owning view
+    /// (`alias_texture`), which allocates nothing new.
+    pub(crate) bytes: u64,
     pub(crate) companion: std::sync::OnceLock<Option<super::metal_depth::DepthCompanion>>,
     /// The colour twins every shader view goes to, for a depth-stencil
     /// texture shaders write.
@@ -96,6 +101,34 @@ impl MetalTexture {
                 }
             }
         }).clone()
+    }
+}
+
+impl MetalBackend {
+    /// T1.5 slice A (Deya012@1a1903ca): charge a newly created texture to the
+    /// entity budget. Stage 1 is observe-only (`limit == 0`); a positive limit
+    /// only raises a soft WARN — there is no texture evictor yet, so nothing
+    /// is freed here.
+    pub(crate) fn note_texture_created(&self, bytes: u64) {
+        let mut budget = self.texture_budget.lock().unwrap_or_else(|e| e.into_inner());
+        budget.add(bytes);
+        if budget.over_limit() {
+            tracing::warn!(
+                live_mb = budget.live >> 20,
+                limit_mb = budget.limit >> 20,
+                over_events = budget.over_limit_events,
+                "Metal texture budget over soft limit (no eviction in this stage)"
+            );
+        } else {
+            tracing::debug!(live_mb = budget.live >> 20, limit_mb = budget.limit >> 20,
+                "Metal texture budget charged");
+        }
+    }
+
+    /// T1.5 slice A: release a destroyed texture's charge (saturating).
+    pub(crate) fn note_texture_freed(&self, bytes: u64) {
+        let mut budget = self.texture_budget.lock().unwrap_or_else(|e| e.into_inner());
+        budget.remove(bytes);
     }
 }
 
@@ -495,6 +528,15 @@ impl MetalBackend {
         // Shaders reach it through argument buffers (its gpuResourceID):
         // it must be resident, as title memory is (T4 §3.6).
         self.add_resident(&[texture.handle()]);
+        // T1.5 slice A (Deya012@1a1903ca): charge the texture entity budget
+        // from the real Metal allocation size when the shim reports it, else
+        // the title/nominal console layout size. The device-level census
+        // (slice C) is the authoritative process-wide Metal allocated figure.
+        let backend_bytes = texture.allocated_size().unwrap_or(0);
+        let title_bytes = texture_layout(&d)
+            .and_then(|l| l.planes.first().map(|p| p.layout.size as u64))
+            .unwrap_or(0);
+        let bytes = super::metal_texture_budget::held_bytes(backend_bytes, title_bytes);
         let tiled_size = texture_layout(&d)
             .and_then(|l| l.planes.first().map(|p| p.layout.size))
             .unwrap_or(0);
@@ -519,9 +561,11 @@ impl MetalBackend {
             desc: d,
             mips,
             slices,
+            bytes,
             companion: Default::default(),
             twin,
         };
+        self.note_texture_created(bytes);
         if d.flags & (RENDER_TARGET | DEPTH | UNORDERED) == 0 {
             let first = self.fill(&t, memory, t.mips);
             FILLED.lock().unwrap_or_else(|e| e.into_inner()).insert(memory as usize, r as usize);
@@ -580,7 +624,7 @@ impl MetalBackend {
                 "Metal: a texture placed over a shader-written one is a view of it"
             );
         }
-        Some(MetalTexture { texture: view, pixel, desc: *d, mips: s.mips, slices: s.slices, companion: Default::default(), twin: None })
+        Some(MetalTexture { texture: view, pixel, desc: *d, mips: s.mips, slices: s.slices, bytes: 0, companion: Default::default(), twin: None })
     }
 
     /// The title rewrote the memory of a title-filled texture (the D3D12

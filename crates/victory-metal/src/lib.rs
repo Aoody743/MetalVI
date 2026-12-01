@@ -27,6 +27,8 @@ pub mod sampler;
 pub mod stop;
 pub mod sys;
 pub mod texture;
+// T1.5 slice C: pure peak/steady memory census + log-line parsing.
+pub mod memory_census;
 // Windows (Wine) only: VirtualAlloc/VirtualFree around its no-copy buffers.
 #[cfg(all(test, windows))]
 mod residency_lock_tests;

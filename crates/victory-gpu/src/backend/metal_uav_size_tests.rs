@@ -113,7 +113,7 @@ fn texture(backend: &MetalBackend, (width, height): (u32, u32), mips: u32) -> Me
     desc.format = 41; // DXGI_FORMAT_R32_FLOAT
     desc.sample_count = 1;
     desc.flags = 4; // ALLOW_UNORDERED_ACCESS
-    MetalTexture { texture, pixel: P::WMTPixelFormatR32Float, desc, mips, slices: 1, companion: Default::default(), twin: None }
+    MetalTexture { bytes: 0, texture, pixel: P::WMTPixelFormatR32Float, desc, mips, slices: 1, companion: Default::default(), twin: None }
 }
 
 /// What thread 0 stored for a writable view of `level` of `tex`, and

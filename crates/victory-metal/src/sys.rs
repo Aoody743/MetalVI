@@ -3466,6 +3466,13 @@ pub unsafe fn MTLTexture_mipmapLevelCount(texture: obj_handle_t) -> u64 {
     // SAFETY: the export has the signature winemetal.h declares.
     unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(obj_handle_t) -> u64>(f)(texture) }
 }
+pub unsafe fn MTLTexture_allocatedSize(texture: obj_handle_t) -> u64 {
+    static F: OnceLock<usize> = OnceLock::new();
+    let f = *F.get_or_init(|| symbol(b"MTLTexture_allocatedSize\0") as usize);
+    assert!(f != 0, "victorymetal.dll has no MTLTexture_allocatedSize (or is not installed)");
+    // SAFETY: the export has the signature winemetal.h declares.
+    unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(obj_handle_t) -> u64>(f)(texture) }
+}
 pub unsafe fn MTLTexture_replaceRegion(texture: obj_handle_t, origin: WMTOrigin, size: WMTSize, level: u64, slice: u64, data: WMTMemoryPointer, bytes_per_row: u64, bytes_per_image: u64) {
     static F: OnceLock<usize> = OnceLock::new();
     let f = *F.get_or_init(|| symbol(b"MTLTexture_replaceRegion\0") as usize);
