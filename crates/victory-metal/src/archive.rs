@@ -16,7 +16,7 @@
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -223,6 +223,14 @@ impl PipelineArchive {
     /// Returns the bytes written.
     pub fn save(&self) -> Result<u64> {
         let _gate = self.gate.write().unwrap_or_else(|e| e.into_inner());
+        self.save_locked(None)
+    }
+
+    /// Save body with the write gate already held. `cancel` is used only by the
+    /// bounded exit flush: it is checked immediately before the blocking
+    /// serialize FFI and again after it returns, so a timed-out shutdown save
+    /// neither starts nor publishes a serialize. Periodic saves pass `None`.
+    fn save_locked(&self, cancel: Option<&AtomicBool>) -> Result<u64> {
         let added = self.unsaved.swap(0, Ordering::AcqRel);
         *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
@@ -230,12 +238,26 @@ impl PipelineArchive {
         let url = c_path(&tmp)?;
         let _pool = Pool::new();
         let mut err = 0;
+        // B3: the exit budget expired before we entered the FFI; do not
+        // serialize, restore the pending count and drop the temp file.
+        if cancel_requested(cancel) {
+            self.unsaved.fetch_add(added, Ordering::AcqRel);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error("shutdown save cancelled before serialize".into()));
+        }
         // SAFETY: a live archive; url is NUL terminated.
         unsafe { sys::MTLBinaryArchive_serialize(self.handle(), url.as_ptr(), &mut err) };
         if err != 0 {
             self.unsaved.fetch_add(added, Ordering::AcqRel);
             let _ = std::fs::remove_file(&tmp);
             return Err(error_text(err, "MTLBinaryArchive serialize"));
+        }
+        // B3: the host timed out while the FFI was in flight; do not publish
+        // the result. The blocking FFI call itself cannot be interrupted.
+        if cancel_requested(cancel) {
+            self.unsaved.fetch_add(added, Ordering::AcqRel);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error("shutdown save cancelled after serialize".into()));
         }
         let bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
         // B2: retry a locked-target rename with backoff, then delete the target
@@ -295,16 +317,25 @@ impl PipelineArchive {
     ///
     /// Semantic port of starsix55/rustory-vi@bdb05dea
     /// `ArchiveSlot::save_for_shutdown` (16 MiB cap + `writing.try_lock`).
-    pub fn flush_for_shutdown(&self, max_bytes: u64) -> std::result::Result<u64, ShutdownSkip> {
+    pub fn flush_for_shutdown(
+        &self,
+        max_bytes: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> std::result::Result<u64, ShutdownSkip> {
         let unsaved = self.unsaved.load(Ordering::Relaxed);
         let disk_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        // Probe the write lock without holding the guard across `save`, which
-        // re-acquires it. A held lock means a periodic save is in progress.
-        let lock_held = self.gate.try_write().is_err();
-        if let Some(skip) = shutdown_skip_reason(unsaved, disk_bytes, max_bytes, lock_held) {
+        // B3: acquire the write lock once and hold it across the gate decision
+        // and the save, eliminating the probe-then-relock TOCTOU. A held lock
+        // means a periodic save is in progress -> Busy immediately.
+        let _gate = match self.gate.try_write() {
+            Ok(guard) => guard,
+            Err(_) => return Err(ShutdownSkip::Busy),
+        };
+        // We own the lock, so the pure decision sees lock_held=false.
+        if let Some(skip) = shutdown_skip_reason(unsaved, disk_bytes, max_bytes, false) {
             return Err(skip);
         }
-        self.save().map_err(|e| {
+        self.save_locked(cancel).map_err(|e| {
             eprintln!("Metal pipeline archive shutdown save failed: {e}");
             ShutdownSkip::SaveFailed
         })
@@ -481,6 +512,13 @@ fn atomic_replace_policy(
             final_rename,
         }),
     }
+}
+
+/// B3: read the shutdown cancellation flag. `None` (a periodic save) never
+/// cancels. The host sets the flag after its exit-wait budget expires; the save
+/// checks it immediately before and after the blocking serialize FFI.
+fn cancel_requested(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
 }
 
 static GLOBAL: RwLock<Option<Arc<PipelineArchive>>> = RwLock::new(None);
@@ -779,5 +817,15 @@ kernel void square(device uint* b [[buffer(0)]], uint i [[thread_position_in_gri
         assert_eq!(f.last_rename.raw_os_error(), Some(5));
         assert_eq!(f.delete.as_ref().and_then(|e| e.raw_os_error()), Some(13));
         assert_eq!(f.final_rename.raw_os_error(), Some(5));
+    }
+
+    #[test]
+    fn shutdown_cancel_predicate_none_and_flag() {
+        // Periodic saves pass None and are never cancelled.
+        assert!(!cancel_requested(None));
+        let flag = AtomicBool::new(false);
+        assert!(!cancel_requested(Some(&flag)));
+        flag.store(true, Ordering::Release);
+        assert!(cancel_requested(Some(&flag)));
     }
 }

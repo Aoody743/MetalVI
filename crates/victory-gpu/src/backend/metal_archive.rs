@@ -374,10 +374,13 @@ pub(crate) fn tick() {
 
 /// Normal-process-exit save, bounded and idempotent. The first call spawns a
 /// worker (the caller waits at most 6 s); the worker runs the archive's
-/// starsix `flush_for_shutdown` gate (non-blocking try-lock + 16 MiB size cap),
-/// so a busy periodic save or an oversized archive is skipped instead of
-/// blocking shutdown. Later calls return immediately. A timeout only warns
-/// and never blocks shutdown indefinitely.
+/// starsix `flush_for_shutdown` gate (single non-blocking write-lock + 16 MiB
+/// size cap), so a busy periodic save or an oversized archive is skipped
+/// instead of blocking shutdown. Later calls return immediately. On timeout the
+/// host sets a cancellation flag: the worker checks it before entering the
+/// serialize FFI and after it returns, so it neither starts nor publishes a
+/// late serialize (the in-flight FFI call itself cannot be interrupted), and an
+/// `info!` records that this run's last save may be missing.
 ///
 /// The host-side bounded-thread shape follows Deya012@1a1903ca
 /// `save_pipeline_archives`; the gate semantics follow starsix55/rustory-vi
@@ -389,6 +392,10 @@ pub(crate) fn flush_for_shutdown() {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel::<Result<u64, ShutdownSkip>>();
+    // B3: shared cancellation flag. The host sets it when the 6 s wait budget
+    // expires; the worker checks it before/after the blocking serialize FFI.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
     let spawned = std::thread::Builder::new()
         .name("metal-archive-exit-flush".into())
         .spawn(move || {
@@ -396,12 +403,19 @@ pub(crate) fn flush_for_shutdown() {
             // Give a periodic save that just started a short window to finish;
             // the archive's own try-lock gate is authoritative and non-blocking.
             let mut waited = 0u64;
-            while SAVING.load(Ordering::Acquire) && waited < 3000 {
+            while SAVING.load(Ordering::Acquire)
+                && waited < 3000
+                && !cancel_worker.load(Ordering::Acquire)
+            {
                 std::thread::sleep(Duration::from_millis(50));
                 waited += 50;
             }
+            if cancel_worker.load(Ordering::Acquire) {
+                // Host gave up before the save started; do not enter the FFI.
+                return;
+            }
             let result = archive::installed()
-                .map(|a| a.flush_for_shutdown(MAX_SHUTDOWN_SAVE_BYTES))
+                .map(|a| a.flush_for_shutdown(MAX_SHUTDOWN_SAVE_BYTES, Some(cancel_worker.as_ref())))
                 .unwrap_or_else(|| Err(ShutdownSkip::Clean));
             let _ = tx.send(result);
         });
@@ -415,17 +429,22 @@ pub(crate) fn flush_for_shutdown() {
             tracing::debug!("Metal pipeline archive exit flush skipped: clean")
         }
         Ok(Err(ShutdownSkip::Busy)) => {
-            tracing::debug!("Metal pipeline archive exit flush skipped: periodic save busy")
+            tracing::info!("Metal pipeline archive exit flush skipped: periodic save busy")
         }
-        Ok(Err(ShutdownSkip::Oversized)) => tracing::debug!(
+        Ok(Err(ShutdownSkip::Oversized)) => tracing::info!(
             cap_bytes = MAX_SHUTDOWN_SAVE_BYTES,
             "Metal pipeline archive exit flush skipped: over the shutdown size cap"
         ),
         Ok(Err(ShutdownSkip::SaveFailed)) => {
-            tracing::warn!("Metal pipeline archive exit flush failed during save")
+            tracing::info!("Metal pipeline archive exit flush failed during save")
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            tracing::warn!("Metal pipeline archive exit flush timed out after 6 s")
+            // B3: tell the detached worker to stop before/after the FFI; the
+            // in-flight serialize cannot be killed, but no publish follows.
+            cancel.store(true, Ordering::Release);
+            tracing::info!(
+                "Metal pipeline archive exit flush worker did not finish within 6 s; the last save of this run may be missing"
+            );
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
     }
