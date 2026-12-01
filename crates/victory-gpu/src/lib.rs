@@ -25,6 +25,7 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod dsvlog;
 pub mod descriptor;
+mod descriptor_core;
 pub mod device;
 #[cfg(any(windows, test))]
 mod dispatch_dims;

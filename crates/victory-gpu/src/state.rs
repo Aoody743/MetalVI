@@ -3,6 +3,17 @@
 //! in [`crate::draw`]; this module holds only the by-value records the title
 //! sets and the decoder can replay without a host GPU.
 
+/// Set root slot `slot` to `root`, growing the root vector with `None`.
+/// Pure write over the roots vector: no host list, Metal or Windows type.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn set_root(roots: &mut Vec<Root>, slot: u32, root: Root) {
+    let slot = slot as usize;
+    if roots.len() <= slot {
+        roots.resize(slot + 1, Root::None);
+    }
+    roots[slot] = root;
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum Root {
@@ -81,6 +92,17 @@ pub(crate) struct PortableState {
     pub(crate) blend: Option<[f32; 4]>,
     pub(crate) stencil: Option<u32>,
     pub(crate) depth_bounds: Option<[f32; 2]>,
+    /// Tables made afresh in this list: (table, slot count, contents) → first
+    /// dynamic slot.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
+    /// The dynamic slots the list holds: title heap, first, count; given back
+    /// when the list has run, is reset or released.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) dynamic: Vec<(usize, u32, u32)>,
+    /// The list ran and its dynamic slots were given back.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) tables_gone: bool,
 }
 
 /// The key of a draw's binding for the alone-textures pass: its pipeline,
