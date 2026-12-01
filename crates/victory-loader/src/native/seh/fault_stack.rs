@@ -30,7 +30,19 @@ const SCAN_MAX: usize = 32;
 /// Whether `BAREMETAL_FAULT_STACK` is set.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| victory_core::switches::FAULT_STACK.on())
+    // T2.1 adaptation: victory-core has no `switches` registry; read the same
+    // BAREMETAL_FAULT_STACK env directly. Upstream default is off; a non-zero
+    // value enables (the upstream Bool switch uses SetNotZero).
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_FAULT_STACK")
+            .map(|v| {
+                !matches!(
+                    v.trim(),
+                    "" | "0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO"
+                )
+            })
+            .unwrap_or(false)
+    })
 }
 
 static DESCRIBER: OnceLock<fn(usize) -> String> = OnceLock::new();
@@ -84,7 +96,7 @@ fn call_rm_len(rest: &[u8]) -> Option<usize> {
 /// page) would fault in host code before the title's handlers could make the page readable. The
 /// window is shorter than a page, so its first and last qwords cover every page it touches.
 fn code_readable(pc: usize) -> bool {
-    let read = |at: usize| super::super::read_checked(at & !7).is_some();
+    let read = |at: usize| super::super::dump::read_checked(at & !7).is_some();
     read(pc) && read(pc.saturating_add(EPILOGUE_SCAN))
 }
 
@@ -153,7 +165,7 @@ pub fn line(c: &Context, r: &ExceptionRecord, bounds: Bounds) -> String {
         .collect();
     let rsp = c.gpr[RSP] as usize;
     let top = bounds.map_or(usize::MAX, |(_, high)| high);
-    let stack: Vec<String> = scan_stack(rsp, top, &|at| super::super::read_checked(at), &|pc| {
+    let stack: Vec<String> = scan_stack(rsp, top, &|at| super::super::dump::read_checked(at), &|pc| {
         unwind::image_base_of(pc).is_some()
     })
     .into_iter()
