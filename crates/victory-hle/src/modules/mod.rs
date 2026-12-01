@@ -16,6 +16,9 @@ pub mod display;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
+// T2.1: mac-only private block cache; wired into dstorage's mac branch during B-2 merge.
+#[cfg(target_os = "macos")]
+mod read_cache;
 #[cfg(windows)]
 pub mod files;
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
