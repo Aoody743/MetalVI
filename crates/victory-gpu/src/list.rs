@@ -1803,7 +1803,7 @@ extern "system" fn ignored_state(_: This) {}
 #[cfg(windows)]
 mod state {
     use super::{This, with_state};
-    use crate::draw::{IndexView, VertexView};
+    use crate::draw::{IndexView, Rect, VertexView, Viewport};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
@@ -1826,10 +1826,18 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        let ports: Vec<Viewport> = items(viewports, count)
+            .iter()
+            .map(crate::draw::viewport_from_windows)
+            .collect();
+        with_state(this, |list, s| s.set_viewports(list, &ports));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        let owned: Vec<Rect> = items(rects, count)
+            .iter()
+            .map(crate::draw::rect_from_windows)
+            .collect();
+        with_state(this, |list, s| s.set_scissors(list, &owned));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         with_state(this, |list, s| {

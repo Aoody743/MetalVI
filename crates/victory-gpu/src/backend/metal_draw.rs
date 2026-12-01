@@ -33,6 +33,7 @@ use super::metal_phase::{self, Phase};
 use super::metal_render_map as map;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+use crate::state::{Rect, Viewport};
 
 /// Whether draws are recorded on Metal too: `VICTORY_METAL_DRAW=1`, or
 /// unset where Metal is the default path ([`super::metal_defaults`]); never
@@ -717,20 +718,20 @@ pub(crate) fn level_slice(words: &[u32; 6], depth: bool) -> Option<(u32, u32)> {
 }
 
 /// A D3D12 viewport as Metal's.
-pub(crate) fn viewport(v: &windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT) -> sys::WMTViewport {
+pub(crate) fn viewport(v: &Viewport) -> sys::WMTViewport {
     sys::WMTViewport {
-        originX: f64::from(v.TopLeftX),
-        originY: f64::from(v.TopLeftY),
-        width: f64::from(v.Width),
-        height: f64::from(v.Height),
-        znear: f64::from(v.MinDepth),
-        zfar: f64::from(v.MaxDepth),
+        originX: f64::from(v.x),
+        originY: f64::from(v.y),
+        width: f64::from(v.width),
+        height: f64::from(v.height),
+        znear: f64::from(v.min_depth),
+        zfar: f64::from(v.max_depth),
     }
 }
 
-/// A D3D12 scissor clamped into a `width`×`height` target (Metal requires
-/// it inside); `None` if nothing is left.
-pub(crate) fn scissor(r: &windows::Win32::Foundation::RECT, width: u32, height: u32) -> Option<sys::WMTScissorRect> {
+/// A scissor clamped into a `width`×`height` target (Metal requires it
+/// inside); `None` if nothing is left.
+pub(crate) fn scissor(r: &Rect, width: u32, height: u32) -> Option<sys::WMTScissorRect> {
     let l = r.left.clamp(0, width as i32) as u64;
     let t = r.top.clamp(0, height as i32) as u64;
     let rr = r.right.clamp(0, width as i32) as u64;
@@ -907,11 +908,11 @@ mod tests {
 
     #[test]
     fn scissors_are_clamped_into_the_target() {
-        use windows::Win32::Foundation::RECT;
-        let s = scissor(&RECT { left: -10, top: 5, right: 5000, bottom: 300 }, 1920, 1080).unwrap();
+        use crate::state::Rect;
+        let s = scissor(&Rect { left: -10, top: 5, right: 5000, bottom: 300 }, 1920, 1080).unwrap();
         assert_eq!((s.x, s.y, s.width, s.height), (0, 5, 1920, 295));
-        assert!(scissor(&RECT { left: 2000, top: 0, right: 2100, bottom: 10 }, 1920, 1080).is_none());
-        assert!(scissor(&RECT { left: 10, top: 10, right: 10, bottom: 20 }, 1920, 1080).is_none());
+        assert!(scissor(&Rect { left: 2000, top: 0, right: 2100, bottom: 10 }, 1920, 1080).is_none());
+        assert!(scissor(&Rect { left: 10, top: 10, right: 10, bottom: 20 }, 1920, 1080).is_none());
     }
 
     #[test]

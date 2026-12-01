@@ -7,6 +7,7 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use crate::descriptor_core::{HeapDesc, Placement, SAMPLERS, SHADER_VISIBLE, VIEWS_KIND, increment};
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
@@ -24,26 +25,6 @@ const HEAP_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[1],
     PAGEABLE_IIDS[2],
 ];
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct HeapDesc {
-    kind: u32,
-    count: u32,
-    flags: u32,
-    nodes: u32,
-}
-
-/// Newer titles (the title) pass the description followed by
-/// memory of their own for the descriptors: an address and its size in
-/// bytes, or a null address to have the heap allocate (inferred from the
-/// title's call sites; older titles pass the plain description).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct Placement {
-    address: u64,
-    size: u64,
-}
 
 #[repr(C)]
 pub(crate) struct Heap {
@@ -123,10 +104,6 @@ impl Heap {
     }
 }
 
-const VIEWS_KIND: u32 = 0;
-const SAMPLERS: u32 = 1;
-const SHADER_VISIBLE: u32 = 1;
-
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap.
 #[cfg(windows)]
@@ -188,12 +165,6 @@ impl Drop for Heap {
         let mut heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
     }
-}
-
-/// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth).
-fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
 }
 
 /// Device method.

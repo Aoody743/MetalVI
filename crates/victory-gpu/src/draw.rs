@@ -24,33 +24,11 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
-/// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
-pub(crate) enum Root {
-    #[default]
-    None,
-    /// A descriptor table's first descriptor (an address in a heap).
-    Table(u64),
-    Constants(Vec<u32>),
-    /// A root view's GPU address.
-    View(u64),
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct VertexView {
-    pub(crate) address: u64,
-    pub(crate) size: u32,
-    pub(crate) stride: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct IndexView {
-    pub(crate) address: u64,
-    pub(crate) size: u32,
-    pub(crate) format: u32,
-}
+// Portable by-value records live in [`crate::state`]; re-exported here so the
+// existing `crate::draw::{Root, VertexView, IndexView}` paths keep working.
+pub(crate) use crate::state::{
+    alone_binding_key, IndexView, PortableState, Rect, Root, VertexView, Viewport,
+};
 
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
@@ -204,21 +182,6 @@ pub(crate) static DRAW_ORDERINGS: [std::sync::atomic::AtomicU64; 2] = [const { s
 #[cfg(windows)]
 pub(crate) static ALONE_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// The key of a draw's binding for [`State::metal_alone_textures`]: its
-/// pipeline, kind and every descriptor table root (slot and handle); the
-/// tables' handles are absolute, so the heaps need no part of their own.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn alone_binding_key(pipeline: usize, compute: bool, roots: &[Root]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
-    (pipeline, compute).hash(&mut h);
-    for (slot, root) in roots.iter().enumerate() {
-        if let Root::Table(table) = root {
-            (slot, *table).hash(&mut h);
-        }
-    }
-    h.finish()
-}
 
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
@@ -260,33 +223,15 @@ pub(crate) struct State {
     bound_depth: Option<usize>,
     #[cfg(feature = "diagnostics")]
     bound_depth_size: Option<(u64, u32)>,
-    pipeline: usize,
-    /// View heap, sampler heap.
-    heaps: [usize; 2],
-    graphics: Vec<Root>,
-    compute: Vec<Root>,
-    vertex: [VertexView; 32],
-    index: IndexView,
+    /// Host/Metal-independent values (pipeline, heaps, roots, vertex, index,
+    /// topology, target handles, viewports, scissors, blend, stencil, depth
+    /// bounds), forwarded to [`PortableState`] through `Deref`.
+    pure: PortableState,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
-    /// The title's primitive topology (the host's may differ).
-    topology: u32,
-    /// What the title set that goes straight onto the host list, kept for
-    /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
-    /// viewports, the scissors, the blend factor and the stencil reference.
-    topology_set: bool,
-    target_handles: Vec<u64>,
-    depth_handle: u64,
-    targets_set: bool,
-    viewports: Vec<D3D12_VIEWPORT>,
-    scissors: Vec<RECT>,
-    blend: Option<[f32; 4]>,
-    stencil: Option<u32>,
-    depth_bounds: Option<[f32; 2]>,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -295,12 +240,6 @@ pub(crate) struct State {
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
-    /// Tables made afresh in this list: (table, slot count, contents) → first
-    /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
-    /// The dynamic slots the list holds: title heap, first, count; given
-    /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -321,6 +260,19 @@ impl Drop for State {
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+    }
+}
+
+impl std::ops::Deref for State {
+    type Target = PortableState;
+    fn deref(&self) -> &PortableState {
+        &self.pure
+    }
+}
+
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut PortableState {
+        &mut self.pure
     }
 }
 
@@ -752,14 +704,6 @@ macro_rules! once {
     }};
 }
 
-fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
-    let slot = slot as usize;
-    if roots.len() <= slot {
-        roots.resize(slot + 1, Root::None);
-    }
-    roots[slot] = root;
-}
-
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
@@ -813,23 +757,24 @@ impl State {
         // opt-in validation/report layer. The hybrid root signature still
         // binds the original slot until descriptor-heap lookup batching is
         // ported (see .dev/status/T1.6.md 未落地清单).
+        let heap = self.heaps[0] as u64;
         let _grouped = crate::slot_group::group_or_identity(
             &mut self.slot_groups,
-            self.heaps[0] as u64,
+            heap,
             slot,
         );
-        set(self.roots(compute), slot, Root::Table(handle));
+        crate::state::set_root(self.roots(compute), slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
-        set(self.roots(compute), slot, Root::View(address));
+        crate::state::set_root(self.roots(compute), slot, Root::View(address));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+            crate::state::set_root(roots, slot, Root::Constants(Vec::new()));
         }
         if let Root::Constants(c) = &mut roots[s] {
             let end = offset as usize + values.len();
@@ -987,20 +932,20 @@ impl State {
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
-    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[Viewport]) {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
-    pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+    pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[Rect]) {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if scissor_test() {
             // The experiment: every rectangle the title sets is widened to
             // the largest target there is, so nothing is cut by one. What
             // the listing shows (`op_text`) stays the title's own.
-            let full = RECT {
+            let full = Rect {
                 left: 0,
                 top: 0,
                 right: 16384,
@@ -3457,7 +3402,7 @@ impl State {
                 let _ = write!(
                     text,
                     " viewport [{} {} {} {} depth {}..{}]",
-                    v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth
+                    v.x, v.y, v.width, v.height, v.min_depth, v.max_depth
                 );
             }
         }
@@ -3497,7 +3442,7 @@ impl State {
             return;
         }
         if on {
-            let one = RECT { left: 0, top: 0, right: 1, bottom: 1 };
+            let one = Rect { left: 0, top: 0, right: 1, bottom: 1 };
             crate::draw::scissors(list, &vec![one; self.scissors.len().max(1)]);
         } else if !self.scissors.is_empty() {
             crate::draw::scissors(list, &self.scissors);
@@ -4611,14 +4556,57 @@ pub(crate) const QUADS: u32 = 19;
 pub(crate) const QUAD_STRIP: u32 = 20;
 
 /// Fixed-function state, straight onto the host list.
-pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+/// Convert a title-passed D3D12 viewport to the portable copy the state
+/// keeps; the boundary between the title's Windows type and [`Viewport`].
+pub(crate) fn viewport_from_windows(v: &D3D12_VIEWPORT) -> Viewport {
+    Viewport {
+        x: v.TopLeftX,
+        y: v.TopLeftY,
+        width: v.Width,
+        height: v.Height,
+        min_depth: v.MinDepth,
+        max_depth: v.MaxDepth,
+    }
 }
 
-pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+/// Convert a title-passed D3D12 rectangle to the portable [`Rect`] copy.
+pub(crate) fn rect_from_windows(r: &RECT) -> Rect {
+    Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+pub(crate) fn viewports(list: &HostList, viewports: &[Viewport]) {
+    let host: Vec<D3D12_VIEWPORT> = viewports
+        .iter()
+        .map(|v| D3D12_VIEWPORT {
+            TopLeftX: v.x,
+            TopLeftY: v.y,
+            Width: v.width,
+            Height: v.height,
+            MinDepth: v.min_depth,
+            MaxDepth: v.max_depth,
+        })
+        .collect();
     // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    unsafe { list.list.RSSetViewports(&host) };
+}
+
+pub(crate) fn scissors(list: &HostList, rects: &[Rect]) {
+    let host: Vec<RECT> = rects
+        .iter()
+        .map(|r| RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
+        .collect();
+    // SAFETY: an open list.
+    unsafe { list.list.RSSetScissorRects(&host) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
@@ -4697,8 +4685,8 @@ pub(crate) struct DrawTestState {
     pub(crate) index: IndexView,
     pub(crate) targets: Vec<u64>,
     pub(crate) depth: u64,
-    pub(crate) viewports: Vec<D3D12_VIEWPORT>,
-    pub(crate) scissors: Vec<RECT>,
+    pub(crate) viewports: Vec<Viewport>,
+    pub(crate) scissors: Vec<Rect>,
     pub(crate) blend: Option<[f32; 4]>,
     pub(crate) stencil: Option<u32>,
 }

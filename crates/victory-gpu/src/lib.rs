@@ -25,6 +25,7 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod dsvlog;
 pub mod descriptor;
+mod descriptor_core;
 pub mod device;
 #[cfg(any(windows, test))]
 mod dispatch_dims;
@@ -67,6 +68,7 @@ pub mod signature;
 // its unit tests run on every target. The scheduler hook is windows-only
 // (draw.rs), but the layer itself is target-independent.
 mod slot_group;
+mod state;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]

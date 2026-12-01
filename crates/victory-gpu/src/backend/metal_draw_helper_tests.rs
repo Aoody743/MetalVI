@@ -3,7 +3,7 @@ use crate::resource::ResourceDesc;
 use victory_metal::Device;
 use victory_metal::sys::WMTPixelFormat as Pixel;
 use victory_metal::texture::TextureDescriptor;
-use windows::Win32::Foundation::RECT;
+use crate::state::Rect;
 
 #[test]
 fn expands_console_topologies_from_index_values() {
@@ -86,7 +86,7 @@ fn decodes_all_rtv_and_dsv_dimensions() {
 
 #[test]
 fn scissors_clip_each_edge_and_reject_empty_intersections() {
-    let rect = |left, top, right, bottom| RECT {
+    let rect = |left, top, right, bottom| Rect {
         left,
         top,
         right,
@@ -104,14 +104,14 @@ fn scissors_clip_each_edge_and_reject_empty_intersections() {
 
 #[test]
 fn scissor_reversed_edges_are_empty() {
-    let r = RECT {
+    let r = Rect {
         left: 6,
         top: 1,
         right: 4,
         bottom: 4,
     };
     assert!(scissor(&r, 12, 10).is_none());
-    let r = RECT {
+    let r = Rect {
         left: 1,
         top: 6,
         right: 4,
