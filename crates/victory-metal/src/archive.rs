@@ -23,6 +23,13 @@ use std::time::{Duration, Instant};
 use crate::sys::{self, obj_handle_t};
 use crate::{Device, Error, Object, Pool, Result, error_text};
 
+/// B2: rename attempts before the delete-then-rename fallback, and the base
+/// linear backoff between attempts. On Wine a target held by Metal/mmap can
+/// make `rename` fail with ERROR_ACCESS_DENIED(5) / SHARING_VIOLATION(32); a
+/// short retry plus a delete fallback usually clears it.
+const REPLACE_ATTEMPTS: u32 = 5;
+const REPLACE_BACKOFF: Duration = Duration::from_millis(20);
+
 /// What a pipeline creation call is given for the archive: copied into the
 /// `binary_archives_for_lookup` / `binary_archive_for_serialization` /
 /// `fail_on_binary_archive_miss` fields of its info struct.
@@ -231,10 +238,35 @@ impl PipelineArchive {
             return Err(error_text(err, "MTLBinaryArchive serialize"));
         }
         let bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+        // B2: retry a locked-target rename with backoff, then delete the target
+        // and rename once more. A final failure is logged with errno/kind and
+        // returned (never swallowed); the tmp file is removed on every path.
+        let replace = atomic_replace_policy(
+            || std::fs::rename(&tmp, &self.path),
+            || std::fs::remove_file(&self.path),
+            |d| std::thread::sleep(d),
+            REPLACE_ATTEMPTS,
+            REPLACE_BACKOFF,
+        );
+        if let Err(f) = replace {
             self.unsaved.fetch_add(added, Ordering::AcqRel);
             let _ = std::fs::remove_file(&tmp);
-            return Err(Error(format!("rename {} -> {}: {e}", tmp.display(), self.path.display())));
+            eprintln!(
+                "WARN Metal pipeline archive replace failed path={} tmp={} rename_kind={:?} rename_os={:?} final_kind={:?} final_os={:?} delete_kind={:?} delete_os={:?}: {f}",
+                self.path.display(),
+                tmp.display(),
+                f.last_rename.kind(),
+                f.last_rename.raw_os_error(),
+                f.final_rename.kind(),
+                f.final_rename.raw_os_error(),
+                f.delete.as_ref().map(|e| e.kind()),
+                f.delete.as_ref().and_then(|e| e.raw_os_error()),
+            );
+            return Err(Error(format!(
+                "rename {} -> {} failed after retry/delete: {f}",
+                tmp.display(),
+                self.path.display()
+            )));
         }
         self.saves.fetch_add(1, Ordering::Relaxed);
         Ok(bytes)
@@ -390,6 +422,65 @@ pub fn shutdown_skip_reason(
         return Some(ShutdownSkip::Oversized);
     }
     None
+}
+
+/// Error from the atomic-replace retry policy, carrying the last retry rename
+/// error, an optional target-delete error, and the final fallback rename error.
+#[derive(Debug)]
+struct ReplaceFailure {
+    last_rename: std::io::Error,
+    delete: Option<std::io::Error>,
+    final_rename: std::io::Error,
+}
+
+impl std::fmt::Display for ReplaceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "rename failed: {}", self.last_rename)?;
+        if let Some(d) = &self.delete {
+            write!(f, "; delete target failed: {d}")?;
+        }
+        write!(f, "; fallback rename failed: {}", self.final_rename)
+    }
+}
+
+/// Pure retry/degrade policy for replacing a target with a temp file (B2).
+/// `rename` performs one `tmp -> target` rename; `remove_target` deletes a
+/// target held by Metal/mmap before the fallback rename; `sleep` is the
+/// backoff. The operations are injected so the policy is CPU-testable without
+/// touching the filesystem. It retries `attempts` times with linear backoff,
+/// then deletes the target and tries the rename once more; `Ok(())` means the
+/// target was replaced.
+fn atomic_replace_policy(
+    mut rename: impl FnMut() -> std::io::Result<()>,
+    mut remove_target: impl FnMut() -> std::io::Result<()>,
+    mut sleep: impl FnMut(Duration),
+    attempts: u32,
+    backoff: Duration,
+) -> std::result::Result<(), ReplaceFailure> {
+    let mut last_rename = None;
+    for attempt in 0..attempts {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_rename = Some(e);
+                if attempt + 1 < attempts {
+                    sleep(backoff.saturating_mul(attempt + 1));
+                }
+            }
+        }
+    }
+    let delete = match remove_target() {
+        Ok(()) => None,
+        Err(e) => Some(e),
+    };
+    match rename() {
+        Ok(()) => Ok(()),
+        Err(final_rename) => Err(ReplaceFailure {
+            last_rename: last_rename.expect("at least one rename attempt"),
+            delete,
+            final_rename,
+        }),
+    }
 }
 
 static GLOBAL: RwLock<Option<Arc<PipelineArchive>>> = RwLock::new(None);
@@ -572,5 +663,121 @@ kernel void square(device uint* b [[buffer(0)]], uint i [[thread_position_in_gri
         assert_eq!(shutdown_skip_reason(3, MAX, MAX, false), None);
         // Small file, free lock, pending -> proceed.
         assert_eq!(shutdown_skip_reason(3, 1024, MAX, false), None);
+    }
+
+    #[test]
+    fn replace_policy_succeeds_on_first_rename_without_delete() {
+        let mut renames = 0;
+        let mut deletes = 0;
+        let mut sleeps = Vec::new();
+        let r = atomic_replace_policy(
+            || {
+                renames += 1;
+                Ok(())
+            },
+            || {
+                deletes += 1;
+                Ok(())
+            },
+            |d| sleeps.push(d),
+            5,
+            Duration::from_millis(20),
+        );
+        assert!(r.is_ok());
+        assert_eq!(renames, 1);
+        assert_eq!(deletes, 0, "delete fallback only runs after retries exhaust");
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn replace_policy_retries_with_linear_backoff_then_succeeds() {
+        let mut renames = 0;
+        let mut deletes = 0;
+        let mut sleeps = Vec::new();
+        let r = atomic_replace_policy(
+            || {
+                renames += 1;
+                // First two attempts hit SHARING_VIOLATION(32), third succeeds.
+                if renames < 3 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                deletes += 1;
+                Ok(())
+            },
+            |d| sleeps.push(d),
+            5,
+            Duration::from_millis(20),
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(renames, 3);
+        assert_eq!(deletes, 0);
+        assert_eq!(sleeps, vec![Duration::from_millis(20), Duration::from_millis(40)]);
+    }
+
+    #[test]
+    fn replace_policy_deletes_target_then_renames_after_retries_exhausted() {
+        let mut renames = 0;
+        let mut deletes = 0;
+        let r = atomic_replace_policy(
+            || {
+                renames += 1;
+                // The first three attempts fail (target locked); after the
+                // delete fallback the fourth rename succeeds.
+                if renames <= 3 {
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                deletes += 1;
+                Ok(())
+            },
+            |_| {},
+            3,
+            Duration::from_millis(1),
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(renames, 4, "3 retries + 1 post-delete rename");
+        assert_eq!(deletes, 1);
+    }
+
+    #[test]
+    fn replace_policy_reports_failure_when_post_delete_rename_also_fails() {
+        let mut renames = 0;
+        let r = atomic_replace_policy(
+            || {
+                renames += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+            || Ok(()),
+            |_| {},
+            2,
+            Duration::from_millis(1),
+        );
+        let f = r.expect_err("final rename fails");
+        assert_eq!(renames, 3, "2 retries + 1 final rename");
+        assert_eq!(f.last_rename.raw_os_error(), Some(32));
+        assert_eq!(f.final_rename.raw_os_error(), Some(32));
+        assert!(f.delete.is_none(), "delete succeeded");
+    }
+
+    #[test]
+    fn replace_policy_records_delete_failure_and_last_rename() {
+        let r = atomic_replace_policy(
+            || Err(std::io::Error::from_raw_os_error(5)),
+            || Err(std::io::Error::from_raw_os_error(13)),
+            |_| {},
+            1,
+            Duration::from_millis(1),
+        );
+        let f = r.expect_err("rename fails");
+        assert_eq!(f.last_rename.raw_os_error(), Some(5));
+        assert_eq!(f.delete.as_ref().and_then(|e| e.raw_os_error()), Some(13));
+        assert_eq!(f.final_rename.raw_os_error(), Some(5));
     }
 }
