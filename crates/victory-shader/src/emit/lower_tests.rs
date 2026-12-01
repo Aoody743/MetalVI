@@ -481,6 +481,41 @@ fn scalar_bit_tests_lower() {
 }
 
 #[test]
+fn packed_halves_bitmasks_and_constant_selects_lower() {
+    // SOP2: op at bits 29:23, sdst at 22:16, ssrc1 at 15:8, ssrc0 at 7:0.
+    let sop2 = |op: u32, dst: u32, s0: u32, s1: u32| {
+        0x8000_0000 | op << 23 | dst << 16 | s1 << 8 | s0
+    };
+    // The result is moved into a VGPR and stored, so the op is not dropped.
+    let store = [0x7E02_0202u32, 0xD834_0000, 0x0000_0100, S_ENDPGM];
+    let programs: [&[u32]; 4] = [
+        // s_bfm_b64 s[2:3], 32, 32
+        &[sop2(0x25, 2, 160, 160)],
+        // s_bitreplicate_b64_b32 s[2:3], 1
+        &[0xBE82_3B81],
+        // s_pack_ll_b32_b16 s4, 1, 2 then v_mov from s4
+        &[sop2(0x32, 4, 129, 130)],
+        // v_cndmask_b32 v1, 0, 1, -1
+        &[0xD501_0001, 0x0305_0280],
+    ];
+    for (i, head) in programs.into_iter().enumerate() {
+        let mut words = head.to_vec();
+        if i == 2 {
+            words.push(0x7E02_0204); // v_mov_b32 v1, s4
+            words.extend_from_slice(&store[1..]);
+        } else if i == 3 {
+            words.extend_from_slice(&store[1..]);
+        } else {
+            words.extend_from_slice(&store);
+        }
+        lowers(&words, 0x8000).unwrap_or_else(|e| panic!("program {i}: {e}"));
+    }
+    // v_mad_u32_u16 v1, 1, 1, 0
+    let mad = [0xD773_0001, 0x0201_0281, 0xD834_0000, 0x0000_0100, S_ENDPGM];
+    lowers(&mad, 0x8000).unwrap();
+}
+
+#[test]
 #[ignore = "ours marks joins read through joins only with VICTORY_STRICT_JOINS (40 programs stop otherwise)"]
 fn a_missing_value_stays_missing_through_two_live_joins() {
     let mut words = [
