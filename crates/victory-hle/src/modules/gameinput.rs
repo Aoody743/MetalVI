@@ -21,6 +21,13 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+// T2.1: BareMetalVI gameinput slow-path helpers (input latch + stick
+// dead zone), ported as a submodule. Behavioral wiring into the poll loop
+// lands with the gameinput.rs divergence merge; the module compiles and its
+// unit tests run here.
+#[path = "gameinput_slow.rs"]
+mod slow;
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;

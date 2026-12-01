@@ -27,6 +27,15 @@
 //! reads bytes, not decoded instructions, so a match inside another
 //! instruction's bytes is possible, though rare.
 
+// T2.1 union (Ported-From BareMetalVI/BareMetalVI@9e4cce9a695bfc2be90b9278862d82d47684929b):
+// the 36-item masked.rs reconciliation keeps this file as the superset. 14 items are
+// identical; of the 22 differing items we keep ours on 14 and merge 8 "with ours as the
+// base" (Store.plain as Option<u8>, decode_store, optional trampoline immediate, the
+// Windows &Wanted patch signature, wanted_from -> Wanted, and the three superset tests);
+// 0 upstream production items are taken. The macOS patch, `choice` default-all and the
+// +0x4dac5bf red-line guard (native/image.rs + tests/native_probe.rs) must NOT be
+// replaced by the upstream closure / `wanted_from(None)` empty-selection form.
+
 use victory_pe::ImageInfo;
 
 /// `IMAGE_SCN_MEM_EXECUTE`.

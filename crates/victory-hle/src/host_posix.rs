@@ -20,6 +20,8 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use self::xmem_glue::{self as xmem_physical, Held, Owner, enter, tracing_owners};
+// T2.1 A-7: re-exported for xmem_released's release-history call naming.
+pub(crate) use self::xmem_glue::current_call;
 use victory_gpu::clock;
 use victory_loader::native::seh::context::Context;
 use victory_loader::native::{self, seh, teb};
@@ -322,7 +324,13 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
             lock(&REGION_OWNERS).remove(&(address as usize));
         }
         // SAFETY: a region this shim made.
-        unsafe { mem::release(address.cast(), len) }.is_ok()
+        let released = unsafe { mem::release(address.cast(), len) }.is_ok();
+        // T2.1 A-7: feed the fault-stack release history. `note` is a no-op while
+        // BAREMETAL_FAULT_STACK is off, so this costs one env-cached check normally.
+        if released {
+            crate::modules::xmem_released::note("VirtualFree release", address as usize, len);
+        }
+        released
     } else if kind & MEM_DECOMMIT != 0 {
         let at = address as usize;
         // Size 0 is the rest of the region (all of it from its base), as on Windows; a range

@@ -39,6 +39,9 @@ pub mod unwind;
 mod dispatch;
 #[cfg(target_arch = "x86_64")]
 pub mod signal;
+// T2.1 M8: fault-stack diagnostic line (x86_64/Rosetta); uses dispatch::backtrace_where.
+#[cfg(target_arch = "x86_64")]
+pub mod fault_stack;
 
 #[cfg(target_arch = "x86_64")]
 pub use dispatch::{

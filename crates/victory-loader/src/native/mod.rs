@@ -19,6 +19,9 @@ pub mod seh;
 
 pub use image::{NativeImage, TlsTemplate};
 
+#[cfg(target_arch = "aarch64")]
+pub mod guest;
+
 #[cfg(target_arch = "x86_64")]
 mod bind;
 #[cfg(target_arch = "x86_64")]
@@ -27,6 +30,22 @@ pub mod bridge;
 pub mod console;
 #[cfg(target_arch = "x86_64")]
 pub mod dump;
+// T2.1 M5: object-lookup exit-on-int3 patch (x86_64/Rosetta). Registered for the
+// dispatch breakpoint path; behavioral wiring into seh/dispatch.rs lands with the
+// dispatch divergence merge (module + its 6 unit tests compile and pass on x86_64).
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod lookup_exit;
+// T2.1 M10: macOS load-time Rosetta loop scanner (R7/R8/R9/R10/R13); pure decoder,
+// scanner and trampoline builders plus its 2 unit tests. The image.rs load-time hook
+// (R11, must run before finalize() changes page protection) is deferred to the
+// image/dispatch divergence merge; until wired the module is dead-code.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(crate) mod rosetta_loops;
+// T2.1 M7: exact write watch on a title memory range (#9). Mutually exclusive with
+// victory_platform::watch via a CAS owner claim plus the VICTORY_POOL_WATCH opt-in;
+// default off, so the platform watch keeps owning SIGSEGV.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(crate) mod pool_watch;
 #[cfg(target_arch = "x86_64")]
 mod run;
 #[cfg(target_arch = "x86_64")]
@@ -47,3 +66,6 @@ pub use run::{
     register_thread_callbacks, run_entry, run_entry_with, spawn_title_thread,
     spawn_title_thread_with,
 };
+
+#[cfg(target_arch = "aarch64")]
+pub use guest::{call_win64, exit_title_thread, is_title_code};
