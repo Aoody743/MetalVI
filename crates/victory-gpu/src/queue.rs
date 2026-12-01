@@ -881,6 +881,17 @@ fn present_frame(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
+        // Per-vtable-slot setter/barrier/pipeline counts, for the record-
+        // ification hot-set confirmation (REPORT §3.8). Pairs `slot:calls`.
+        let slots = crate::list::take_slot_calls();
+        if !slots.is_empty() {
+            let summary: String = slots
+                .iter()
+                .map(|(slot, calls)| format!("{slot}:{calls}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::info!(frame, slots = %summary, "list-method calls by vtable slot since the last line");
+        }
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();

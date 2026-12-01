@@ -27,7 +27,7 @@ pub(crate) enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct VertexView {
     pub(crate) address: u64,
     pub(crate) size: u32,
@@ -35,7 +35,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct IndexView {
     pub(crate) address: u64,
     pub(crate) size: u32,
@@ -46,7 +46,7 @@ pub(crate) struct IndexView {
 /// `x, y, width, height, min_depth, max_depth`, six `f32`. Plain copy, no
 /// Windows type; the boundary converts to `D3D12_VIEWPORT` on the host list.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Viewport {
     pub(crate) x: f32,
     pub(crate) y: f32,
@@ -59,7 +59,7 @@ pub(crate) struct Viewport {
 /// A scissor rectangle: `left, top, right, bottom`, four `i32`, same layout
 /// as the D3D12 `RECT`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Rect {
     pub(crate) left: i32,
     pub(crate) top: i32,

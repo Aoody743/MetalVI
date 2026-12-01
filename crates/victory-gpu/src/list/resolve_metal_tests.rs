@@ -81,6 +81,7 @@ fn records_and_replays_clipped_resolve_before_copy() {
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        records: crate::record::RecordArea::new(),
         host: None,
         state: Default::default(),
         earlier: Vec::new(),
