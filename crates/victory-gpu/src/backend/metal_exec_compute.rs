@@ -75,6 +75,12 @@ pub(crate) fn external_phase_name() -> &'static str {
         35 => "slots: flush uploads",
         36 => "slots: ensure heap",
         37 => "slots: write heap",
+        40 => "prep: apply remaps",
+        41 => "prep: collect pending",
+        42 => "prep: resolve descriptors",
+        43 => "prep: commit descriptors",
+        44 => "prep: get descriptor handle",
+        45 => "prep: resolve descriptor",
         _ => "inactive",
     }
 }

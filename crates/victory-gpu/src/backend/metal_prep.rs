@@ -794,7 +794,9 @@ fn apply_remaps() {
 /// left nothing over): one atomic load. The slots resolved.
 pub(crate) fn sync(m: &MetalBackend, heaps: Option<&HashSet<u64>>) -> usize {
     sync_with(heaps, &|key: Key| {
+        super::exec_compute::external_phase_detail(44);
         let handle = crate::descriptor::heap(key.0 as This).handle(key.1)?;
+        super::exec_compute::external_phase_detail(45);
         Some(resolve(m, handle))
     })
 }
@@ -804,8 +806,10 @@ fn sync_with(heaps: Option<&HashSet<u64>>, resolve: &dyn Fn(Key) -> Option<Resol
     if mode() == Mode::Off || !SYNC_DIRTY.swap(false, Relaxed) {
         return 0;
     }
+    super::exec_compute::external_phase_detail(40);
     apply_remaps();
     let wanted = |h: &HeapState| h.target().is_some_and(|t| heaps.is_none_or(|set| set.contains(&t.gpu_address)));
+    super::exec_compute::external_phase_detail(41);
     let due: Vec<(Key, (u32, u32))> = with(|p| {
         let epoch = p.tex_epoch;
         let mut due = Vec::new();
@@ -817,7 +821,9 @@ fn sync_with(heaps: Option<&HashSet<u64>>, resolve: &dyn Fn(Key) -> Option<Resol
         due.dedup_by_key(|d| d.0);
         due
     });
+    super::exec_compute::external_phase_detail(42);
     let resolved: Vec<(Key, (u32, u32), Resolved)> = due.into_iter().filter_map(|(key, seq)| Some((key, seq, resolve(key)?))).collect();
+    super::exec_compute::external_phase_detail(43);
     let n = with(|p| {
         let n = resolved.iter().filter(|(key, seq, r)| p.commit(*key, *seq, r)).count();
         // Heaps left out (not bound by these ops), or written meanwhile: the next call looks again.
