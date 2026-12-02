@@ -670,6 +670,11 @@ impl MetalBackend {
     /// large/GPU-detiled uploads snapshot title memory out of `MAPPING.read()` first.
     /// Returns the finest mip filled (or `prev_first_mip` if nothing new was committed).
     fn fill(&self, t: &MetalTexture, memory: *const u8, prev_first_mip: u32) -> u32 {
+        self.fill_checked(t, memory, prev_first_mip, None)
+    }
+
+    /// A recheck refill only uploads a snapshot whose sampled fingerprint settled.
+    fn fill_checked(&self, t: &MetalTexture, memory: *const u8, prev_first_mip: u32, expected: Option<(u64, [u8; 16])>) -> u32 {
         use std::cell::RefCell;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         thread_local! {
@@ -733,10 +738,9 @@ impl MetalBackend {
                     // SAFETY: verified committed and guarded against remapping.
                     unsafe { std::ptr::copy_nonoverlapping(memory, scratch.as_mut_ptr(), read_bytes as usize) };
                 }
-                recheck::note_fill(t, memory as u64, &scratch[..]);
-                tvm_note_fill(t, memory as u64, &scratch[..]);
-                #[cfg(feature = "diagnostics")]
-                stale::note_fill(t, memory as u64, &scratch[..]);
+                if !super::texture_recheck_state::snapshot_matches(expected, &scratch) {
+                    return prev_first_mip;
+                }
                 let need = total.next_multiple_of(256);
                 let mut uploads = self.pending_uploads.lock().unwrap_or_else(|e| e.into_inner());
                 if uploads.arena.as_ref().is_some_and(|a| a.cursor + need > a.capacity) {
@@ -771,6 +775,11 @@ impl MetalBackend {
                 arena.cursor = base + need;
                 uploads.copies.extend(batch_copies);
                 self.uploads_pending.fetch_add(1, std::sync::atomic::Ordering::Release);
+                drop(uploads);
+                recheck::note_fill(t, memory as u64, &scratch[..]);
+                tvm_note_fill(t, memory as u64, &scratch[..]);
+                #[cfg(feature = "diagnostics")]
+                stale::note_fill(t, memory as u64, &scratch[..]);
                 first_mip
             });
         }
@@ -830,10 +839,14 @@ impl MetalBackend {
         }
         // SAFETY: committed above; snapshot covers `read_bytes`.
         let tiled = unsafe { std::slice::from_raw_parts(src_mem.cast::<u8>(), read_bytes as usize) };
-        recheck::note_fill(t, memory as u64, tiled);
-        tvm_note_fill(t, memory as u64, tiled);
-        #[cfg(feature = "diagnostics")]
-        stale::note_fill(t, memory as u64, tiled);
+        if !super::texture_recheck_state::snapshot_matches(expected, tiled) {
+            drop(steps);
+            drop(buffer);
+            drop(src_buf);
+            unsafe { VirtualFree(staging, 0, MEM_RELEASE) };
+            unsafe { VirtualFree(src_mem, 0, MEM_RELEASE) };
+            return prev_first_mip;
+        }
         // SAFETY: committed above; the GPU writes other ranges of it.
         let linear = unsafe { std::slice::from_raw_parts_mut(staging.cast::<u8>(), size) };
         for (&(slice, mip, at, row, image, md, _), p) in plan.iter().zip(&params) {
@@ -864,6 +877,12 @@ impl MetalBackend {
         } else {
             false
         };
+        if uploaded {
+            recheck::note_fill(t, memory as u64, tiled);
+            tvm_note_fill(t, memory as u64, tiled);
+            #[cfg(feature = "diagnostics")]
+            stale::note_fill(t, memory as u64, tiled);
+        }
         drop(buffer);
         drop(src_buf);
         // SAFETY: the GPU is done with both allocations.
@@ -1646,75 +1665,12 @@ pub(crate) mod stale {
 /// misses them.
 pub(crate) mod recheck {
     use super::{MetalBackend, MetalTexture};
+    use crate::backend::texture_recheck_state::{self as state, Entry, Look};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    const STEP: usize = 64 << 10;
     /// Presents between two scans of the heaps at least.
     const MIN_ROUND_FRAMES: u64 = 30;
-    const SAMPLE: usize = 256;
-
-    struct Entry {
-        memory: u64,
-        bytes: u64,
-        print: [u8; 16],
-        /// The memory's fingerprint at the last look, when it differed from
-        /// `print`: filled again only once a later look sees the same
-        /// (settled; not while the title or the GPU is still writing it).
-        pending: Option<[u8; 16]>,
-        /// Times filled again; past `MOST_REFILLS` the texture's memory
-        /// counts as written all the time (by the title every frame, or by
-        /// shaders through another resource) and is left alone.
-        refills: u32,
-    }
-
-    /// See [`Entry::refills`].
-    const MOST_REFILLS: u32 = 3;
-
-    /// What a look at a texture's memory (fingerprint `now`) decides.
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    enum Look {
-        /// As filled.
-        Same,
-        /// Changed, and not (yet) the same as at the last look.
-        Waiting,
-        /// Changed and settled: fill again.
-        Refill,
-        /// Changed and settled, but filled again `MOST_REFILLS` times already.
-        Volatile,
-    }
-
-    fn look(e: &mut Entry, now: [u8; 16]) -> Look {
-        if now == e.print {
-            e.pending = None;
-            return Look::Same;
-        }
-        let settled = e.pending == Some(now);
-        e.pending = Some(now);
-        if !settled {
-            Look::Waiting
-        } else if e.refills >= MOST_REFILLS {
-            Look::Volatile
-        } else {
-            Look::Refill
-        }
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn a_change_is_filled_again_once_settled_and_not_past_the_most() {
-        let mut e = Entry { memory: 0, bytes: 0, print: [1; 16], pending: None, refills: 0 };
-        assert_eq!(look(&mut e, [1; 16]), Look::Same);
-        assert_eq!(look(&mut e, [2; 16]), Look::Waiting, "first look at a change");
-        assert_eq!(look(&mut e, [3; 16]), Look::Waiting, "still being written");
-        assert_eq!(look(&mut e, [3; 16]), Look::Refill, "the same twice: settled");
-        // The fill makes [3] the print (note_fill keeps the count).
-        e = Entry { memory: 0, bytes: 0, print: [3; 16], pending: None, refills: 3 };
-        assert_eq!(look(&mut e, [4; 16]), Look::Waiting);
-        assert_eq!(look(&mut e, [4; 16]), Look::Volatile, "filled again three times already");
-        assert_eq!(look(&mut e, [3; 16]), Look::Same, "back to what was filled");
-        assert_eq!(e.pending, None);
-    }
 
     /// `VICTORY_METAL_TEXTURE_RECHECK_LOG=1`: one line per texture filled again.
     fn log_each() -> bool {
@@ -1732,8 +1688,8 @@ pub(crate) mod recheck {
         /// Round-robin order (texture handles); rebuilt when exhausted.
         order: Vec<usize>,
         cursor: usize,
-        /// Found changed, not yet filled again.
-        changed: Vec<usize>,
+        /// Found changed and settled, not yet filled again.
+        changed: Vec<(usize, Entry)>,
     }
 
     static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1748,15 +1704,7 @@ pub(crate) mod recheck {
 
     /// The fingerprint of `b` (a texture's tiled memory).
     pub(crate) fn print(b: &[u8]) -> [u8; 16] {
-        let mut h = blake3::Hasher::new();
-        let mut at = 0;
-        while at < b.len() {
-            h.update(&b[at..(at + SAMPLE).min(b.len())]);
-            at += STEP;
-        }
-        h.update(&b[b.len().saturating_sub(SAMPLE)..]);
-        h.update(&(b.len() as u64).to_le_bytes());
-        h.finalize().as_bytes()[..16].try_into().unwrap_or([0; 16])
+        state::print(b)
     }
 
     /// `fill` read `tiled` (its snapshot of title memory at `memory`) into `t`.
@@ -1836,35 +1784,39 @@ pub(crate) mod recheck {
                 }
                 continue;
             }
-            let batch: Vec<(usize, u64, u64, [u8; 16])> = {
+            let batch: Vec<(usize, Entry)> = {
                 let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(st) = g.as_mut() else { return };
                 let end = (st.cursor + 64).min(st.order.len());
-                let out = st.order[st.cursor..end].iter().filter_map(|k| st.prints.get(k).map(|e| (*k, e.memory, e.bytes, e.print))).collect();
+                let out = st.order[st.cursor..end].iter().filter_map(|k| st.prints.get(k).map(|e| (*k, *e))).collect();
                 st.cursor = end;
                 out
             };
             let mut seen = Vec::new();
-            for (k, memory, bytes, was) in batch {
+            for (k, entry) in batch {
                 looked += 1;
-                if let Some(p) = now(memory, bytes) {
-                    seen.push((k, p, p != was));
+                if let Some(p) = now(entry.memory, entry.bytes) {
+                    seen.push((k, entry, p));
                 }
             }
             if !seen.is_empty() {
                 let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(st) = g.as_mut() {
-                    for (k, p, _) in seen {
+                    for (k, sampled, p) in seen {
                         let Some(e) = st.prints.get_mut(&k) else { continue };
-                        match look(e, p) {
-                            Look::Same | Look::Waiting => {}
-                            Look::Volatile => {
+                        match state::observe(e, &sampled, p) {
+                            None => {}
+                            Some(Look::Same | Look::Waiting) => st.changed.retain(|(key, _)| *key != k),
+                            Some(Look::Volatile) => {
                                 COUNTS[3].fetch_add(1, Relaxed);
+                                st.changed.retain(|(key, _)| *key != k);
                             }
-                            Look::Refill => {
+                            Some(Look::Refill) => {
                                 COUNTS[1].fetch_add(1, Relaxed);
-                                if !st.changed.contains(&k) {
-                                    st.changed.push(k);
+                                if let Some((_, queued)) = st.changed.iter_mut().find(|(key, _)| *key == k) {
+                                    *queued = *e;
+                                } else {
+                                    st.changed.push((k, *e));
                                 }
                             }
                         }
@@ -1874,32 +1826,33 @@ pub(crate) mod recheck {
         }
         COUNTS[0].fetch_add(looked, Relaxed);
         // Fill again what was found, up to the byte budget.
-        let todo: Vec<(usize, u64, u64)> = {
+        let todo: Vec<(usize, Entry)> = {
             let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
             let Some(st) = g.as_mut() else { return };
             let mut taken = 0u64;
             let mut out = Vec::new();
-            while let Some(&k) = st.changed.last() {
+            while let Some(&(k, queued)) = st.changed.last() {
                 let Some(e) = st.prints.get(&k) else {
                     st.changed.pop();
                     continue;
                 };
+                if !state::ready(e, &queued) {
+                    st.changed.pop();
+                    continue;
+                }
                 if taken > 0 && taken + e.bytes > mb {
                     break;
                 }
                 taken += e.bytes;
-                out.push((k, e.memory, e.bytes));
+                out.push((k, queued));
                 st.changed.pop();
-                if let Some(e) = st.prints.get_mut(&k) {
-                    e.refills += 1;
-                }
             }
             out
         };
         if todo.is_empty() {
             return;
         }
-        let want: HashMap<usize, u64> = todo.iter().map(|&(k, mem, _)| (k, mem)).collect();
+        let want: HashMap<usize, Entry> = todo.iter().copied().collect();
         let textures: Vec<std::sync::Arc<MetalTexture>> = m
             .textures
             .lock()
@@ -1920,7 +1873,16 @@ pub(crate) mod recheck {
         // 2026-11-30 D2/D3/S1).
         let _idle = (!want.is_empty() && !textures.is_empty()).then(crate::backend::metal_exec::gpu_idle_for_wiring).flatten();
         for t in &textures {
-            if let Some(&mem) = want.get(&(t.texture.handle() as usize)) {
+            let key = t.texture.handle() as usize;
+            if let Some(entry) = want.get(&key) {
+                let still_ready = {
+                    let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    g.as_ref().and_then(|st| st.prints.get(&key)).is_some_and(|e| state::ready(e, entry))
+                };
+                if !still_ready {
+                    continue;
+                }
+                let mem = entry.memory;
                 if log_each() {
                     tracing::info!(
                         frame,
@@ -1932,8 +1894,19 @@ pub(crate) mod recheck {
                         "Metal: texture recheck: filled again"
                     );
                 }
-                m.fill(t, mem as *const u8, t.mips);
-                filled += 1;
+                let expected = entry.pending.map(|fingerprint| (entry.bytes, fingerprint));
+                if m.fill_checked(t, mem as *const u8, t.mips, expected) < t.mips {
+                    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(e) = g.as_mut().and_then(|st| st.prints.get_mut(&key))
+                        && e.memory == entry.memory
+                        && e.bytes == entry.bytes
+                        && Some(e.print) == entry.pending
+                        && e.refills == entry.refills
+                    {
+                        e.refills = e.refills.saturating_add(1);
+                    }
+                    filled += 1;
+                }
             }
         }
         if filled > 0 && !m.flush_uploads() {
@@ -1945,8 +1918,8 @@ pub(crate) mod recheck {
             let alive: std::collections::HashSet<usize> = textures.iter().map(|t| t.texture.handle() as usize).collect();
             let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(st) = g.as_mut() {
-                for (k, ..) in &todo {
-                    if !alive.contains(k) {
+                for (k, entry) in &todo {
+                    if !alive.contains(k) && st.prints.get(k) == Some(entry) {
                         st.prints.remove(k);
                     }
                 }
@@ -1959,7 +1932,7 @@ pub(crate) mod recheck {
             tracing::info!(
                 frame,
                 filled,
-                filled_mb = todo.iter().map(|t| t.2).sum::<u64>() >> 20,
+                filled_mb = todo.iter().map(|(_, entry)| entry.bytes).sum::<u64>() >> 20,
                 compared_so_far = COUNTS[0].load(Relaxed),
                 changed_so_far = COUNTS[1].load(Relaxed),
                 filled_so_far = total,
