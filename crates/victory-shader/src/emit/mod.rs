@@ -230,7 +230,15 @@ pub fn group_sync() -> u8 {
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
+/// When not `u32::MAX`, overrides [`shader_opt`] for unit tests.
+pub(super) static TEST_SHADER_OPT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
 pub fn shader_opt() -> u32 {
+    let test = TEST_SHADER_OPT.load(std::sync::atomic::Ordering::Relaxed);
+    if test != u32::MAX {
+        return test;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
@@ -2168,6 +2176,21 @@ mod barycentric_tests {
         let io = io::raise(&p, &native)?;
         let st = structure::structure(&p)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    #[test]
+    fn a_pixel_quad_swizzle_reads_through_quad_ops() {
+        // ds_swizzle_b32 with bit 15 set: each lane of a quad picks a lane
+        // of that quad. Pixel quads include helper lanes, so the read is a
+        // quad operation, not a wave read of a lane that may be absent.
+        let swizzle = 0xD800_0000 | (0x035 << 18) | 0x8000;
+        let [e0, e1] = exp_mrt0(1);
+        let words = [swizzle, 1 << 24, e0, e1, 0xBF81_0000];
+        let shader = pixel(&words, PERSP_CENTER).expect("quad swizzle");
+        assert!(
+            dxil_has_op(&shader.dxil, "quadReadLaneAt.i32") || dxil_has_op(&shader.dxil, "quadOp.i32"),
+            "a pixel quad swizzle reads with a quad operation"
+        );
     }
 
     #[test]

@@ -959,3 +959,54 @@ fn small_floats_widen_as_halves() {
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
 }
+
+/// VOP3 `op vdst, src0, src1, src2` with no modifiers. Sources are the
+/// 9-bit encoding (a VGPR is 256 + its number).
+const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+    [
+        0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+        (src0 as u32 & 0x1FF) | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
+    ]
+}
+
+fn dxil_names(dxil: &[u8], name: &str) -> bool {
+    let c = crate::Container::parse(dxil).unwrap();
+    let part = c.part(crate::FourCC::DXIL).unwrap();
+    let bits: Vec<_> = part.data.iter().flat_map(|&b| (0..8).map(move |k| (b >> k) & 1)).collect();
+    let want: Vec<_> = name.bytes().flat_map(|b| {
+        let word = u16::from(b & 31) | 32 | (u16::from(b >> 5) << 6);
+        (0..12).map(move |k| ((word >> k) & 1) as u8)
+    }).collect();
+    bits.windows(want.len()).any(|s| s == want)
+}
+
+#[test]
+fn a_fused_half_multiply_add_uses_the_host_conversion() {
+    use super::super::TEST_SHADER_OPT;
+    use std::sync::atomic::Ordering;
+    // v_fma_f16 v0, v1, v2, v3. The product is exact in f32; the sum is an
+    // f32 multiply-add, then the host's f32-to-f16 conversion.
+    let prev = TEST_SHADER_OPT.swap(0, Ordering::Relaxed);
+    let result = (|| {
+        let words = [
+            0x7E02_02FF,
+            0x0000_3C00, // v1 = 1.0h
+            0x7E04_02FF,
+            0x0000_4000, // v2 = 2.0h
+            0x7E06_02FF,
+            0x0000_4200, // v3 = 3.0h
+            vop3(0x34b, 0, 256 + 1, 256 + 2, 256 + 3)[0],
+            vop3(0x34b, 0, 256 + 1, 256 + 2, 256 + 3)[1],
+            S_ENDPGM,
+        ];
+        let lowered = lower_with(&words, vec![], vec![]).expect("v_fma_f16");
+        assert!(dxil_names(&lowered.dxil, "tertiary.f32"), "f32 multiply-add");
+        assert!(dxil_names(&lowered.dxil, "legacyF32ToF16"), "host f16 conversion");
+    })();
+    if prev == u32::MAX {
+        TEST_SHADER_OPT.store(u32::MAX, Ordering::Relaxed);
+    } else {
+        TEST_SHADER_OPT.store(prev, Ordering::Relaxed);
+    }
+    result
+}

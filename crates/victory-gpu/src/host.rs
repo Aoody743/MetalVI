@@ -5632,6 +5632,9 @@ fn sparse_refresh() -> bool {
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)>,
+    /// Pages already marked for a read in this batch. A range whose pages
+    /// were all marked is left out.
+    marks: crate::read_marks::ReadMarks,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
@@ -5646,6 +5649,9 @@ impl Batch {
         let Some(end) = address.checked_add(len).filter(|&end| end > address) else {
             return;
         };
+        if !self.marks.mark(address as u64, len as u64) {
+            return;
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         match self.index.get(&key) {
             Some(&at) => {
