@@ -476,6 +476,14 @@ MTLTexture_mipmapLevelCount(obj_handle_t texture) {
   UNIX_CALL(44, &params);
   return params.ret;
 }
+WINEMETAL_API uint64_t
+MTLTexture_allocatedSize(obj_handle_t texture) {
+  struct unixcall_generic_obj_uint64_ret params;
+  params.handle = texture;
+  params.ret = 0;
+  UNIX_CALL(154, &params);
+  return params.ret;
+}
 WINEMETAL_API void
 MTLTexture_replaceRegion(
     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,

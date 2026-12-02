@@ -1490,6 +1490,14 @@ _MTLTexture_mipmapLevelCount(void *obj) {
 }
 
 static NTSTATUS
+_MTLTexture_allocatedSize(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+  id<MTLTexture> texture = (id<MTLTexture>)params->handle;
+  params->ret = [texture respondsToSelector:@selector(allocatedSize)] ? [texture allocatedSize] : 0;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _MTLTexture_replaceRegion(void *obj) {
   struct unixcall_mtltexture_replaceregion *params = obj;
   [(id<MTLTexture>)params->texture replaceRegion:MTLRegionMake3D(
@@ -3612,6 +3620,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MSC_CompileGeometry,
     &_VM_NewGeometryPipeline,
     &_VM_ArchiveAddFailures,
+    &_MTLTexture_allocatedSize,
 };
 
 #if !defined(DXMT_NATIVE) && !defined(NATIVE)
@@ -3770,5 +3779,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MSC_CompileGeometry,
     &_VM_NewGeometryPipeline,
     &_VM_ArchiveAddFailures,
+    &_MTLTexture_allocatedSize,
 };
 #endif

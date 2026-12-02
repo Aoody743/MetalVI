@@ -63,10 +63,9 @@ impl Texture {
     /// The texture's actual GPU allocation size in bytes
     /// (`MTLTexture.allocatedSize`), if the Metal shim exports the query.
     ///
-    /// Returns `None` when the shim/DLL does not export the selector (the
-    /// current Wine bridge only exposes the device-level
-    /// `currentAllocatedSize`); callers then fall back to the title/nominal
-    /// size, matching upstream Deya012 `1a1903ca` `held_bytes(backend, title)`.
+    /// Returns `None` when an older shim/DLL does not export the selector;
+    /// callers then fall back to the title/nominal size, matching upstream
+    /// Deya012 `1a1903ca` `held_bytes(backend, title)`.
     pub fn allocated_size(&self) -> Option<u64> {
         if sys::symbol(b"MTLTexture_allocatedSize\0").is_null() {
             return None;
@@ -218,5 +217,26 @@ mod limit_tests {
         ] {
             assert!(bad.check_limits().is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod allocation_size_tests {
+    use super::TextureDescriptor;
+    use crate::{Device, Pool};
+
+    #[test]
+    #[ignore = "requires a rebuilt victorymetal bridge and a Metal device"]
+    fn bridge_reports_texture_allocation_size() {
+        assert!(crate::sys::available(), "victorymetal bridge is unavailable");
+        let _pool = Pool::new();
+        let device = Device::first().unwrap();
+        let texture = device.new_texture(&TextureDescriptor {
+            width: 128,
+            height: 128,
+            ..Default::default()
+        }).unwrap();
+        let bytes = texture.allocated_size().expect("bridge lacks MTLTexture_allocatedSize");
+        assert!(bytes >= 128 * 128, "128x128 R8 texture reported {bytes} bytes");
     }
 }
