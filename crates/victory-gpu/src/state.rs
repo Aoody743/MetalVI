@@ -106,9 +106,11 @@ pub(crate) struct PortableState {
 }
 
 /// The key of a draw's binding for the alone-textures pass: its pipeline,
-/// kind, descriptor tables and the handles selected by root-indexed views.
+/// kind and every descriptor table root (slot and handle); the tables'
+/// handles are absolute, so the heaps need no part of their own. Pure hashing
+/// over [`Root`] values, no host list, Metal or Windows dependency.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn alone_binding_key(pipeline: usize, compute: bool, roots: &[Root], indexed: &[u64]) -> u64 {
+pub(crate) fn alone_binding_key(pipeline: usize, compute: bool, roots: &[Root]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
     (pipeline, compute).hash(&mut h);
@@ -117,39 +119,5 @@ pub(crate) fn alone_binding_key(pipeline: usize, compute: bool, roots: &[Root], 
             (slot, *table).hash(&mut h);
         }
     }
-    indexed.hash(&mut h);
     h.finish()
-}
-
-/// The title descriptor selected by a root-indexed view, as in Metal prep.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn indexed_view_handle(roots: &[Root], index: &victory_shader::resource::RootIndexedView) -> Option<u64> {
-    let Root::Table(table) = roots.get(usize::from(index.table_slot))? else { return None };
-    let c = match roots.get(usize::from(index.constant_slot)) {
-        Some(Root::Constants(values)) => values.get(index.constant_dword as usize).copied().unwrap_or(0),
-        _ => 0,
-    };
-    let offset = index.byte_offset.wrapping_add(c.checked_shl(u32::from(index.shift))?) / 32;
-    table.checked_add(u64::from(offset) * 32)
-}
-
-#[cfg(test)]
-mod indexed_view_tests {
-    use super::{Root, alone_binding_key, indexed_view_handle};
-    use victory_shader::resource::RootIndexedView;
-
-    #[test]
-    fn changing_a_root_index_changes_the_selected_texture_and_binding() {
-        let index = RootIndexedView { table_slot: 0, constant_slot: 1, constant_dword: 0, byte_offset: 32, shift: 5 };
-        let mut roots = vec![Root::Table(0x1000), Root::Constants(vec![1])];
-        let first = indexed_view_handle(&roots, &index).unwrap();
-        assert_eq!(first, 0x1040);
-        let key = alone_binding_key(7, false, &roots, &[first]);
-        roots[1] = Root::Constants(vec![2]);
-        let second = indexed_view_handle(&roots, &index).unwrap();
-        assert_eq!(second, 0x1060);
-        assert_ne!(key, alone_binding_key(7, false, &roots, &[second]));
-        roots[0] = Root::None;
-        assert_eq!(indexed_view_handle(&roots, &index), None);
-    }
 }
