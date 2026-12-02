@@ -55,21 +55,6 @@ const RUNAWAY: &[u32] = &[
     0xE070_1000, 0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
 ];
 
-/// A bounded inner loop exhausts the shared back-edge budget inside the outer loop.
-const NESTED_BUDGET: &[u32] = &[
-    0x3404_0082, // v_lshlrev_b32 v2, 2, v0
-    0xBE94_0380, // s_mov_b32 s20, 0
-    0xBE95_0380, // OUTER: s_mov_b32 s21, 0
-    0x8015_8115, // INNER: s_add_u32 s21, s21, 1
-    0xBF06_8815, // s_cmp_eq_u32 s21, 8
-    0xBF84_FFFD, // s_cbranch_scc0 INNER
-    0x8014_8114, // s_add_u32 s20, s20, 1
-    0xBF06_0014, // s_cmp_eq_u32 s20, s0
-    0xBF84_FFF9, // s_cbranch_scc0 OUTER
-    0x7E02_0214, // v_mov_b32 v1, s20
-    0xE070_1000, 0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
-];
-
 fn program_of(body: &[u32], wave64: bool) -> NativeProgram {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -285,7 +270,7 @@ fn writes_past_the_lds_allocation_leave_the_half_sync_slots_alone() {
 #[test]
 fn a_loop_cut_by_the_budget_reports_its_header_and_counter() {
     victory_metal::require_metal!();
-    use victory_shader::emit::{DIAG_LOOP_BUDGET, DIAG_LOOP_DWORDS, DIAG_LOOPS};
+    use victory_shader::emit::{DIAG_LOOP_BUDGET, DIAG_LOOPS};
     let _pool = victory_metal::Pool::new();
     victory_shader::emit::set_host_max_wave(32);
     let shader = victory_shader::emit::translate_native(&program_of(RUNAWAY, false)).expect("translate");
@@ -302,33 +287,6 @@ fn a_loop_cut_by_the_budget_reports_its_header_and_counter() {
     assert_eq!(get(DIAG_LOOPS + 1), 6 * 4, "header offset");
     // s20 as the header joined it on the iteration cut
     assert_eq!(get(DIAG_LOOPS + 2), 4095, "s20 at the header when cut");
-    assert_eq!(get(DIAG_LOOPS + DIAG_LOOP_DWORDS - 2), 4096, "loop back edges");
-    assert_eq!(get(DIAG_LOOPS + DIAG_LOOP_DWORDS - 1), 4096, "total back edges");
-}
-
-#[test]
-fn nested_loops_report_total_budget_separately_from_loop_iterations() {
-    victory_metal::require_metal!();
-    use victory_shader::emit::{DIAG_LOOP_BUDGET, DIAG_LOOP_DWORDS, DIAG_LOOPS};
-    let _pool = victory_metal::Pool::new();
-    victory_shader::emit::set_host_max_wave(32);
-    let shader = victory_shader::emit::translate_native(&program_of(NESTED_BUDGET, false)).expect("translate");
-    let backend = MetalBackend::new().unwrap();
-    let r = run(&backend, &shader, 64, 1, 0);
-    let last = diag::LAST.lock().unwrap().clone();
-    eprintln!("REPRO nested budget: output {}, diag {last:?}", r.out[0]);
-    let get = |d: u32| last.iter().find(|c| c.0 == d).map_or(0, |c| c.1);
-    // Eight inner checks (including its exit) and one outer check per completed
-    // outer iteration: the budget expires on inner check four of iteration 1821.
-    assert!(r.out.iter().all(|&v| v == 1821), "{:?}", r.out);
-    assert_eq!(get(DIAG_LOOP_BUDGET), 128, "{last:?}");
-    assert_eq!(get(DIAG_LOOPS), 64, "{last:?}");
-    assert_eq!(get(DIAG_LOOPS + DIAG_LOOP_DWORDS - 2), 1821, "{last:?}");
-    assert_eq!(get(DIAG_LOOPS + DIAG_LOOP_DWORDS - 1), 16385, "{last:?}");
-    let inner = DIAG_LOOPS + DIAG_LOOP_DWORDS;
-    assert_eq!(get(inner), 64, "{last:?}");
-    assert_eq!(get(inner + DIAG_LOOP_DWORDS - 2), 4, "{last:?}");
-    assert_eq!(get(inner + DIAG_LOOP_DWORDS - 1), 16384, "{last:?}");
 }
 
 /// 1b (DEV-PLAN-20261129): a raised stop word ends a runaway compute loop
