@@ -710,6 +710,7 @@ impl MetalBackend {
     fn fill_checked(&self, t: &MetalTexture, memory: *const u8, prev_first_mip: u32, expected: Option<(u64, [u8; 16])>) -> u32 {
         use std::cell::RefCell;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        super::metal::exec_compute::external_phase_detail(80);
         thread_local! {
             static TILE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
@@ -726,7 +727,9 @@ impl MetalBackend {
             return prev_first_mip;
         }
         let (first_mip, read_bytes) = {
+            super::metal::exec_compute::external_phase_detail(81);
             let _reading = crate::watch::title_memory_reading_range(memory as usize, tiled_size as usize);
+            super::metal::exec_compute::external_phase_detail(82);
             let committed = victory_metal::chunks::committed_extent(memory as u64, tiled_size);
             let Some(first_mip) = (0..t.mips).find(|&m| layout.bytes_from(m) <= committed) else {
                 return prev_first_mip;
@@ -764,19 +767,23 @@ impl MetalBackend {
                 let mut scratch = scratch.borrow_mut();
                 scratch.resize(read_bytes as usize, 0);
                 {
+                    super::metal::exec_compute::external_phase_detail(83);
                     let _reading = crate::watch::title_memory_reading_range(memory as usize, read_bytes as usize);
                     if victory_metal::chunks::committed_extent(memory as u64, read_bytes) < read_bytes {
                         return prev_first_mip;
                     }
                     // SAFETY: verified committed and guarded against remapping.
+                    super::metal::exec_compute::external_phase_detail(84);
                     unsafe { std::ptr::copy_nonoverlapping(memory, scratch.as_mut_ptr(), read_bytes as usize) };
                 }
                 if !super::texture_recheck_state::snapshot_matches(expected, &scratch) {
                     return prev_first_mip;
                 }
                 let need = total.next_multiple_of(256);
+                super::metal::exec_compute::external_phase_detail(85);
                 let mut uploads = self.pending_uploads.lock().unwrap_or_else(|e| e.into_inner());
                 if uploads.arena.as_ref().is_some_and(|a| a.cursor + need > a.capacity) {
+                    super::metal::exec_compute::external_phase_detail(86);
                     if !uploads.flush(&self.queue) {
                         super::metal::stop_submissions("texture upload arena could not flush");
                         return prev_first_mip;
@@ -787,6 +794,7 @@ impl MetalBackend {
                 let base = arena.cursor;
                 let dst_ptr = arena.mem;
                 let mut batch_copies = Vec::with_capacity(plan.len());
+                super::metal::exec_compute::external_phase_detail(87);
                 for &(slice, mip, at, row, image, md, size3) in &plan {
                     let offset = base + at;
                     let len = (image * md) as usize;
@@ -809,6 +817,7 @@ impl MetalBackend {
                 uploads.copies.extend(batch_copies);
                 self.uploads_pending.fetch_add(1, std::sync::atomic::Ordering::Release);
                 drop(uploads);
+                super::metal::exec_compute::external_phase_detail(90);
                 recheck::note_fill(t, memory as u64, &scratch[..]);
                 tvm_note_fill(t, memory as u64, &scratch[..]);
                 #[cfg(feature = "diagnostics")]
@@ -826,6 +835,7 @@ impl MetalBackend {
             return prev_first_mip;
         }
         {
+            super::metal::exec_compute::external_phase_detail(88);
             let _reading = crate::watch::title_memory_reading_range(memory as usize, read_bytes as usize);
             if victory_metal::chunks::committed_extent(memory as u64, read_bytes) < read_bytes {
                 // SAFETY: ours.
@@ -896,6 +906,7 @@ impl MetalBackend {
                 return prev_first_mip;
             }
         }
+        super::metal::exec_compute::external_phase_detail(89);
         let uploaded = if let Ok(cb) = self.queue.command_buffer() {
             let detiled = steps.is_empty() || cb.compute(&steps).is_ok();
             if detiled && let Ok(mut blit) = cb.blit_encoder() {

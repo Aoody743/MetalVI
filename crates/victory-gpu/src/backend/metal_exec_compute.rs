@@ -113,6 +113,17 @@ pub(crate) fn external_phase_name() -> &'static str {
         77 => "alias: find writer",
         78 => "alias: get writer texture",
         79 => "alias: create view",
+        80 => "fill: calculate layout",
+        81 => "fill: initial mapping read gate",
+        82 => "fill: committed extent",
+        83 => "fill: small snapshot read gate",
+        84 => "fill: copy small snapshot",
+        85 => "fill: pending uploads lock",
+        86 => "fill: flush upload arena",
+        87 => "fill: CPU detile",
+        88 => "fill: large snapshot read gate",
+        89 => "fill: submit large upload",
+        90 => "fill: record snapshot",
         _ => "inactive",
     }
 }
