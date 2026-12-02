@@ -705,7 +705,20 @@ pub(crate) fn sweep_retired() {
         b.residency_dirty.store(true, std::sync::atomic::Ordering::Release);
     }
     let before = retired.len();
-    retired.retain(|(at, out, _, _)| !(*out && at.elapsed().as_secs() >= 30));
+    let mut freed_bytes = 0u64;
+    retired.retain(|(at, out, _, textures)| {
+        if *out && at.elapsed().as_secs() >= 30 {
+            for texture in textures {
+                freed_bytes = freed_bytes.saturating_add(texture.bytes);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    if freed_bytes != 0 {
+        b.note_texture_freed(freed_bytes);
+    }
     RETIRED_FREED.fetch_add((before - retired.len()) as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -3214,6 +3227,10 @@ mod depth_replay_tests;
 #[cfg(test)]
 #[path = "metal_static_sampler_repro_tests.rs"]
 mod static_sampler_repro_tests;
+
+#[cfg(test)]
+#[path = "metal_retirement_tests.rs"]
+mod retirement_tests;
 
 #[cfg(test)]
 #[path = "metal_stencil_twin_tests.rs"]
