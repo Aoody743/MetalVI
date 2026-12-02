@@ -193,6 +193,7 @@ fn texture(device: &Device, format: Pixel, array: bool) -> Texture {
 
 fn attachment(device: &Device, format: Pixel, array: bool) -> Attachment {
     Attachment {
+        _owner: None,
         resource: 0,
         texture: texture(device, format, array),
         pixel: format.0,

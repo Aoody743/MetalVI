@@ -836,6 +836,7 @@ fn synthetic_draw_package(reach: bool) {
         fill_r8(&backend, &unused.texture, 7);
         fill_r8(&backend, &src.texture, 200);
         let attach = |t: &crate::backend::metal_texture::MetalTexture, key: usize| Attachment {
+            _owner: None,
             resource: key,
             texture: t.texture.clone(),
             pixel: t.pixel.0,
@@ -1232,7 +1233,7 @@ fn synthetic_rect_draw_package_replays_pixel_identical() {
             dss: always,
             static_samplers: Vec::new(),
         });
-        let target = Attachment { resource: K_RECT, texture: rt.texture.clone(), pixel: rt.pixel.0, level: 0, slice: 0, width: 64, height: 64, samples: 1, companion: None, twin: None };
+        let target = Attachment { resource: K_RECT, _owner: None, texture: rt.texture.clone(), pixel: rt.pixel.0, level: 0, slice: 0, width: 64, height: 64, samples: 1, companion: None, twin: None };
         let mut targets = Targets::default();
         targets.colors[0] = Some(target.clone());
         targets.finish();

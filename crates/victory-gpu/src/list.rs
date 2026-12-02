@@ -1550,6 +1550,8 @@ fn metal_resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, f
         size: [src_size[0].min(dst_size[0]), src_size[1].min(dst_size[1])],
     });
     let op = MetalOp::Resolve(MetalResolve {
+        _src_owner: Some(s.clone()),
+        _dst_owner: Some(d.clone()),
         src: s.texture.clone(),
         src_slice: ss as u16,
         dst: d.texture.clone(),

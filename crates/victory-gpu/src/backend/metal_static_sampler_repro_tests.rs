@@ -376,6 +376,7 @@ fn stage_in_gradient_static_and_heap_sampler() {
         })
         .unwrap();
     let attachment = Attachment {
+        _owner: None,
         resource: 0,
         texture: target.clone(),
         pixel: P::WMTPixelFormatRGBA8Unorm.0,
@@ -671,6 +672,7 @@ fn static_sampler_r8_draw_and_compute_repro() {
         })
         .unwrap();
     let att = Attachment {
+        _owner: None,
         resource: 0,
         texture: rt_tex.clone(),
         pixel: P::WMTPixelFormatRGBA8Unorm.0,

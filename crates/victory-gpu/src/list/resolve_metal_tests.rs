@@ -95,6 +95,7 @@ fn records_and_replays_clipped_resolve_before_copy() {
         .metal
         .push(Arc::new(MetalOp::Clear(MetalClear {
             target: Attachment {
+                _owner: None,
                 resource: src_handle as usize,
                 texture: src.texture.clone(),
                 pixel: pixel.0,

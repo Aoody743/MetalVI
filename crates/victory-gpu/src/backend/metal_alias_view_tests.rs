@@ -133,6 +133,7 @@ fn integer_clear_to_infinity_writes_all_ones() {
     b.add_resident(&[t.handle()]);
     b.commit_residency();
     let attachment = |t: &Texture| Attachment {
+        _owner: None,
         resource: 0,
         texture: t.clone(),
         pixel: WMTPixelFormat::WMTPixelFormatR32Uint.0,

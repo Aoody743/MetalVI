@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::{BACKEND, FORGOTTEN_TEXTURE_BYTES, FORGOTTEN_TEXTURES, MetalBackend, RETIRED, forget_resource, retire_resource_textures, retired_texture_census, sweep_retired};
 use crate::backend::metal_texture::MetalTexture;
+use crate::backend::metal_draw::{Attachment, MetalResolve};
 use crate::resource::ResourceDesc;
 use victory_metal::texture::TextureDescriptor;
 
@@ -49,6 +50,31 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
 
     let placed = usize::MAX - 2;
     let in_use = add(placed);
+    let attachment = Attachment {
+        resource: placed,
+        _owner: Some(in_use.clone()),
+        texture: in_use.texture.clone(),
+        pixel: in_use.pixel.0,
+        level: 0,
+        slice: 0,
+        width: 1,
+        height: 1,
+        samples: 1,
+        companion: None,
+        twin: None,
+    };
+    let resolve = MetalResolve {
+        _src_owner: Some(in_use.clone()),
+        _dst_owner: Some(in_use.clone()),
+        src: in_use.texture.clone(),
+        src_slice: 0,
+        dst: in_use.texture.clone(),
+        dst_level: 0,
+        dst_slice: 0,
+        format: in_use.pixel,
+        region: None,
+    };
+    drop(in_use);
     retire_resource_textures(placed);
     forget_resource(placed);
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
@@ -71,7 +97,10 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
     assert_eq!(RETIRED.lock().unwrap().len(), 1);
     RETIRED.lock().unwrap()[0].0 = Instant::now() - Duration::from_secs(21);
-    drop(in_use);
+    drop(attachment);
+    sweep_retired();
+    assert_eq!(retired_texture_census(), (bytes, bytes, 0));
+    drop(resolve);
     sweep_retired();
     assert_eq!(retired_texture_census(), (0, 0, bytes));
     {

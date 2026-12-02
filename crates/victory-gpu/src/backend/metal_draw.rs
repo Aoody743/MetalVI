@@ -433,6 +433,7 @@ impl MetalBackend {
         {
             return Some(Attachment {
                 resource: resource as usize,
+                _owner: Some(t.clone()),
                 texture: companion.texture.clone(),
                 pixel: companion.texture.pixel_format().0,
                 level: level as u16,
@@ -484,13 +485,14 @@ impl MetalBackend {
         };
         let width = (t.desc.width as u32 >> level).max(1);
         let height = (t.desc.height.max(1) >> level).max(1);
-        Some(Attachment { resource: resource as usize, texture, pixel: pixel.0, level: level as u16, slice: slice as u16, width, height, samples: t.desc.sample_count.max(1) as u8, companion: None, twin: if depth { t.twin.clone() } else { None } })
+        Some(Attachment { resource: resource as usize, _owner: Some(t.clone()), texture, pixel: pixel.0, level: level as u16, slice: slice as u16, width, height, samples: t.desc.sample_count.max(1) as u8, companion: None, twin: if depth { t.twin.clone() } else { None } })
     }
 }
 
 /// One render target or depth attachment.
 #[derive(Clone)]
 pub(crate) struct Attachment {
+    pub(crate) _owner: Option<std::sync::Arc<super::metal_texture::MetalTexture>>,
     /// The title resource it is a view of (for captures).
     pub(crate) resource: usize,
     pub(crate) texture: Texture,
@@ -1074,6 +1076,8 @@ pub(crate) struct MetalTexCopy {
 }
 
 pub(crate) struct MetalResolve {
+    pub(crate) _src_owner: Option<std::sync::Arc<super::metal_texture::MetalTexture>>,
+    pub(crate) _dst_owner: Option<std::sync::Arc<super::metal_texture::MetalTexture>>,
     pub(crate) src: Texture,
     pub(crate) src_slice: u16,
     pub(crate) dst: Texture,

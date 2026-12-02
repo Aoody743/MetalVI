@@ -228,7 +228,7 @@ fn draw_rects(b: &MetalBackend, g: &Arc<MetalGraphics>) -> Vec<u32> {
             ..Default::default()
         })
         .unwrap();
-    let target = Attachment { resource: 0x7e57_3001, texture: texture.clone(), pixel: P::WMTPixelFormatRGBA8Unorm.0, level: 0, slice: 0, width: 64, height: 64, samples: 1, companion: None, twin: None };
+    let target = Attachment { resource: 0x7e57_3001, _owner: None, texture: texture.clone(), pixel: P::WMTPixelFormatRGBA8Unorm.0, level: 0, slice: 0, width: 64, height: 64, samples: 1, companion: None, twin: None };
     let mut targets = Targets::default();
     targets.colors[0] = Some(target.clone());
     targets.finish();

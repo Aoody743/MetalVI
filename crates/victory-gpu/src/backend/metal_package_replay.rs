@@ -667,6 +667,7 @@ impl Replayer<'_> {
         let texture = self.texture(&a.tex)?;
         let &Ref::Tex { id, .. } = &a.tex else { return None };
         Some(Attachment {
+            _owner: Some(t.clone()),
             resource: self.pkg.texture_defs.get(id as usize).map_or(0, |d| d.key as usize),
             texture,
             pixel: a.pixel,
@@ -1081,6 +1082,8 @@ impl Replayer<'_> {
                     return None;
                 };
                 Some(MetalOp::Resolve(MetalResolve {
+                    _src_owner: self.metal_texture(&c.src),
+                    _dst_owner: self.metal_texture(&c.dst),
                     src,
                     src_slice: c.src_slice,
                     dst,
