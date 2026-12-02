@@ -81,6 +81,14 @@ pub(crate) fn external_phase_name() -> &'static str {
         43 => "prep: commit descriptors",
         44 => "prep: get descriptor handle",
         45 => "prep: resolve descriptor",
+        46 => "prep: read descriptor words",
+        47 => "view: decode descriptor",
+        48 => "view: resolve sampler",
+        49 => "view: resolve texture",
+        50 => "view: resolve placed texture",
+        51 => "view: resolve buffer",
+        52 => "view: resolve typed buffer",
+        53 => "prep: descriptor dependency",
         _ => "inactive",
     }
 }

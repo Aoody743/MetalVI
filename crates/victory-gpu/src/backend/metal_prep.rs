@@ -903,10 +903,12 @@ fn dep_of(view: &View) -> Option<Dep> {
 
 fn resolve(m: &MetalBackend, handle: u64) -> Resolved {
     // Read first: a rewrite during the resolve shows at the next use.
+    super::exec_compute::external_phase_detail(46);
     let words = words_at(handle);
     // This layer's heap keeps the entry beyond any one op (mem-mirrors:
     // a mirror span handed out here is held for good).
     let (entry, stride, missing, view) = crate::backend::metal_mirrors::forever(|| m.resolve_view(handle));
+    super::exec_compute::external_phase_detail(53);
     Resolved { entry, stride, missing, dep: view.as_ref().and_then(dep_of), words }
 }
 

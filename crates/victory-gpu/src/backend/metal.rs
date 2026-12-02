@@ -2428,9 +2428,17 @@ impl MetalBackend {
         if handle == 0 {
             return (DescriptorEntry::NULL, (0, 0), None, None);
         }
+        exec_compute::external_phase_detail(47);
         let view = crate::descriptor::view(handle);
         let stride_word = view.as_ref().map_or((0, 0), |v| {
             (crate::descriptor::host::view_stride_word(v), crate::descriptor::host::view_address_word(v))
+        });
+        exec_compute::external_phase_detail(match &view {
+            Some(crate::descriptor::View::Sampler(_) | crate::descriptor::View::ConsoleSampler(_)) => 48,
+            Some(crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, _, _))
+                if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => 49,
+            Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] != 1 => 50,
+            _ => 51,
         });
         let entry = match view.clone() {
             Some(crate::descriptor::View::Sampler(words)) => self.sampler_entry(&words).ok_or(super::metal_heap::Missing::NotYet),
@@ -2474,6 +2482,7 @@ impl MetalBackend {
                 };
                 match e {
                     Err(super::metal_heap::Missing::Typed { va, bytes, format }) => {
+                        exec_compute::external_phase_detail(52);
                         self.typed_entry(va, bytes, format).ok_or(super::metal_heap::Missing::Typed { va, bytes, format })
                     }
                     e => e,
