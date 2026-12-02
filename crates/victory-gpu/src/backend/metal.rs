@@ -654,7 +654,10 @@ pub(crate) fn forget_heap(heap: usize) {
         map.remove(&heap);
     }
     if let Some(Some(b)) = BACKEND.get() {
-        b.heaps.lock().unwrap_or_else(|e| e.into_inner()).remove(&heap);
+        let removed = b.heaps.lock().unwrap_or_else(|e| e.into_inner()).remove(&heap);
+        if let Some(removed) = removed {
+            super::metal_mirrors::heap_gone(heap, removed.buffer);
+        }
     }
 }
 
@@ -2799,6 +2802,7 @@ impl MetalBackend {
         };
         let bytes = (capacity as usize * size_of::<DescriptorEntry>()).next_multiple_of(64 << 10);
         let (buffer, mem) = self.wrap_zeroed(bytes)?;
+        let buffer = if super::metal_mirrors::evict_on() { buffer.tracked() } else { buffer };
         let strides = if samplers {
             None
         } else {

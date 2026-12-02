@@ -150,6 +150,11 @@ fn retire_gate() -> Option<Box<dyn core::any::Any>> {
 static OP_PINS: Mutex<Vec<(Weak<MetalOp>, Pins)>> = Mutex::new(Vec::new());
 /// Pins held by heap slots (heap, slot), replaced when the slot is written.
 static SLOT_PINS: Mutex<Option<HashMap<(usize, u32), Pins>>> = Mutex::new(None);
+/// Heap buffers may outlive their title heap in recorded operations. Keep
+/// their slot pins until those buffer clones are gone; GPU retirement still
+/// waits for the existing idle gate.
+static RETIRED_HEAPS: Mutex<super::metal_heap_pins::Retired<victory_metal::Buffer, Vec<Pins>>> =
+    Mutex::new(super::metal_heap_pins::Retired::new());
 
 /// The scope of recording one op into a title list.
 pub(crate) struct RecordScope {
@@ -204,6 +209,23 @@ pub(crate) fn slot_written(heap: usize, index: u32, pins: Option<Pins>) {
     drop(old);
 }
 
+/// Retain a destroyed heap's slot pins for as long as a recorded operation
+/// can still use its Metal heap buffer.
+pub(crate) fn heap_gone(heap: usize, buffer: victory_metal::Buffer) {
+    if !evict_on() {
+        return;
+    }
+    let pins = {
+        let mut guard = SLOT_PINS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slots) = guard.as_mut() else { return };
+        let keys: Vec<_> = slots.keys().filter(|(owner, _)| *owner == heap).copied().collect();
+        keys.into_iter().filter_map(|key| slots.remove(&key)).collect::<Vec<_>>()
+    };
+    if !pins.is_empty() {
+        RETIRED_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).push(buffer, pins);
+    }
+}
+
 /// Runs `f` with what it hands out held for good (caches of addresses).
 pub(crate) fn forever<R>(f: impl FnOnce() -> R) -> R {
     let _scope = HoldScope::new(Hold::Forever);
@@ -225,6 +247,7 @@ pub(crate) fn retire(chunks: &mut Chunks) {
         return;
     }
     sweep_ops();
+    RETIRED_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).sweep(|buffer| buffer.cloned_elsewhere());
     set_waiter("retire pass");
     let done = chunks.retire_mirrors(&policy());
     set_waiter("");
