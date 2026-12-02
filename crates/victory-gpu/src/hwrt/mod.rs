@@ -43,6 +43,10 @@ pub(crate) mod positions;
 // snapshot/present hooks are deferred to phase 2 after T2.4.
 pub(crate) mod bvh_copy_trace;
 
+// Offline decoder for standard little-endian DXR build records. It does not
+// rehydrate title memory or build a BVH.
+mod build_inputs;
+
 // synth.rs is the upstream synthetic-BVH test fixture (Ahmet@434d4c3). It
 // depends on `hwrt::decode` (the D-group host ray-query route, deliberately
 // not ported in phase 1) and on `victory_shader::bvh` walk helpers. The file
