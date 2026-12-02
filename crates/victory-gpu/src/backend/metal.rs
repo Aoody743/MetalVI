@@ -2588,6 +2588,7 @@ impl MetalBackend {
             .unwrap_or_default();
         let started = (!dirty.is_empty()).then(std::time::Instant::now);
         let slots = dirty.len();
+        exec_compute::external_phase_detail(34);
         let resolved: Vec<(u32, DescriptorEntry, (u32, u64), Option<victory_metal::chunks::Pins>)> = dirty
             .into_iter()
             .filter(|&(idx, _)| idx < count)
@@ -2596,12 +2597,15 @@ impl MetalBackend {
                 (idx, entry, stride_word, pins)
             })
             .collect();
+        exec_compute::external_phase_detail(35);
         if !self.flush_uploads() {
             return None;
         }
+        exec_compute::external_phase_detail(36);
         if !self.ensure_heap(heap, count, samplers) {
             return None;
         }
+        exec_compute::external_phase_detail(37);
         let heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         let h = heaps.get(&heap)?;
         for (idx, entry, stride_word, pins) in resolved {

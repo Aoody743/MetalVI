@@ -74,10 +74,12 @@ impl MetalBackend {
 
     /// Both layers' slots of the heaps whose buffers are in `heaps` (all: `None`).
     pub(crate) fn sync_slots(&self, heaps: Option<&HashSet<u64>>) -> bool {
+        super::exec_compute::external_phase_detail(30);
         prep::sync(self, heaps);
         if !RECORD_DIRTY.swap(false, Ordering::AcqRel) {
             return true;
         }
+        super::exec_compute::external_phase_detail(31);
         let dirty: Vec<usize> = DIRTY_SLOTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -86,6 +88,7 @@ impl MetalBackend {
             .unwrap_or_default();
         // Only heaps the record step made (a title heap it never bound has
         // no Metal heap to write; its bind syncs it).
+        super::exec_compute::external_phase_detail(32);
         let (due, left_out): (Vec<usize>, Vec<usize>) = {
             let made = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
             let known: Vec<usize> = dirty.into_iter().filter(|k| made.contains_key(k)).collect();
@@ -93,6 +96,7 @@ impl MetalBackend {
         };
         let mut ok = true;
         for key in due {
+            super::exec_compute::external_phase_detail(33);
             let heap = crate::descriptor::heap(key as crate::object::This);
             ok &= self.sync_heap(key, heap.count(), heap.samplers()).is_some();
         }

@@ -35,9 +35,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 static EXTERNAL_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    static EXTERNAL_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub(super) fn external_phase_set(phase: u8) {
     EXTERNAL_PHASE.store(phase, Ordering::Relaxed);
+}
+
+pub(super) fn external_phase_detail(phase: u8) {
+    if EXTERNAL_ACTIVE.get() {
+        external_phase_set(phase);
+    }
 }
 
 pub(crate) fn external_phase_name() -> &'static str {
@@ -58,6 +67,14 @@ pub(crate) fn external_phase_name() -> &'static str {
         21 => "encode draw",
         22 => "encode other operation",
         23 => "finish external result",
+        30 => "slots: independent prep",
+        31 => "slots: collect dirty",
+        32 => "slots: select heaps",
+        33 => "slots: sync heap",
+        34 => "slots: resolve descriptors",
+        35 => "slots: flush uploads",
+        36 => "slots: ensure heap",
+        37 => "slots: write heap",
         _ => "inactive",
     }
 }
@@ -692,9 +709,13 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
             let encode = Box::new(move |e: &mut Encoding<'_>| -> victory_metal::Result<()> {
                 struct ResetPhase;
                 impl Drop for ResetPhase {
-                    fn drop(&mut self) { external_phase_set(0); }
+                    fn drop(&mut self) {
+                        EXTERNAL_ACTIVE.set(false);
+                        external_phase_set(0);
+                    }
                 }
                 let _reset = ResetPhase;
+                EXTERNAL_ACTIVE.set(true);
                 external_phase_set(1);
                 if let Some(f) = pre {
                     f();
