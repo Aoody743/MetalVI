@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
-use self::xmem_glue::{self as xmem_physical, Held, Owner, enter, tracing_owners};
+use self::xmem_glue::{Held, Owner, enter, freeing, tracing_owners};
 // T2.1 A-7: re-exported for xmem_released's release-history call naming.
 pub(crate) use self::xmem_glue::current_call;
 use victory_gpu::clock;
@@ -41,6 +41,7 @@ mod winhttp;
 mod winsock;
 mod wasapi;
 mod xaudio2;
+pub(crate) mod xmem;
 mod xmem_glue;
 
 const WAIT_OBJECT_0: u32 = 0;
@@ -133,13 +134,11 @@ static REGION_OWNERS: Mutex<BTreeMap<usize, Owner>> = Mutex::new(BTreeMap::new()
 
 /// Lets `VirtualFree(MEM_RELEASE)` release a region another module reserved
 /// (`xmem`'s `XMemVirtualAlloc`), and takes it back when that module frees it.
-#[allow(dead_code)] // xmem's, once it runs on the native host
 pub(crate) fn adopt_region(base: usize, len: usize) {
     lock(&REGIONS).insert(base, len);
     region_made(base);
 }
 
-#[allow(dead_code)] // as above
 pub(crate) fn forget_region(base: usize) {
     lock(&REGIONS).remove(&base);
     if tracing_owners() {
@@ -258,18 +257,19 @@ pub extern "system" fn VirtualAlloc(
             return std::ptr::null_mut();
         };
         let at = (at != 0).then_some(at & !(GRANULARITY - 1));
-        reserve_granular(at, len).and_then(|p| {
-            if kind & MEM_COMMIT != 0 {
-                // SAFETY: the reservation just made.
-                if let Err(e) = unsafe { mem::commit(p, len, prot) } {
-                    // SAFETY: as above.
-                    unsafe { mem::release(p, len) }?;
-                    return Err(e);
+        xmem::with_virtual_regions(|| {
+            reserve_granular(at, len).and_then(|p| {
+                if kind & MEM_COMMIT != 0 {
+                    // SAFETY: the reservation just made.
+                    if let Err(e) = unsafe { mem::commit(p, len, prot) } {
+                        // SAFETY: as above.
+                        unsafe { mem::release(p, len) }?;
+                        return Err(e);
+                    }
                 }
-            }
-            lock(&REGIONS).insert(p as usize, len);
-            region_made(p as usize);
-            Ok(p)
+                adopt_region(p as usize, len);
+                Ok(p)
+            })
         })
     } else if kind & MEM_COMMIT != 0 && at != 0 {
         let start = at & !(page - 1);
@@ -280,9 +280,10 @@ pub extern "system" fn VirtualAlloc(
             set_error(ERROR_NOT_ENOUGH_MEMORY);
             return std::ptr::null_mut();
         };
-        // SAFETY: the title commits inside a reservation of its own; if `XMemVirtualAlloc` made
-        // the reservation without `MEM_COMMIT`, back the touched 64 KiB granules with a pool now.
-        unsafe { mem::commit(start as *mut u8, end - start, prot) }.map(|()| start as *mut u8)
+        xmem::with_virtual_regions(|| {
+            // SAFETY: the title commits inside a reservation of its own.
+            unsafe { mem::commit(start as *mut u8, end - start, prot) }.map(|()| start as *mut u8)
+        })
     } else {
         set_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
@@ -308,29 +309,20 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
         let inside = lock(&REGIONS)
             .range(..=at)
             .next_back()
-            .is_some_and(|(&base, &len)| at + size <= base + len);
+            .is_some_and(|(&base, &len)| at.checked_add(size).is_some_and(|end| end <= base + len));
         if !inside {
             set_error(ERROR_INVALID_PARAMETER);
         }
         return i32::from(inside);
     } else if kind & MEM_RELEASE != 0 {
-        let Some(len) = lock(&REGIONS).remove(&(address as usize)) else {
+        let Some(len) = xmem::release_region(address as usize) else {
             set_error(ERROR_INVALID_PARAMETER);
             return 0;
         };
-        // The physical-page views in it go first (`XMemVirtualAlloc`'s pool backing, views
-        // `XMemMapPhysicalPages` put there), as `XMemFreeDefault`'s release does.
-        if tracing_owners() {
-            lock(&REGION_OWNERS).remove(&(address as usize));
-        }
-        // SAFETY: a region this shim made.
-        let released = unsafe { mem::release(address.cast(), len) }.is_ok();
         // T2.1 A-7: feed the fault-stack release history. `note` is a no-op while
         // BAREMETAL_FAULT_STACK is off, so this costs one env-cached check normally.
-        if released {
-            crate::modules::xmem_released::note("VirtualFree release", address as usize, len);
-        }
-        released
+        crate::modules::xmem_released::note("VirtualFree release", address as usize, len);
+        true
     } else if kind & MEM_DECOMMIT != 0 {
         let at = address as usize;
         // Size 0 is the rest of the region (all of it from its base), as on Windows; a range
@@ -341,20 +333,21 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
         };
         let page = mem::page_size();
         let start = at & !(page - 1);
-        let end = match size {
-            0 => base + len,
-            _ => at.saturating_add(size).next_multiple_of(page),
+        let end = if size == 0 {
+            Some(base + len)
+        } else {
+            at.checked_add(size)
+                .and_then(|end| end.checked_next_multiple_of(page))
         };
-        if region_of(start, end - start).is_err() {
+        let Some(end) = end.filter(|&end| end <= base + len) else {
             set_error(ERROR_INVALID_ADDRESS);
             return 0;
-        }
+        };
         if tracing_owners() {
             let range = region_held("decommitted range", (start, end - start), base);
-            xmem_physical::freeing("VirtualFree(MEM_DECOMMIT) over views", &range);
+            freeing("VirtualFree(MEM_DECOMMIT) over views", &range);
         }
-        // Physical-page views there stay, zeroed.
-        xmem_physical::decommit(start, end - start)
+        xmem::decommit_owned(start, end - start)
     } else {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;

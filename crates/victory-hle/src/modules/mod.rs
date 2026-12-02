@@ -14,7 +14,7 @@ pub mod audio;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
 pub mod dstorage;
 // T2.1: mac-only private block cache; wired into dstorage's mac branch during B-2 merge.
 #[cfg(target_os = "macos")]
@@ -72,7 +72,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(apu::module());
     #[cfg(windows)]
     all.push(media::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "x86_64")))]
     all.push(dstorage::module());
     #[cfg(windows)]
     all.push(files::module());
@@ -82,6 +82,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(net::module());
     #[cfg(windows)]
     all.push(xmem::module());
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    all.push(crate::host_posix::xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
     #[cfg(windows)]

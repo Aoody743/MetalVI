@@ -23,6 +23,7 @@ pub(crate) mod title;
 pub mod posix {
     pub use crate::host_posix::files::{mount, mount_at};
     pub use crate::host_posix::ucrt::set_command_line;
+    pub use crate::host_posix::xmem::set_allocation_hooks as set_xmem_allocation_hooks;
 
     /// Signals a title event handle (what a fence completion does for `SetEventOnCompletion`).
     pub fn set_event(handle: usize) {

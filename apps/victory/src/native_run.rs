@@ -106,6 +106,8 @@ pub fn run(
 
     // TLS templates and callbacks refer to the image for the process lifetime.
     let image = Box::leak(Box::new(image));
+    // SAFETY: the exported hook slots belong to the main image, retained above.
+    unsafe { posix::set_xmem_allocation_hooks(image.export("__XMemAllocationHooks__")) };
     let window = Window::open()?;
     let _activity = Activity::begin();
     let runner = std::thread::Builder::new()

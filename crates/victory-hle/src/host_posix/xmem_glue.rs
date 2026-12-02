@@ -1,12 +1,6 @@
-//! What `host_posix`'s memory functions ask of the console memory module
-//! (`xmem`), until the native host gets its page pool (MetalVI: Native-Victory
-//! routes these to its `xmem_physical`; ours stays Windows-only for now).
-//! Nothing here tracks owners or physical-page views: a region is plain
-//! Mach VM.
+//! Native diagnostic context for the platform memory shims.
 
 use std::cell::RefCell;
-
-use victory_platform::mem;
 
 thread_local! {
     // T2.1 shim: the active host-call stack. Upstream `xmem_physical` tracks the
@@ -65,10 +59,3 @@ pub(crate) struct Held {
 }
 
 pub(crate) fn freeing(_case: &'static str, _region: &Held) {}
-
-/// `VirtualFree(MEM_DECOMMIT)` of `[base, base + len)`: the pages go back,
-/// zeroed, the range stays reserved.
-pub(crate) fn decommit(base: usize, len: usize) -> bool {
-    // SAFETY: the caller checked the range lies in a region of ours.
-    unsafe { mem::decommit(base as *mut u8, len) }.is_ok()
-}

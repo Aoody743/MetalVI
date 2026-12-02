@@ -20,7 +20,12 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+use std::io;
+#[cfg(not(windows))]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
 use std::os::windows::fs::FileExt;
+#[cfg(windows)]
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -29,6 +34,10 @@ use victory_formats::bcpack::{self, Tables};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
+#[cfg(windows)]
+use super::xmem;
+#[cfg(not(windows))]
+use crate::host_posix::xmem;
 use crate::{HleModule, hle_export};
 
 /// The factory interface the title asks for.
@@ -50,11 +59,12 @@ type Out = *mut *mut c_void;
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
 pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
-        Some(&iid) if iid == FACTORY => {
-            put(out, std::ptr::from_ref(&FACTORY_OBJECT).cast_mut().cast())
-        }
+        Some(&iid) if iid == FACTORY => put(out, FACTORY_OBJECT.expose()),
         iid => {
             tracing::warn!(iid = ?iid.map(Guid::to_string), "DStorageGetFactory: unknown interface");
             E_NOINTERFACE
@@ -73,12 +83,14 @@ struct Instance<T> {
 
 impl<T> Instance<T> {
     fn create(base: Object, state: T) -> *mut c_void {
-        Box::into_raw(Box::new(Instance {
+        let instance = Box::into_raw(Box::new(Instance {
             base,
             refs: AtomicU32::new(1),
             state,
-        }))
-        .cast()
+        }));
+        // SAFETY: the allocation is live and the title has not seen it yet.
+        unsafe { (*instance).base.expose() };
+        instance.cast()
     }
 }
 
@@ -102,11 +114,31 @@ fn iid_text(iid: *const Guid) -> String {
     unsafe { iid.as_ref() }.map_or_else(|| "null".into(), Guid::to_string)
 }
 
-/// `HRESULT_FROM_WIN32` of a host error.
-fn from_win32(error: &std::io::Error) -> HRESULT {
+fn win32_hresult(code: u32) -> HRESULT {
+    (0x8007_0000 | (code & 0xffff)) as i32
+}
+
+#[cfg(windows)]
+fn read_error(error: &io::Error) -> HRESULT {
     error
         .raw_os_error()
-        .map_or(E_INVALIDARG, |e| (0x8007_0000 | (e as u32 & 0xffff)) as i32)
+        .map_or(E_INVALIDARG, |e| win32_hresult(e as u32))
+}
+
+#[cfg(not(windows))]
+fn read_error(error: &io::Error) -> HRESULT {
+    win32_hresult(crate::win32_errors::code(error).unwrap_or(30)) // ERROR_READ_FAULT
+}
+
+fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(windows)]
+    {
+        file.seek_read(buf, offset)
+    }
+    #[cfg(not(windows))]
+    {
+        file.read_at(buf, offset)
+    }
 }
 
 // The factory.
@@ -115,15 +147,34 @@ type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
+    if path.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title passes a NUL-terminated path.
+    let path = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        std::slice::from_raw_parts(path, len + 1)
+    };
+    let name = String::from_utf16_lossy(&path[..path.len() - 1]);
+    let file = match open_for_reading(path) {
+        Ok(file) => file,
+        Err(hr) => {
+            tracing::warn!(path = name, hr = format_args!("{hr:#010x}"), "dstorage: opening a file failed");
+            return hr;
+        }
+    };
+    tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
+    put(out, file)
+}
+
+#[cfg(windows)]
+fn open_for_reading(path: &[u16]) -> Result<std::fs::File, HRESULT> {
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
-        return E_INVALIDARG;
-    }
-    // Goes through `files`, so paths on our virtual drives work too.
     let handle = super::files::CreateFileW(
-        path,
+        path.as_ptr(),
         GENERIC_READ,
         FILE_SHARE_READ,
         std::ptr::null(),
@@ -131,21 +182,19 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         0,
         std::ptr::null_mut(),
     );
-    // SAFETY: the title passes a NUL-terminated path.
-    let name = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
-    };
     if handle as isize == -1 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(path = name, %error, "dstorage: opening a file failed");
-        return from_win32(&error);
+        return Err(read_error(&io::Error::last_os_error()));
     }
-    tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
-    put(out, file)
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+#[cfg(not(windows))]
+fn open_for_reading(path: &[u16]) -> Result<std::fs::File, HRESULT> {
+    use crate::host_posix::files;
+
+    let host = files::translate(&path[..path.len() - 1]).ok_or_else(|| win32_hresult(3))?;
+    std::fs::File::open(&host).map_err(|error| win32_hresult(files::win32_error(&error, &host)))
 }
 
 /// `(capacity, name, iid, out)`.
@@ -156,6 +205,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     tracing::info!(
         capacity,
         name = text(name),
@@ -187,6 +239,9 @@ extern "system" fn create_queue(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -822,7 +877,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = victory_gpu::fault_tracking() && options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0;
+        #[cfg(windows)]
+        let watched = victory_gpu::fault_tracking();
+        #[cfg(not(windows))]
+        let watched = victory_platform::watch::active();
+        let bounce = watched && options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0;
         return into_destination(request, size, |out| {
             if !bounce {
                 return read_into(request, out).map(|()| size);
@@ -981,10 +1040,14 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        let Some(offset) = request.offset.checked_add(done as u64) else {
+            break Err(E_INVALIDARG);
+        };
+        match read_at(file, &mut out[done..], offset) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => break Err(read_error(&error)),
         }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1006,6 +1069,7 @@ fn into_destination(
         // there changes. `fill` writes from user mode (a file read is read
         // beside first, see `execute`), so a block guarded again meanwhile
         // faults into the guard instead of failing the write.
+        #[cfg(windows)]
         victory_gpu::kernel_will_write(request.destination as usize, len);
         victory_loader::writelog::note(request.destination as usize, len, victory_loader::writelog::Source::DStorageMemory);
         // SAFETY: the title's destination holds `destination_size` bytes, at
@@ -1017,7 +1081,8 @@ fn into_destination(
     let pages = &filled(request.destination.cast(), (offset + len).div_ceil(PAGE))[..];
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    #[cfg(windows)]
+    if let Some(mut window) = xmem::page_window(pages, offset, len) {
         return fill(window.bytes()).map(drop);
     }
     let mut data = vec![0; len];
@@ -1030,12 +1095,12 @@ fn into_destination(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut written = xmem::write_physical(pages, offset, &data[..n]);
     let mut tries = 0;
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+        written = xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
         if tries > 0 {
@@ -1043,7 +1108,7 @@ fn into_destination(
         }
         Ok(())
     } else {
-        let known = super::xmem::pages_known(pages, offset, len);
+        let known = xmem::pages_known(pages, offset, n);
         tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
         // Said aloud: the title never reads a request's result
         // (it only polls for completion), so a destination left unwritten
@@ -1122,7 +1187,6 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -1140,15 +1204,16 @@ mod tests {
     }
 
     fn open(path: &std::path::Path) -> *mut c_void {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let wide: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+        let mut file = std::ptr::null_mut();
+        assert_eq!(open_wide(&wide, &mut file), S_OK);
+        file
+    }
+
+    fn open_wide(path: &[u16], out: Out) -> HRESULT {
         let open: extern "system" fn(*mut c_void, *const u16, *const Guid, Out) -> HRESULT =
             call(factory(), 0x20);
-        let mut file = std::ptr::null_mut();
-        assert_eq!(
-            open(factory(), wide.as_ptr(), std::ptr::null(), &mut file),
-            S_OK
-        );
-        file
+        open(factory(), path.as_ptr(), std::ptr::null(), out)
     }
 
     fn status_array(capacity: u32) -> *mut c_void {
@@ -1246,6 +1311,34 @@ mod tests {
 
     fn pattern(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_queued_read_opens_a_mounted_drive_and_reports_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = crate::host_posix::files::mount(dir.path()).unwrap();
+        std::fs::write(dir.path().join("stream.bin"), b"0123456789").unwrap();
+        let wide =
+            |file| format!("{drive}:\\{file}").encode_utf16().chain([0]).collect::<Vec<_>>();
+        let mut file = std::ptr::null_mut();
+        assert_eq!(
+            open_wide(&wide("missing.bin"), &mut file),
+            win32_hresult(2)
+        );
+        assert!(file.is_null());
+        assert_eq!(open_wide(&wide("stream.bin"), &mut file), S_OK);
+
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut bytes = [0u8; 4];
+        enqueue(queue, &request(0, bytes.as_mut_ptr().cast(), 4, file, 5, 4));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(&bytes, b"5678");
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+        assert_eq!(release(file.cast::<Instance<File>>()), 0);
+        assert_eq!(release(array.cast::<Instance<StatusArray>>()), 0);
     }
 
     #[test]
@@ -1581,7 +1674,6 @@ mod tests {
 
     #[test]
     fn physical_page_destinations() {
-        use crate::modules::xmem;
         let mut pages = [0usize; 2];
         let mut n = 2;
         assert_eq!(
@@ -1622,8 +1714,7 @@ mod tests {
         assert_eq!(seen, plain);
     }
     #[test]
-    fn zlib_into_pages_in_place_and_across_allocations() {
-        use crate::modules::xmem;
+    fn zlib_into_pages_within_and_across_allocations() {
         let allocate = |n: usize| {
             let (mut pages, mut given) = (vec![0usize; n], n);
             assert_eq!(
@@ -1635,8 +1726,8 @@ mod tests {
         let (a, b) = (allocate(3), allocate(1));
         let plain = pattern(2 * PAGE + 100);
         let packed = compress_zlib(&plain);
-        // One allocation's pages in order (one window), then pages of two
-        // (through a buffer), both from 50 bytes into the first.
+        // One allocation's pages in order, then pages of two allocations,
+        // both from 50 bytes into the first.
         let mut destinations = [a.clone(), vec![a[0], a[1], b[0]]];
         let (queue, array) = (new_queue(1), status_array(1));
         for pages in &mut destinations {
