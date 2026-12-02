@@ -1071,6 +1071,9 @@ impl State {
         if kind == USER_GROUP_BASE || kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        if kind == victory_shader::emit::USER_FRAME_SECONDS {
+            return crate::exposure_rate::step_bits();
+        }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
@@ -3171,6 +3174,9 @@ impl State {
                 RootType::Other(kind) if kind == victory_shader::emit::USER_DISPATCH_THREADS_X => limit,
                 RootType::Other(kind) if kind == USER_GROUP_COUNT_X => groups_xy[0],
                 RootType::Other(kind) if kind == USER_GROUP_COUNT_Y => groups_xy[1],
+                RootType::Other(kind) if kind == victory_shader::emit::USER_FRAME_SECONDS => {
+                    crate::exposure_rate::step_bits()
+                }
                 // Metal's one-view tables begin at the title's address itself.
                 RootType::Other(kind) if kind == victory_shader::emit::USER_VIEW_BIAS => 0,
                 RootType::Other(kind)

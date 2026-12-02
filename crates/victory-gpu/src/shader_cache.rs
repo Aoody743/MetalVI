@@ -127,7 +127,16 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         // The rectangle pixel and pruned mesh variants are not keyed apart:
         // never cached.
         Some(_) if victory_shader::emit::rect_primitive_varying() || victory_shader::emit::mesh_outputs_keep_active() => translate(container),
-        Some(cache) => cached(cache, build(), container, translate),
+        Some(cache) => {
+            // Only the exposure translation changes when this is enabled.
+            let experiment_build = victory_shader::emit::exposure_realtime_for(container).then(|| {
+                let mut hash = blake3::Hasher::new();
+                hash.update(build());
+                hash.update(b"exposure-frame-seconds-v1");
+                *hash.finalize().as_bytes()
+            });
+            cached(cache, experiment_build.as_ref().unwrap_or_else(|| build()), container, translate)
+        }
         None => translate(container),
     }
 }

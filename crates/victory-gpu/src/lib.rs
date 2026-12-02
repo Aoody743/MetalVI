@@ -31,6 +31,7 @@ mod descriptor_core;
 pub mod device;
 #[cfg(any(windows, test))]
 mod dispatch_dims;
+mod exposure_rate;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;

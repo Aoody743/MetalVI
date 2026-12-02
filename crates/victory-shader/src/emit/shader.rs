@@ -165,6 +165,8 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 pub const USER_GROUP_COUNT_X: u32 = 0x107;
 /// See [`USER_GROUP_COUNT_X`].
 pub const USER_GROUP_COUNT_Y: u32 = 0x108;
+/// Host time between presents, as f32 bits, for the optional exposure experiment.
+pub const USER_FRAME_SECONDS: u32 = 0x109;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

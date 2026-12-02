@@ -90,7 +90,7 @@ fn a_numeric_mask_written_a_dword_at_a_time_keeps_its_high_dword() {
         let dxil = |st: &structure::Structured| {
             let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
             let l = lower::lower_counted(
-                &lower::Parts { native: &native, p: &p, st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 },
+                &lower::Parts { native: &native, p: &p, st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0, exposure_step: None },
                 lower::Counted::No,
             );
             lower::TEST_HOST_WAVE.set(was);
