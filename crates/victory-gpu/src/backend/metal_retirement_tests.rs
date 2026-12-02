@@ -33,17 +33,18 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
             twin: None,
         });
         backend.note_texture_created(bytes);
-        backend.textures.lock().unwrap().insert(key, Some(texture));
+        backend.textures.lock().unwrap().insert(key, Some(texture.clone()));
+        texture
     };
 
     let ordinary = usize::MAX - 1;
-    add(ordinary);
+    drop(add(ordinary));
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
     forget_resource(ordinary);
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial);
 
     let placed = usize::MAX - 2;
-    add(placed);
+    let in_use = add(placed);
     retire_resource_textures(placed);
     forget_resource(placed);
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
@@ -55,6 +56,17 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     }
     sweep_retired();
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
+    {
+        let mut retired = RETIRED.lock().unwrap();
+        assert!(!retired[0].1, "a texture held by another user stays resident");
+        retired[0].0 = Instant::now() - Duration::from_secs(31);
+    }
+    sweep_retired();
+    assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
+    assert_eq!(RETIRED.lock().unwrap().len(), 1);
+    RETIRED.lock().unwrap()[0].0 = Instant::now() - Duration::from_secs(21);
+    drop(in_use);
+    sweep_retired();
     {
         let mut retired = RETIRED.lock().unwrap();
         assert!(retired[0].1);

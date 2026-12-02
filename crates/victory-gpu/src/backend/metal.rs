@@ -670,7 +670,8 @@ pub(crate) static RETIRED_FREED: std::sync::atomic::AtomicU64 = std::sync::atomi
 
 /// Takes `resource`'s Metal texture and views out of the tables (before
 /// the resource is released) into [`RETIRED`]; [`sweep_retired`] takes
-/// them out of the residency set after 20 s and lets them go after 30 s.
+/// them out of the residency set after 20 s once no other Arc holds them,
+/// and lets them go after 30 s.
 pub(crate) fn retire_resource_textures(resource: usize) {
     let Some(Some(b)) = BACKEND.get() else { return };
     let texture = b.textures.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource).flatten();
@@ -686,14 +687,18 @@ pub(crate) fn retire_resource_textures(resource: usize) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((std::time::Instant::now(), false, objects, texture.into_iter().collect()));
 }
 
-/// Retired Metal objects 20 s old leave the residency set, 30 s old are
-/// let go (`placed_evict`'s sweep, every 10 s).
+/// Retired Metal objects at least 20 s old leave the residency set once no
+/// other Arc holds their textures; at 30 s they are let go (`placed_evict`'s
+/// sweep, every 10 s).
 pub(crate) fn sweep_retired() {
     let Some(Some(b)) = BACKEND.get() else { return };
     let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     let mut handles = Vec::new();
     for (at, out, _, textures) in retired.iter_mut() {
-        if !*out && at.elapsed().as_secs() >= 20 {
+        // A recorded operation may still hold the texture past the age gate.
+        if !*out && at.elapsed().as_secs() >= 20
+            && textures.iter().all(|texture| Arc::strong_count(texture) == 1)
+        {
             *out = true;
             for t in textures.iter() {
                 handles.push(t.texture.handle());
