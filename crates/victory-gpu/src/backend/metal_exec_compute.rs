@@ -94,6 +94,15 @@ pub(crate) fn external_phase_name() -> &'static str {
         56 => "placed: create resource",
         57 => "placed: resource bookkeeping",
         58 => "placed: texture entry",
+        60 => "texture entry: refill partial",
+        61 => "texture entry: view cache lookup",
+        62 => "texture entry: view allocation gate",
+        63 => "texture entry: texture lookup",
+        64 => "texture entry: texture allocation gate",
+        65 => "texture entry: make texture",
+        66 => "texture entry: texture refill",
+        67 => "texture entry: texture bind",
+        68 => "texture entry: make view",
         _ => "inactive",
     }
 }

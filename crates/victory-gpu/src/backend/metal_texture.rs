@@ -440,6 +440,7 @@ impl MetalBackend {
     /// textures, filled) on first use.
     pub(crate) fn texture_for(&self, r: This) -> Option<Arc<MetalTexture>> {
         let key = r as usize;
+        super::metal::exec_compute::external_phase_detail(63);
         // Unlock before the refill: it locks `textures` again, and a guard
         // in an `if let` scrutinee lives through the then-block (edition
         // 2024 too). Held there, a dirty partly filled texture deadlocked
@@ -450,10 +451,12 @@ impl MetalBackend {
         let cached = if let Some(cached) = lookup() {
             cached
         } else {
+            super::metal::exec_compute::external_phase_detail(64);
             let (texture, reused) = self.texture_allocations.with(key, || {
                 if let Some(cached) = lookup() {
                     return (cached, true);
                 }
+                super::metal::exec_compute::external_phase_detail(65);
                 let made = self.make_texture(r).map(Arc::new);
                 self.textures.lock().unwrap_or_else(|e| e.into_inner()).insert(key, made.clone());
                 (made, false)
@@ -464,7 +467,9 @@ impl MetalBackend {
             texture
         };
         if let Some(t) = &cached {
+            super::metal::exec_compute::external_phase_detail(66);
             self.maybe_refill_partial(key);
+            super::metal::exec_compute::external_phase_detail(67);
             self.tvm_bind(t, key);
         }
         cached
@@ -930,6 +935,7 @@ impl MetalBackend {
         if unordered {
             super::metal_draw::note_write(r as usize, 5);
         }
+        super::metal::exec_compute::external_phase_detail(60);
         self.maybe_refill_partial(r as usize);
         self.cached_texture_entry(key, || {
             let t = self.texture_for(r)?;
@@ -937,6 +943,7 @@ impl MetalBackend {
                 // TVM: shader UAV write through this texture view.
                 texture_version::mark_dirty(t.texture.handle() as usize, WriterClass::GpuUav, r as u64);
             }
+            super::metal::exec_compute::external_phase_detail(68);
             self.make_entry_or_sink(&t, words, unordered)
         })
     }
@@ -947,9 +954,11 @@ impl MetalBackend {
         allocate: impl FnOnce() -> Option<(victory_metal::Object, DescriptorEntry)>,
     ) -> Option<DescriptorEntry> {
         let lookup = || self.views.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(_, entry)| *entry);
+        super::metal::exec_compute::external_phase_detail(61);
         if let Some(entry) = lookup() {
             return Some(entry);
         }
+        super::metal::exec_compute::external_phase_detail(62);
         self.view_allocations.with(key, || {
             if let Some(entry) = lookup() {
                 return Some(entry);
