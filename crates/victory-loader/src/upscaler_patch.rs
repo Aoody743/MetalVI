@@ -9,8 +9,6 @@
 //! (`VICTORY_FIDELITYFX_DIR`: a PC build of it that has an upscaler for the
 //! host GPU), so with `--console series-s` the world is black
 //! (VIctory-macOS #172).
-//! MetalVI's launcher currently calls this only with the explicit experimental
-//! setting `VICTORY_UPSCALER_PATCH=1`; its default path is unchanged.
 //!
 //! fxceless/victory-fork#798 found the two functions that make the choice,
 //! the chooser and the copy of it the per-frame size query uses, and makes
