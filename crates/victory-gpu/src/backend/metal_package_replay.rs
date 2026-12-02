@@ -1165,6 +1165,7 @@ pub(crate) fn replay(m: &MetalBackend, pkg: &Package, opts: &Options) -> Result<
         match crate::backend::metal_texture::alias_view(&s.texture, victory_metal::sys::WMTPixelFormat(def.pixel), type_, s.mips, s.slices) {
             Some(texture) => {
                 let t = Arc::new(crate::backend::metal_texture::MetalTexture {
+                    _parent: None,
                     bytes: 0,
                     texture,
                     pixel: victory_metal::sys::WMTPixelFormat(def.pixel),

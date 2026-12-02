@@ -34,7 +34,7 @@ fn depth_writing_pipeline_without_a_depth_target_draws_with_depth_off() {
     desc.format = 41;
     desc.sample_count = 1;
     let key = 7usize;
-    let t = Arc::new(MetalTexture { bytes: 0, companion: Default::default(), twin: None, texture, pixel: P::WMTPixelFormatR32Float, desc, mips: 1, slices: 1 });
+    let t = Arc::new(MetalTexture { _parent: None, bytes: 0, companion: Default::default(), twin: None, texture, pixel: P::WMTPixelFormatR32Float, desc, mips: 1, slices: 1 });
     backend.textures.lock().unwrap().insert(key, Some(t.clone()));
     let colour = backend.attachment(key as crate::object::This, 41, 0, 0, false).unwrap();
     let lib = backend

@@ -810,7 +810,7 @@ fn texture(m: &MetalBackend, key: usize, format: u32, pixel: victory_metal::sys:
     // SAFETY: ResourceDesc is an integer-only C record.
     let mut desc: crate::resource::ResourceDesc = unsafe { std::mem::zeroed() };
     (desc.width, desc.height, desc.dimension, desc.format, desc.sample_count) = (4, 4, 3, format, 1);
-    let t = Arc::new(crate::backend::metal_texture::MetalTexture { bytes: 0, companion: Default::default(), twin: None, texture, pixel, desc, mips: 1, slices: 1 });
+    let t = Arc::new(crate::backend::metal_texture::MetalTexture { _parent: None, bytes: 0, companion: Default::default(), twin: None, texture, pixel, desc, mips: 1, slices: 1 });
     m.textures.lock().unwrap().insert(key, Some(t.clone()));
     t
 }

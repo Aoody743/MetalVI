@@ -52,7 +52,7 @@ fn read(backend: &MetalBackend, dxgi: u32, texels: &[u16]) -> Vec<[f32; 4]> {
     desc.mip_levels = 1;
     desc.format = dxgi;
     desc.sample_count = 1;
-    let t = MetalTexture { bytes: 0, texture: texture.clone(), pixel: pixel_format(dxgi).unwrap(), desc, mips: 1, slices: 1, companion: Default::default(), twin: None };
+    let t = MetalTexture { _parent: None, bytes: 0, texture: texture.clone(), pixel: pixel_format(dxgi).unwrap(), desc, mips: 1, slices: 1, companion: Default::default(), twin: None };
     let (view, _) = make_texture_entry(&t, None, false).expect("a view");
     let view = victory_metal::texture::Texture::from_object(view);
     let cb = backend.queue.command_buffer().unwrap();

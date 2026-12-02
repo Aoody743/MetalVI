@@ -361,6 +361,7 @@ fn depth_resource_views_use_only_compatible_formats() {
     let mut desc: ResourceDesc = unsafe { std::mem::zeroed() };
     desc.format = 28; // Title format appears to be color; the Metal backing is depth.
     let mut t = MetalTexture {
+        _parent: None,
         bytes: 0,
         texture: texture(&device, pixel, false),
         pixel,
@@ -389,6 +390,7 @@ fn depth_resource_views_use_only_compatible_formats() {
     assert_eq!(super::super::metal_texture::view_format_plane(&t, 21, 1), Pixel::WMTPixelFormatX32_Stencil8);
     let pixel = Pixel::WMTPixelFormatDepth32Float;
     let plain = MetalTexture {
+        _parent: None,
         bytes: 0,
         texture: texture(&device, pixel, false),
         pixel,
@@ -419,6 +421,7 @@ fn stand_in_and_packed_texture_views_use_only_compatible_formats() {
         })
         .unwrap();
     let t_stand_in = MetalTexture {
+        _parent: None,
         bytes: 0,
         texture: tex_stand_in.clone(),
         pixel: Pixel::WMTPixelFormatRGBA8Unorm,
@@ -470,6 +473,7 @@ fn stand_in_and_packed_texture_views_use_only_compatible_formats() {
         })
         .unwrap();
     let t_packed = MetalTexture {
+        _parent: None,
         bytes: 0,
         texture: tex_packed,
         pixel: Pixel::WMTPixelFormatA1BGR5Unorm,
@@ -520,7 +524,7 @@ fn depth_and_stencil_views_read_their_planes() {
     desc.height = 4;
     desc.dimension = 3;
     desc.sample_count = 1;
-    let t = MetalTexture { bytes: 0, texture: tex, pixel, desc, mips: 1, slices: 1, companion: Default::default(), twin: None };
+    let t = MetalTexture { _parent: None, bytes: 0, texture: tex, pixel, desc, mips: 1, slices: 1, companion: Default::default(), twin: None };
     let depth = device.compute_pipeline_msl(
         "#include <metal_stdlib>\nusing namespace metal;\nkernel void rd(depth2d<float> d [[texture(0)]], device float *o [[buffer(0)]]) { o[0] = d.read(uint2(1, 1)); }",
         "rd").unwrap();

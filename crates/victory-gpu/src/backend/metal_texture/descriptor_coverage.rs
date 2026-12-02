@@ -160,6 +160,7 @@ fragment float4 f(float4 p [[position]], uint s [[sample_id]]) {
     desc.sample_count = samples;
     desc.flags = if ms { 1 } else { 4 };
     Ok(MetalTexture {
+        _parent: None,
         bytes: 0,
         texture,
         desc,

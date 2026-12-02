@@ -451,7 +451,7 @@ mod draws {
             desc.dimension = 3;
             desc.format = format;
             desc.sample_count = 1;
-            let t = Arc::new(MetalTexture { bytes: 0, companion: Default::default(), twin: None, texture, pixel: P::WMTPixelFormatR32Float, desc, mips: 1, slices: 1 });
+            let t = Arc::new(MetalTexture { _parent: None, bytes: 0, companion: Default::default(), twin: None, texture, pixel: P::WMTPixelFormatR32Float, desc, mips: 1, slices: 1 });
             backend.textures.lock().unwrap().insert(key, Some(t.clone()));
             t
         };

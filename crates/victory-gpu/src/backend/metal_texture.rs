@@ -69,6 +69,8 @@ fn fail(why: &'static str, d: Option<&ResourceDesc>, words: Option<&[u32]>) {
 }
 
 pub(crate) struct MetalTexture {
+    /// Alias views share their source allocation and keep it resident.
+    pub(crate) _parent: Option<Arc<MetalTexture>>,
     pub(crate) texture: Texture,
     pub(crate) pixel: WMTPixelFormat,
     pub(crate) desc: ResourceDesc,
@@ -87,6 +89,21 @@ pub(crate) struct MetalTexture {
 }
 
 impl MetalTexture {
+    pub(crate) fn alias_view_of(source: Arc<MetalTexture>, desc: ResourceDesc, pixel: WMTPixelFormat, type_: WMTTextureType) -> Option<Self> {
+        let texture = alias_view(&source.texture, pixel, type_, source.mips, source.slices)?;
+        Some(Self {
+            _parent: Some(source.clone()),
+            texture,
+            pixel,
+            desc,
+            mips: source.mips,
+            slices: source.slices,
+            bytes: 0,
+            companion: Default::default(),
+            twin: None,
+        })
+    }
+
     pub(crate) fn depth_companion(&self, device: &victory_metal::Device, dsv: u32) -> Option<super::metal_depth::DepthCompanion> {
         use super::metal_depth::DepthCompanion;
         let pixel = DepthCompanion::format(self.pixel)?;
@@ -570,6 +587,7 @@ impl MetalBackend {
             None
         };
         let t = MetalTexture {
+            _parent: None,
             texture,
             pixel,
             desc: d,
@@ -620,11 +638,11 @@ impl MetalBackend {
             _ if d.depth_or_array_size > 1 => WMTTextureType::WMTTextureType2DArray,
             _ => WMTTextureType::WMTTextureType2D,
         };
-        let Some(view) = alias_view(&s.texture, pixel, type_, s.mips, s.slices) else {
+        let Some(alias) = MetalTexture::alias_view_of(s.clone(), *d, pixel, type_) else {
             fail("alias view", Some(d), None);
             return None;
         };
-        self.add_resident(&[view.handle()]);
+        self.add_resident(&[alias.texture.handle()]);
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 16 || n.is_power_of_two() {
@@ -638,7 +656,7 @@ impl MetalBackend {
                 "Metal: a texture placed over a shader-written one is a view of it"
             );
         }
-        Some(MetalTexture { texture: view, pixel, desc: *d, mips: s.mips, slices: s.slices, bytes: 0, companion: Default::default(), twin: None })
+        Some(alias)
     }
 
     /// The title rewrote the memory of a title-filled texture (the D3D12

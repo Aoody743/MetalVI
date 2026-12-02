@@ -91,6 +91,7 @@ fn twin_case(format: u32) {
     let depth = texture(&backend, P::WMTPixelFormatDepth32Float_Stencil8, 1 | 2 | 4 | 0x10);
     let twin = Arc::new(StencilTwin::new(&backend.device, &depth, &d, 1, 1).unwrap());
     let t = Arc::new(MetalTexture {
+        _parent: None,
         bytes: 0,
         texture: depth,
         pixel: P::WMTPixelFormatDepth32Float_Stencil8,
@@ -102,6 +103,7 @@ fn twin_case(format: u32) {
     });
     backend.textures.lock().unwrap().insert(1, Some(t.clone()));
     let colour = Arc::new(MetalTexture {
+        _parent: None,
         bytes: 0,
         texture: texture(&backend, P::WMTPixelFormatR32Float, 1 | 4 | 0x10),
         pixel: P::WMTPixelFormatR32Float,

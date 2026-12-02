@@ -764,7 +764,7 @@ fn title_texture(backend: &MetalBackend, key: usize, format: u32, flags: u32, pi
         })
         .unwrap();
     backend.add_resident(&[texture.handle()]);
-    let t = Arc::new(crate::backend::metal_texture::MetalTexture { bytes: 0, texture, pixel, desc, mips: 1, slices: 1, companion: Default::default(), twin: None });
+    let t = Arc::new(crate::backend::metal_texture::MetalTexture { _parent: None, bytes: 0, texture, pixel, desc, mips: 1, slices: 1, companion: Default::default(), twin: None });
     backend.textures.lock().unwrap().insert(key, Some(t.clone()));
     t
 }
@@ -1350,7 +1350,7 @@ fn package_textures_go_through_stencil_twins() {
             })
             .unwrap();
         let twin = Arc::new(StencilTwin::new(&backend.device, &depth, &d, 1, 1).unwrap());
-        crate::backend::metal_texture::MetalTexture { bytes: 0, texture: depth, pixel: P::WMTPixelFormatDepth32Float_Stencil8, desc: d, mips: 1, slices: 1, companion: Default::default(), twin: Some(twin) }
+        crate::backend::metal_texture::MetalTexture { _parent: None, bytes: 0, texture: depth, pixel: P::WMTPixelFormatDepth32Float_Stencil8, desc: d, mips: 1, slices: 1, companion: Default::default(), twin: Some(twin) }
     };
     // Classes (x + y) % 4 × 0x37800080 and mask 5 / 3, as the title's resolve writes them.
     let unit = f32::from_bits(0x3780_0080);

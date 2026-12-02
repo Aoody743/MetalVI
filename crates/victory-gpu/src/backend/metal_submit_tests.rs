@@ -136,6 +136,7 @@ fn texture_for_refills_a_dirty_partial_texture_without_deadlock() {
     rdesc.sample_count = 1;
     const KEY: usize = 0x7e57_0001;
     backend.textures.lock().unwrap().insert(KEY, Some(Arc::new(crate::backend::metal_texture::MetalTexture {
+        _parent: None,
         bytes: 0,
         companion: Default::default(),
         twin: None,

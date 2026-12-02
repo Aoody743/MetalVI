@@ -21,11 +21,15 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     let bytes = 4096;
 
     let add = |key| {
-        let texture = backend.device.new_texture(&TextureDescriptor::default()).unwrap();
+        let texture = backend.device.new_texture(&TextureDescriptor {
+            usage: victory_metal::sys::WMTTextureUsage(1 | 0x10),
+            ..Default::default()
+        }).unwrap();
         backend.add_resident(&[texture.handle()]);
         // SAFETY: ResourceDesc consists solely of integer fields.
         let desc: ResourceDesc = unsafe { std::mem::zeroed() };
         let texture = Arc::new(MetalTexture {
+            _parent: None,
             pixel: texture.pixel_format(),
             texture,
             desc,
@@ -81,6 +85,12 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
         offset: 0,
         width: 1,
     };
+    let alias = MetalTexture::alias_view_of(
+        in_use.clone(),
+        in_use.desc,
+        in_use.pixel,
+        victory_metal::sys::WMTTextureType::WMTTextureType2D,
+    ).expect("alias view");
     drop(in_use);
     retire_resource_textures(placed);
     forget_resource(placed);
@@ -111,6 +121,9 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     sweep_retired();
     assert_eq!(retired_texture_census(), (bytes, bytes, 0));
     drop(readback);
+    sweep_retired();
+    assert_eq!(retired_texture_census(), (bytes, bytes, 0));
+    drop(alias);
     sweep_retired();
     assert_eq!(retired_texture_census(), (0, 0, bytes));
     {

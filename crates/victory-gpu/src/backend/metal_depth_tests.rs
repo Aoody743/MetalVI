@@ -42,6 +42,7 @@ fn check_alias(colour_format: P, depth: P, low: u32, high: u32, mid: u32) {
         ..Default::default()
     };
     let colour = MetalTexture {
+        _parent: None,
         bytes: 0,
         texture: device.new_texture(&desc).unwrap(),
         pixel: colour_format,

@@ -1278,7 +1278,7 @@ pub(crate) fn make_texture(m: &MetalBackend, def: &TexDef) -> Result<MetalTextur
     } else {
         None
     };
-    Ok(MetalTexture { bytes: 0, texture, pixel: WMTPixelFormat(def.pixel), desc: def.desc, mips: def.mips, slices: def.slices, companion: Default::default(), twin })
+    Ok(MetalTexture { _parent: None, bytes: 0, texture, pixel: WMTPixelFormat(def.pixel), desc: def.desc, mips: def.mips, slices: def.slices, companion: Default::default(), twin })
 }
 
 /// What the record side knows of the backend's textures this run.
