@@ -1316,8 +1316,8 @@ pub(crate) fn diag_line(counts: &[(u32, u32)]) -> String {
         .iter()
         .filter(|c| c.0 >= DIAG_LOOPS && (c.0 - DIAG_LOOPS).is_multiple_of(DIAG_LOOP_DWORDS))
         .map(|&(d, n)| {
-            let values: Vec<String> = (2..DIAG_LOOP_DWORDS).map(|i| format!("{:#x}", get(d + i))).collect();
-            format!("loop{}:{n}@{:#x}[{}]", (d - DIAG_LOOPS) / DIAG_LOOP_DWORDS, get(d + 1), values.join(" "))
+            let values: Vec<String> = (2..DIAG_LOOP_DWORDS - 2).map(|i| format!("{:#x}", get(d + i))).collect();
+            format!("loop{}:{n}@{:#x}[{}] loop_checks={} total_checks={}", (d - DIAG_LOOPS) / DIAG_LOOP_DWORDS, get(d + 1), values.join(" "), get(d + DIAG_LOOP_DWORDS - 2), get(d + DIAG_LOOP_DWORDS - 1))
         })
         .collect();
     let sites: Vec<String> = counts.iter().filter(|c| (DIAG_SITES..DIAG_LOOPS).contains(&c.0)).map(|&(d, n)| format!("{}:{n}", d - DIAG_SITES)).collect();
