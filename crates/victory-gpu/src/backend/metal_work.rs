@@ -415,18 +415,50 @@ fn learn_draw_ops(ops: &[Arc<MetalOp>], ns: u64) {
 /// buffer was estimated at 12 ms). The longest solo whole-buffer time seen
 /// for the pipeline is a lower bound the linear model cannot erode: a program
 /// once measured alone at N ms cannot be planned below N ms per dispatch.
-static DIRECT_SOLO_MAX_NS: std::sync::Mutex<Option<HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+#[derive(Default)]
+struct DirectCost {
+    max_solo_ns: u64,
+    suspect: bool,
+}
+
+static DIRECT_SOLO_MAX_NS: std::sync::Mutex<Option<HashMap<usize, DirectCost>>> = std::sync::Mutex::new(None);
 
 fn direct_solo_max(cell: &AtomicU64) -> Option<u64> {
-    DIRECT_SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?
-        .get(&(std::ptr::from_ref(cell) as usize)).copied()
+    let map = DIRECT_SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner());
+    let cost = map.as_ref()?.get(&(std::ptr::from_ref(cell) as usize))?;
+    Some(if cost.suspect { cost.max_solo_ns.max(WINDOW_NS) } else { cost.max_solo_ns })
 }
 
 fn learn_direct_solo(cell: &AtomicU64, ns: u64) {
     if ns == 0 { return; }
     let mut map = DIRECT_SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry(std::ptr::from_ref(cell) as usize).or_default();
-    *e = (*e).max(ns);
+    e.max_solo_ns = e.max_solo_ns.max(ns);
+    e.suspect = false;
+}
+
+/// An over-fuse mixed buffer cannot identify the slow pipeline. Give each
+/// direct dispatch a solo observation before allowing it to share again.
+fn suspect_direct(ops: &[Arc<MetalOp>]) {
+    let mut map = DIRECT_SOLO_MAX_NS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut newly = 0;
+    for op in ops {
+        if let MetalOp::Dispatch(c) = &**op {
+            let entry = map.get_or_insert_with(HashMap::new)
+                .entry(std::ptr::from_ref(&c.pso.cost_ns) as usize)
+                .or_default();
+            newly += usize::from(!std::mem::replace(&mut entry.suspect, true));
+        }
+    }
+    drop(map);
+    if newly != 0 {
+        tracing::warn!(newly, what = %super::inflight::describe(ops),
+            "Metal: direct dispatches in an over-fuse buffer will run alone for measurement");
+    }
+}
+
+fn needs_direct_solo(ns: u64, fuse_ns: u64, shared: usize, ops: usize) -> bool {
+    fuse_ns != 0 && ns > fuse_ns && (shared > 1 || ops > 1)
 }
 
 /// Direct dispatch cost on the timeline: per-unit cost times units, floored by
@@ -530,6 +562,9 @@ pub(super) static OVERRUNS: AtomicU64 = AtomicU64::new(0);
 /// still judges the whole command buffer against its estimate.
 pub(super) fn observe(ops: &[Arc<MetalOp>], seen: victory_metal::exec::Observed) {
     let ns = seen.gpu_ns;
+    if needs_direct_solo(ns, super::fuse_limit_ns(), seen.shared, ops.len()) {
+        suspect_direct(ops);
+    }
     // (A failed command buffer is logged below whether shared or not.)
     if seen.shared > 1 && ns != 0 {
         observe_shared(ops, ns, seen.estimate_ns);
@@ -1097,6 +1132,28 @@ fn direct_dispatch_floored_by_longest_solo_time() {
     // An unlearned cell still takes the whole window bootstrap.
     let fresh = AtomicU64::new(0);
     assert_eq!(direct_timeline_ns_test(&fresh, 4608), WINDOW_NS);
+}
+
+#[test]
+fn over_fuse_mixed_direct_dispatches_wait_for_a_solo_sample() {
+    static CELL: AtomicU64 = AtomicU64::new(1);
+    let fuse = 250_000_000;
+    assert!(!needs_direct_solo(fuse, fuse, 1, 2));
+    assert!(!needs_direct_solo(fuse + 1, 0, 1, 2));
+    assert!(!needs_direct_solo(fuse + 1, fuse, 1, 1));
+    assert!(needs_direct_solo(fuse + 1, fuse, 1, 2));
+    assert!(needs_direct_solo(fuse + 1, fuse, 2, 1));
+
+    learn_direct_solo(&CELL, 30_000);
+    {
+        let mut map = DIRECT_SOLO_MAX_NS.lock().unwrap();
+        map.as_mut().unwrap().get_mut(&(std::ptr::from_ref(&CELL) as usize)).unwrap().suspect = true;
+    }
+    let isolated = direct_timeline_ns(&CELL, 1);
+    assert_eq!(isolated, WINDOW_NS);
+    assert_eq!(fit_packed([(isolated, false), (20_000, false)].into_iter(), Guard::DEFAULT.pack_ns), 1);
+    learn_direct_solo(&CELL, 3_000_000);
+    assert_eq!(direct_timeline_ns(&CELL, 1), 3_000_000);
 }
 
 /// The m41 runaway chunk (seq=49066) replayed at the cost-model level:
