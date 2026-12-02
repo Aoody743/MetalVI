@@ -842,6 +842,9 @@ extern "system" fn present(
         let _split = crate::backend::metal_split::scope(crate::backend::metal_split::B::Present);
         present_frame(this, planes, plane_parameters, parameters)
     };
+    if hr >= 0 {
+        crate::exposure_rate::presented();
+    }
     // The frame split: one frame ends with its present.
     if crate::backend::metal_split::on() {
         #[cfg(windows)]

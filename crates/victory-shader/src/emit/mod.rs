@@ -148,7 +148,7 @@ pub use shader::{
     DIAG_LOOP_DWORDS, DIAG_LOOP_VALUES, DIAG_LOOPS, DIAG_LOOPS_MAX, DIAG_SITES, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE,
     SAMPLER_SPACE, SLOT_ATTR_SCRATCH, SLOT_ATTR_TABLE, SLOT_DIAG, SLOT_FAULTS, SLOT_MEMORY, SLOT_PRIM_IBO,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDES_DWORDS, STRIDES_VIEW_ADDRESSES, SLOT_WAVE_SCRATCH, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
-    USER_GROUP_BASE, USER_GROUP_COUNT_X, USER_GROUP_COUNT_Y, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
+    USER_FRAME_SECONDS, USER_GROUP_BASE, USER_GROUP_COUNT_X, USER_GROUP_COUNT_Y, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
     USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, WAVE_SCRATCH_GROUP_DWORDS,
     set_view_heap_limit, view_heap_limit,
 };
@@ -343,6 +343,29 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
         && c.digest == water_tile_slots::CONTAINER
         && water_tile_slots::on()
         && water_tile_slots::rewrite(native)
+}
+
+// PS_CalculateExposure from the known title build.
+const EXPOSURE_DIGEST: [u8; 16] = [
+    0x6f, 0xfc, 0x13, 0xe5, 0xa9, 0xd2, 0x51, 0x73,
+    0x70, 0x79, 0x2f, 0x47, 0xd5, 0x5a, 0xa9, 0x07,
+];
+
+fn exposure_enabled(digest: &[u8]) -> bool {
+    digest == EXPOSURE_DIGEST
+        && std::env::var("VICTORY_EXPOSURE_REALTIME")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether the optional exposure translation changes this container.
+pub fn exposure_realtime_for(container: &[u8]) -> bool {
+    container.starts_with(b"DXBC")
+        && container.get(4..20).is_some_and(exposure_enabled)
+}
+
+fn exposure_step(c: &Container) -> Option<u32> {
+    exposure_enabled(&c.digest).then_some(0x3a4)
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -778,6 +801,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        exposure_step: exposure_step(c),
     })?;
     let wave_size = l.wave_size;
     LAST_WAVE.set(wave_size);
@@ -986,6 +1010,23 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    #[ignore = "requires a locally captured exposure shader"]
+    fn exposure_fixture_uses_frame_seconds_only_when_enabled() {
+        let path = std::env::var_os("EXPOSURE_SHADER_PATH").expect("set EXPOSURE_SHADER_PATH");
+        let bytes = std::fs::read(path).unwrap();
+        let shader = super::translate(&bytes).unwrap();
+        let reads = shader.user_data.iter()
+            .filter(|u| u.root == crate::native::RootType::Other(super::USER_FRAME_SECONDS))
+            .count();
+        let expected = usize::from(std::env::var("VICTORY_EXPOSURE_REALTIME").as_deref() == Ok("1"));
+        assert_eq!(reads, expected);
+        assert_eq!(usize::from(super::exposure_realtime_for(&bytes)), expected);
+        let mut other = bytes;
+        other[4] ^= 1;
+        assert!(!super::exposure_realtime_for(&other));
+    }
 
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
@@ -1599,6 +1640,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            exposure_step: None,
         })
         .unwrap();
         let mut dxil = l.dxil;

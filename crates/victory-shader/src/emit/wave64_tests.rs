@@ -115,6 +115,7 @@ fn lowered_counted(
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        exposure_step: None,
     }, counted);
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;

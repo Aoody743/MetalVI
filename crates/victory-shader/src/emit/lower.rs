@@ -84,6 +84,8 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Constant-buffer byte replaced by the host's elapsed frame time.
+    pub exposure_step: Option<u32>,
 }
 
 enum Stop {
@@ -6849,6 +6851,14 @@ impl<'a> Lower<'a> {
         };
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
+            if matches!(kind, Some(u) if u.kind == ResourceType::Cbv && u.root == RootType::Table)
+                && constant.and_then(|base| base.checked_add(4 * k)) == self.x.exposure_step
+                && self.x.exposure_step.is_some()
+            {
+                let seconds = self.host_word(RootType::Other(super::shader::USER_FRAME_SECONDS), 0, 0);
+                self.write(inst, Reg::S(code + k as u8), seconds, None);
+                continue;
+            }
             let x = match constant {
                 Some(base) => {
                     let byte = base + 4 * k;
