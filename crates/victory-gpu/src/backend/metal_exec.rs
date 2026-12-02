@@ -151,6 +151,8 @@ fn timeline() -> Option<&'static Timeline> {
 fn stall_watch() {
     let _ = std::thread::Builder::new().name("metal-timeline-stall-watch".into()).spawn(|| {
         let mut told: Option<std::time::Instant> = None;
+        let mut frame = crate::frame::current();
+        let mut frame_changed = std::time::Instant::now();
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let Some(t) = TIMELINE.get().and_then(Option::as_ref) else { continue };
@@ -159,7 +161,14 @@ fn stall_watch() {
             }
             let (idle, busy) = t.stall();
             let waits = crate::fence::cpu_waits(Duration::from_secs(5));
-            if (!busy || idle < Duration::from_secs(5)) && waits.is_empty() {
+            let current_frame = crate::frame::current();
+            if current_frame != frame {
+                frame = current_frame;
+                frame_changed = std::time::Instant::now();
+            }
+            let frame_idle = frame_changed.elapsed();
+            let no_frames = frame > 0 && frame_idle >= Duration::from_secs(10);
+            if (!busy || idle < Duration::from_secs(5)) && waits.is_empty() && !no_frames {
                 told = None;
                 continue;
             }
@@ -167,10 +176,12 @@ fn stall_watch() {
                 continue;
             }
             told = Some(std::time::Instant::now());
-            let report = if busy { t.report(Duration::from_millis(500)) } else { "no work held".to_owned() };
+            let report = if busy || no_frames { t.report(Duration::from_millis(500)) } else { "no work held".to_owned() };
             tracing::warn!(
                 idle_ms = idle.as_millis() as u64,
-                frame = crate::frame::current(),
+                frame,
+                frame_idle_ms = frame_idle.as_millis() as u64,
+                busy,
                 builder = crate::pipeline::builder_on(),
                 timeline = %report,
                 external_phase = super::metal::exec_compute::external_phase_name(),
