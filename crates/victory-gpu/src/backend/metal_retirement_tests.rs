@@ -1,0 +1,69 @@
+//! Run in a dedicated test process with Metal available: the backend and
+//! retirement queue are process-wide.
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::{BACKEND, MetalBackend, RETIRED, forget_resource, retire_resource_textures, sweep_retired};
+use crate::backend::metal_texture::MetalTexture;
+use crate::resource::ResourceDesc;
+use victory_metal::texture::TextureDescriptor;
+
+#[test]
+#[ignore = "requires a dedicated process and a Metal device"]
+fn retired_texture_bytes_are_released_once_after_retirement() {
+    assert!(victory_metal::sys::available(), "victorymetal bridge is unavailable");
+    let _pool = victory_metal::Pool::new();
+    let backend = BACKEND.get_or_init(|| Some(MetalBackend::new().unwrap())).as_ref().unwrap();
+    let initial = backend.texture_budget.lock().unwrap().live;
+    let bytes = 4096;
+
+    let add = |key| {
+        let texture = backend.device.new_texture(&TextureDescriptor::default()).unwrap();
+        backend.add_resident(&[texture.handle()]);
+        // SAFETY: ResourceDesc consists solely of integer fields.
+        let desc: ResourceDesc = unsafe { std::mem::zeroed() };
+        let texture = Arc::new(MetalTexture {
+            pixel: texture.pixel_format(),
+            texture,
+            desc,
+            mips: 1,
+            slices: 1,
+            bytes,
+            companion: Default::default(),
+            twin: None,
+        });
+        backend.note_texture_created(bytes);
+        backend.textures.lock().unwrap().insert(key, Some(texture));
+    };
+
+    let ordinary = usize::MAX - 1;
+    add(ordinary);
+    assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
+    forget_resource(ordinary);
+    assert_eq!(backend.texture_budget.lock().unwrap().live, initial);
+
+    let placed = usize::MAX - 2;
+    add(placed);
+    retire_resource_textures(placed);
+    forget_resource(placed);
+    assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
+
+    {
+        let mut retired = RETIRED.lock().unwrap();
+        assert_eq!(retired.len(), 1);
+        retired[0].0 = Instant::now() - Duration::from_secs(21);
+    }
+    sweep_retired();
+    assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
+    {
+        let mut retired = RETIRED.lock().unwrap();
+        assert!(retired[0].1);
+        retired[0].0 = Instant::now() - Duration::from_secs(31);
+    }
+    sweep_retired();
+    assert!(RETIRED.lock().unwrap().is_empty());
+    assert_eq!(backend.texture_budget.lock().unwrap().live, initial);
+    sweep_retired();
+    assert_eq!(backend.texture_budget.lock().unwrap().live, initial);
+    backend.commit_residency();
+}
