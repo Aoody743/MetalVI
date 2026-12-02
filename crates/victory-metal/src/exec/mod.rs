@@ -90,7 +90,7 @@ pub mod ring;
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -892,8 +892,6 @@ struct Inner {
     /// The last time anything moved: work started or committed, a
     /// completion, host work finished ([`Config::encoder_stall_ms`]).
     progress_at: Mutex<Instant>,
-    /// Last encoder step phase, available even when the encoder cannot answer.
-    encoder_phase: AtomicU8,
     /// Tests: run on the encoder thread between an asynchronous commit and
     /// its bookkeeping ([`Encoder::enqueued`]).
     #[cfg(test)]
@@ -1376,7 +1374,6 @@ impl Timeline {
             commits: Mutex::new((0, vec![0; n])),
             commits_changed: Condvar::new(),
             progress_at: Mutex::new(Instant::now()),
-            encoder_phase: AtomicU8::new(0),
             #[cfg(test)]
             after_commit: Mutex::new(None),
             flying: Mutex::new(Vec::new()),
@@ -1707,16 +1704,7 @@ impl Timeline {
                 format!("queue {q}: in_flight={} oldest_ms={oldest:?}", lock(&qs.in_flight).0)
             })
             .collect();
-        let phase = match self.inner.encoder_phase.load(Ordering::Relaxed) {
-            1 => "selecting work",
-            2 => "host work",
-            3 => "segment before callbacks",
-            4 => "prepare hook",
-            5 => "encoding",
-            6 => "commit gate and commit",
-            _ => "outside a queue step",
-        };
-        format!("the encoder thread did not answer within {} ms (phase: {phase}); {}", timeout.as_millis(), flights.join("; "))
+        format!("the encoder thread did not answer within {} ms (busy: encoding, a prepare hook or host work); {}", timeout.as_millis(), flights.join("; "))
     }
 
     /// Command buffers in flight per queue.
@@ -2432,13 +2420,6 @@ impl Encoder {
     /// space allow. Whether anything moved.
     fn step(&mut self, q: QueueId) -> bool {
         let inner = self.inner.clone();
-        struct PhaseGuard<'a>(&'a AtomicU8);
-        impl Drop for PhaseGuard<'_> {
-            fn drop(&mut self) { self.0.store(0, Ordering::Relaxed); }
-        }
-        let phase = &inner.encoder_phase;
-        phase.store(1, Ordering::Relaxed);
-        let _phase = PhaseGuard(phase);
         let cfg = &inner.cfg;
         let qs = &inner.queues[q];
         let lanes = self.lanes[q].len();
@@ -2496,7 +2477,6 @@ impl Encoder {
         inner.progressed();
         if front_host {
             self.unblock(q);
-            phase.store(2, Ordering::Relaxed);
             return self.host(q, i);
         }
         let gpu_at: Vec<usize> = gpu_waits.iter().map(|w| w.3).collect();
@@ -2541,13 +2521,11 @@ impl Encoder {
         }
         let writers: Vec<Writer> = lanes_of.iter().map(|&l| Writer::Queue(q, self.lanes[q][l].key)).collect();
         let callbacks = Instant::now();
-        phase.store(3, Ordering::Relaxed);
         for s in &mut segs {
             if let Some(f) = s.before.take() {
                 f();
             }
         }
-        phase.store(4, Ordering::Relaxed);
         let prepared = (inner.hooks.prepare)();
         let mut callback_ns = callbacks.elapsed().as_nanos() as u64;
         if !prepared {
@@ -2574,7 +2552,6 @@ impl Encoder {
         let mut this_fenced = false;
         let fence_first = self.fenced[q];
         let mut chain_kind = "first";
-        phase.store(5, Ordering::Relaxed);
         let encoded = (|| -> Result<Encoded> {
             let cb = qs.queue.command_buffer()?;
             cb.serialize_encoders(qs.fence.clone());
@@ -2684,7 +2661,6 @@ impl Encoder {
         // No commit while a `gpu_idle` guard is held (bounded: a stop ends
         // the wait, and the command buffer is committed to be completed as
         // a stopped one).
-        phase.store(6, Ordering::Relaxed);
         let mut commits = lock(&inner.commits);
         let gate = (commits.0 > 0).then(Instant::now);
         while commits.0 > 0 && !inner.is_stopped() {
