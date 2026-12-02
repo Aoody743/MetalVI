@@ -90,7 +90,8 @@ pub const SLOT_WAVE_SCRATCH: u8 = 249;
 /// - from dword [`DIAG_LOOPS`], [`DIAG_LOOP_DWORDS`] a compute loop (by header, in
 ///   IR block order; the last takes the loops past it): the threads the budget cut
 ///   there, the header's code offset, then up to [`DIAG_LOOP_VALUES`] scalar values
-///   the header joined on the iteration cut (the last wave's).
+///   the header joined on the iteration cut, then the loop and total back-edge
+///   check counts (including checks that leave a loop; cutting threads can race).
 pub const SLOT_DIAG: u8 = 248;
 /// Dwords of the [`SLOT_DIAG`] buffer.
 pub const DIAG_DWORDS: u32 = 1024;
@@ -111,9 +112,9 @@ pub const DIAG_SITES: u32 = 16;
 /// See [`SLOT_DIAG`].
 pub const DIAG_LOOPS: u32 = 256;
 /// See [`SLOT_DIAG`].
-pub const DIAG_LOOP_DWORDS: u32 = 8;
+pub const DIAG_LOOP_DWORDS: u32 = 10;
 /// See [`SLOT_DIAG`].
-pub const DIAG_LOOP_VALUES: u32 = DIAG_LOOP_DWORDS - 2;
+pub const DIAG_LOOP_VALUES: u32 = DIAG_LOOP_DWORDS - 4;
 /// See [`SLOT_DIAG`].
 pub const DIAG_LOOPS_MAX: u32 = (DIAG_DWORDS - DIAG_LOOPS) / DIAG_LOOP_DWORDS;
 /// Dwords reserved per threadgroup in [`SLOT_WAVE_SCRATCH`]: 1 for `wave_base`
