@@ -103,6 +103,16 @@ pub(crate) fn external_phase_name() -> &'static str {
         66 => "texture entry: texture refill",
         67 => "texture entry: texture bind",
         68 => "texture entry: make view",
+        70 => "make texture: source memory",
+        71 => "make texture: alias lookup",
+        72 => "make texture: allocate Metal texture",
+        73 => "make texture: residency",
+        74 => "make texture: allocation bookkeeping",
+        75 => "make texture: fill",
+        76 => "make texture: fill bookkeeping",
+        77 => "alias: find writer",
+        78 => "alias: get writer texture",
+        79 => "alias: create view",
         _ => "inactive",
     }
 }

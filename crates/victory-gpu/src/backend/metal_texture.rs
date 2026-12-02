@@ -498,10 +498,12 @@ impl MetalBackend {
     }
 
     fn make_texture(&self, r: This) -> Option<MetalTexture> {
+        super::metal::exec_compute::external_phase_detail(70);
         let Some((memory, d)) = texture_memory(r) else {
             fail("not a texture", None, None);
             return None;
         };
+        super::metal::exec_compute::external_phase_detail(71);
         if let Some(t) = self.alias_texture(r, &d) {
             return Some(t);
         }
@@ -553,6 +555,7 @@ impl MetalBackend {
             options: sys::WMTResourceOptions(0x20), // storage mode private
         };
         let _pool = victory_metal::Pool::new();
+        super::metal::exec_compute::external_phase_detail(72);
         let texture = match self.device.new_texture(&desc) {
             Ok(t) => t,
             Err(e) => {
@@ -563,11 +566,13 @@ impl MetalBackend {
         };
         // Shaders reach it through argument buffers (its gpuResourceID):
         // it must be resident, as title memory is (T4 §3.6).
+        super::metal::exec_compute::external_phase_detail(73);
         self.add_resident(&[texture.handle()]);
         // T1.5 slice A (Deya012@1a1903ca): charge the texture entity budget
         // from the real Metal allocation size when the shim reports it, else
         // the title/nominal console layout size. The device-level census
         // (slice C) is the authoritative process-wide Metal allocated figure.
+        super::metal::exec_compute::external_phase_detail(74);
         let backend_bytes = texture.allocated_size().unwrap_or(0);
         let title_bytes = texture_layout(&d)
             .and_then(|l| l.planes.first().map(|p| p.layout.size as u64))
@@ -604,7 +609,9 @@ impl MetalBackend {
         };
         self.note_texture_created(bytes);
         if d.flags & (RENDER_TARGET | DEPTH | UNORDERED) == 0 {
+            super::metal::exec_compute::external_phase_detail(75);
             let first = self.fill(&t, memory, t.mips);
+            super::metal::exec_compute::external_phase_detail(76);
             FILLED.lock().unwrap_or_else(|e| e.into_inner()).insert(memory as usize, r as usize);
             if first > 0 && tiled_size > 0 {
                 PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -633,16 +640,19 @@ impl MetalBackend {
     /// 1115, `NEARLIGHT-C`). The D3D12 path copies on the host instead
     /// (`crate::texture::alias`).
     fn alias_texture(&self, r: This, d: &ResourceDesc) -> Option<MetalTexture> {
+        super::metal::exec_compute::external_phase_detail(77);
         let source = crate::resource::alias_of(r)?;
         let pixel = pixel_format(d.format)?;
         // The writer's own Metal texture (it is no alias itself: it is not
         // filled by the title).
+        super::metal::exec_compute::external_phase_detail(78);
         let s = self.texture_for(source)?;
         let type_ = match d.dimension {
             TEXTURE_3D => WMTTextureType::WMTTextureType3D,
             _ if d.depth_or_array_size > 1 => WMTTextureType::WMTTextureType2DArray,
             _ => WMTTextureType::WMTTextureType2D,
         };
+        super::metal::exec_compute::external_phase_detail(79);
         let Some(alias) = MetalTexture::alias_view_of(s.clone(), *d, pixel, type_) else {
             fail("alias view", Some(d), None);
             return None;
