@@ -126,8 +126,8 @@ pub(crate) fn report(label: &str, command: usize, describe: impl FnOnce() -> Str
             let mut loops = Vec::new();
             for &(d, n) in counts.iter().filter(|c| c.0 >= DIAG_LOOPS && (c.0 - DIAG_LOOPS).is_multiple_of(DIAG_LOOP_DWORDS)) {
                 let at = |i: u32| get(d + i);
-                let values: Vec<String> = (2..DIAG_LOOP_DWORDS - 2).map(|i| format!("{:#x}", at(i))).collect();
-                loops.push(format!("loop{}:{n}@{:#x}[{}] loop_checks={} total_checks={}", (d - DIAG_LOOPS) / DIAG_LOOP_DWORDS, at(1), values.join(" "), at(DIAG_LOOP_DWORDS - 2), at(DIAG_LOOP_DWORDS - 1)));
+                let values: Vec<String> = (2..DIAG_LOOP_DWORDS).map(|i| format!("{:#x}", at(i))).collect();
+                loops.push(format!("loop{}:{n}@{:#x}[{}]", (d - DIAG_LOOPS) / DIAG_LOOP_DWORDS, at(1), values.join(" ")));
             }
             tracing::warn!(%label, command, threads = budget, total, loops = %loops.join(","), %ops, "Metal: a loop budget cut shader threads");
         }
