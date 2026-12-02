@@ -894,7 +894,6 @@ struct Inner {
     progress_at: Mutex<Instant>,
     /// Last encoder step phase, available even when the encoder cannot answer.
     encoder_phase: AtomicU8,
-    encoder_label: Mutex<Option<&'static str>>,
     /// Tests: run on the encoder thread between an asynchronous commit and
     /// its bookkeeping ([`Encoder::enqueued`]).
     #[cfg(test)]
@@ -1378,7 +1377,6 @@ impl Timeline {
             commits_changed: Condvar::new(),
             progress_at: Mutex::new(Instant::now()),
             encoder_phase: AtomicU8::new(0),
-            encoder_label: Mutex::new(None),
             #[cfg(test)]
             after_commit: Mutex::new(None),
             flying: Mutex::new(Vec::new()),
@@ -1716,12 +1714,9 @@ impl Timeline {
             4 => "prepare hook",
             5 => "encoding",
             6 => "commit gate and commit",
-            7 => "compute pass",
-            8 => "custom encode",
             _ => "outside a queue step",
         };
-        let label = self.inner.encoder_label.try_lock().ok().and_then(|v| *v).unwrap_or("-");
-        format!("the encoder thread did not answer within {} ms (phase: {phase}, segment: {label}); {}", timeout.as_millis(), flights.join("; "))
+        format!("the encoder thread did not answer within {} ms (phase: {phase}); {}", timeout.as_millis(), flights.join("; "))
     }
 
     /// Command buffers in flight per queue.
@@ -2437,16 +2432,13 @@ impl Encoder {
     /// space allow. Whether anything moved.
     fn step(&mut self, q: QueueId) -> bool {
         let inner = self.inner.clone();
-        struct PhaseGuard<'a>(&'a Inner);
+        struct PhaseGuard<'a>(&'a AtomicU8);
         impl Drop for PhaseGuard<'_> {
-            fn drop(&mut self) {
-                self.0.encoder_phase.store(0, Ordering::Relaxed);
-                *lock(&self.0.encoder_label) = None;
-            }
+            fn drop(&mut self) { self.0.store(0, Ordering::Relaxed); }
         }
         let phase = &inner.encoder_phase;
         phase.store(1, Ordering::Relaxed);
-        let _phase = PhaseGuard(&inner);
+        let _phase = PhaseGuard(phase);
         let cfg = &inner.cfg;
         let qs = &inner.queues[q];
         let lanes = self.lanes[q].len();
@@ -2626,14 +2618,11 @@ impl Encoder {
             // by the completion thread too, after it.
             let mut writes_before = false;
             for (mut s, writer) in segs.into_iter().zip(writers) {
-                *lock(&inner.encoder_label) = Some(s.label);
-                phase.store(5, Ordering::Relaxed);
                 observers.extend(s.observe.take());
                 describes.extend(s.describe.take());
                 match s.work {
                     Work::None | Work::Host(_) => {}
                     Work::Compute(items) => {
-                        phase.store(7, Ordering::Relaxed);
                         has_work |= !items.is_empty();
                         // The serial fence (the queue's) does the wait and
                         // update.
@@ -2646,7 +2635,6 @@ impl Encoder {
                         encoders += 1;
                     }
                     Work::Encode { encode, .. } => {
-                        phase.store(8, Ordering::Relaxed);
                         has_work = true;
                         let t = Instant::now();
                         let r = encode(&mut Encoding { device: &inner.device, cb: &cb, ring: &mut slice });
