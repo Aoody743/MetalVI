@@ -138,6 +138,20 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Keep the Series S workaround opt-in until a comparable game run
+    // demonstrates that it improves the picture on this backend.
+    if std::env::var(victory_loader::upscaler_patch::SWITCH).as_deref() == Ok("1") {
+        if let Some(line) = victory_loader::upscaler_patch::at_start(
+            matches!(console, Console::SeriesS),
+            Some("1"),
+            &hash,
+            victory_hle::registry().iter().any(|m| m.serves("amd_fidelityfx_loader_xbox.dll")),
+            image.base() as u64,
+            image.info().size_of_image,
+        ) {
+            println!("upscaler       {line}");
+        }
+    }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();

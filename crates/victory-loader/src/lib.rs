@@ -32,6 +32,7 @@ pub mod prepare;
 pub mod resolve;
 pub mod writelog;
 pub mod masked;
+pub mod upscaler_patch;
 #[cfg(target_os = "macos")]
 pub mod native;
 #[cfg(all(windows, feature = "diagnostics"))]
