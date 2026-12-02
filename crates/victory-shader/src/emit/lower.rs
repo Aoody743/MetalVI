@@ -388,9 +388,8 @@ struct Lower<'a> {
     /// ([`coupled_map`]). The forward CFG closure replaces the old lagging
     /// `loop_sites` count, which only saw meetings lowered before the header.
     coupled: Vec<bool>,
-    /// Branch blocks that lead to `End` beside a coupled successor and were not
-    /// taken wave-wide yet (invariant 3): the translation refuses until the
-    /// widen fixed point takes that branch by the whole wave.
+    /// Branch blocks that lead to `End` beside a coupled successor and are not
+    /// proven identical for both halves: translation refuses until widened.
     end_coupled: HashSet<usize>,
     /// [`Counted::Keep`] ([`tail_lanes`]), and [`Self::inside`] once made.
     keep_tail: bool,
@@ -487,6 +486,49 @@ fn compute_all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
         }
     }
     Some(all)
+}
+
+/// Prove a branch decision is identical in both host halves from root constants.
+/// Keep this limited to entry-block scalar moves and comparisons: other SGPR
+/// values can be derived from lane reads, wave state or memory side effects.
+pub(super) fn root_uniform_branch(p: &Program, native: &NativeProgram, st: &Structured, when: Bool) -> bool {
+    if native.stage != HwStage::Cs {
+        return false;
+    }
+    let StageIo::Cs(cs) = &native.io else { return false };
+    let mut uniform: HashSet<Value> = p
+        .inputs
+        .iter()
+        .filter_map(|&(reg, value)| {
+            let Reg::S(code) = reg else { return None };
+            if code >= cs.user_sgprs() {
+                return None;
+            }
+            native.layout.iter().any(|root| {
+                root.root == RootType::Constants
+                    && u32::from(code) >= u32::from(root.user_data)
+                    && u32::from(code) - u32::from(root.user_data) < root.sgprs
+            }).then_some(value)
+        })
+        .collect();
+    if let Some(entry) = p.blocks.first() {
+        for inst in &entry.insts {
+            let safe = matches!(
+                inst.name(),
+                "s_mov_b32"
+                    | "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_gt_u32"
+                    | "s_cmp_ge_u32" | "s_cmp_lt_u32" | "s_cmp_le_u32"
+                    | "s_cmp_eq_i32" | "s_cmp_lg_i32" | "s_cmp_gt_i32"
+                    | "s_cmp_ge_i32" | "s_cmp_lt_i32" | "s_cmp_le_i32"
+            );
+            if safe && inst.reads.iter().all(|(_, value)| uniform.contains(value)) {
+                uniform.extend(inst.writes.iter().map(|(_, value)| *value));
+            }
+        }
+    }
+    st.bools.support(when).iter().all(|atom| {
+        matches!(atom, Atom::Uniform(value) if uniform.contains(value))
+    })
 }
 
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
@@ -1933,14 +1975,18 @@ impl<'a> Lower<'a> {
                 .iter()
                 .enumerate()
                 .filter_map(|(b, e)| match *e {
-                    LaneExit::Branch { taken, not_taken, .. } => {
+                    LaneExit::Branch { when, taken, not_taken } => {
                         let other = match () {
                             _ if matches!(x.st.exits[taken], LaneExit::End) => Some(not_taken),
                             _ if matches!(x.st.exits[not_taken], LaneExit::End) => Some(taken),
                             _ => None,
                         };
                         other
-                            .filter(|&o| coupled[o] && !x.st.wide.contains(&b))
+                            .filter(|&o| {
+                                coupled[o]
+                                    && !x.st.wide.contains(&b)
+                                    && !root_uniform_branch(p, x.native, x.st, when)
+                            })
                             .map(|_| b)
                     }
                     _ => None,
@@ -12352,7 +12398,7 @@ impl<'a> Lower<'a> {
                     return Err(unsupported(offset, "a branch to a half-wave meeting where not every lane runs"));
                 }
                 // Invariant 3: a branch that leads to `End` beside a coupled successor
-                // must be wave-wide; otherwise refuse until the widen pass widens it.
+                // must be identical for both halves, or be taken wave-wide.
                 // Same scope as the loop-exit gate: half-wave path, not local waves,
                 // old-control switch off.
                 if self.end_coupled.contains(&b)
@@ -12425,9 +12471,8 @@ impl<'a> Lower<'a> {
             LaneExit::End => {
                 // Invariant 3: this endpgm is reached only when the union of
                 // the two halves is empty. A branch that leads here beside a
-                // coupled successor must be taken wave-wide; the `end_coupled`
-                // refusal in the Branch arm above stops the translation until
-                // the widen fixed point takes that branch by the whole wave.
+                // coupled successor must be identical for both halves or taken
+                // wave-wide. The `end_coupled` refusal enforces that.
                 debug_assert!(
                     self.end_coupled.is_empty()
                         || self
