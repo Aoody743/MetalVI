@@ -1442,7 +1442,7 @@ impl Recorder {
                 MetalOp::Draw(d) => ctx.draw(d).map_or(POp::Unsupported { kind: KIND_DRAW }, |d| POp::Draw(Box::new(d))),
                 MetalOp::Clear(c) => POp::Clear(Box::new(ctx.clear(c))),
                 MetalOp::Copy(c) => POp::Copy(Box::new(ctx.copy(c))),
-                MetalOp::FloatRowReadback { src, dst, offset, width } => {
+                MetalOp::FloatRowReadback { src, dst, offset, width, .. } => {
                     POp::Readback { src: ctx.tex(src), dst: map.address(dst.gpu_address + offset, Some(u64::from(*width) * 16)), width: *width }
                 }
                 MetalOp::Resolve(c) => POp::Resolve(Box::new(ctx.resolve(c))),

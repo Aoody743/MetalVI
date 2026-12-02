@@ -1070,11 +1070,12 @@ impl Replayer<'_> {
                 }))
             }
             POp::Readback { src, dst, width } => {
+                let owner = self.metal_texture(src);
                 let (Some(src), Some((dst, offset))) = (self.texture(src), self.window(dst)) else {
                     self.report.skipped_texture += 1;
                     return None;
                 };
-                Some(MetalOp::FloatRowReadback { src, dst, offset, width: *width })
+                Some(MetalOp::FloatRowReadback { src, _owner: owner, dst, offset, width: *width })
             }
             POp::Resolve(c) => {
                 let (Some(src), Some(dst)) = (self.texture(&c.src), self.texture(&c.dst)) else {

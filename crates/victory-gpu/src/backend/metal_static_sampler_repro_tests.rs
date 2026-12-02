@@ -161,7 +161,7 @@ fn gpu_float_row_then_title_copy_preserves_order_and_guards() {
     let mut copied = [0xC2u8; 82];
     unsafe { std::ptr::write_bytes(mem, 0xA1, 16384) };
     assert!(backend.run(&[
-        Arc::new(MetalOp::FloatRowReadback { src: tex, dst: output.clone(), offset: 4, width: 5 }),
+        Arc::new(MetalOp::FloatRowReadback { src: tex, _owner: None, dst: output.clone(), offset: 4, width: 5 }),
         Arc::new(MetalOp::BufferCopy { dst: copied[1..].as_mut_ptr() as usize, src: mem as usize + 4, bytes: 80 }),
     ]));
     assert_eq!(&copied[1..81], &payload[..80]);

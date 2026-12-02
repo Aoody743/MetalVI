@@ -1355,7 +1355,7 @@ fn metal_readback_row(this: This, dst: CopyLocation, at: [u32; 3], src: CopyLoca
     let ptr = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("outside readback destination")?;
     let (buffer, offset) = m.chunks().window_buffer(ptr as u64, bytes).ok_or("unmapped readback destination")?;
     if offset % 4 != 0 { return Err("unaligned Metal readback"); }
-    let op = crate::backend::metal::MetalOp::FloatRowReadback { src: t.texture.clone(), dst: buffer, offset, width: w as u32 };
+    let op = crate::backend::metal::MetalOp::FloatRowReadback { src: t.texture.clone(), _owner: Some(t), dst: buffer, offset, width: w as u32 };
     // SAFETY: this is the title's live command list.
     unsafe { &(*this.cast::<List>()).state }.lock().unwrap_or_else(|e| e.into_inner()).metal.push(std::sync::Arc::new(op));
     Ok(())

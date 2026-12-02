@@ -369,7 +369,7 @@ pub(crate) enum MetalOp {
     Draw(super::metal_draw::MetalDraw),
     Clear(super::metal_draw::MetalClear),
     Copy(super::metal_draw::MetalTexCopy),
-    FloatRowReadback { src: victory_metal::texture::Texture, dst: Buffer, offset: u64, width: u32 },
+    FloatRowReadback { src: victory_metal::texture::Texture, _owner: Option<Arc<super::metal_texture::MetalTexture>>, dst: Buffer, offset: u64, width: u32 },
     BufferCopy { dst: usize, src: usize, bytes: usize },
     Resolve(super::metal_draw::MetalResolve),
     /// The stand-in for the probes' indirect light, after their resolve
@@ -1767,7 +1767,7 @@ impl MetalBackend {
                     } else { return work::reject("indirect translator unavailable"); }
                     i += 1;
                 }
-                MetalOp::FloatRowReadback { src, dst, offset, width } => {
+                MetalOp::FloatRowReadback { src, dst, offset, width, .. } => {
                     metal_phase::here(Phase::EncodeReadback);
                     let bytes = width * 16;
                     let pitch = bytes.next_multiple_of(256);

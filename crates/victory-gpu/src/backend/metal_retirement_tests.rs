@@ -74,6 +74,13 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
         format: in_use.pixel,
         region: None,
     };
+    let readback = super::MetalOp::FloatRowReadback {
+        src: in_use.texture.clone(),
+        _owner: Some(in_use.clone()),
+        dst: backend.device.shared_buffer(&[0; 16]).unwrap(),
+        offset: 0,
+        width: 1,
+    };
     drop(in_use);
     retire_resource_textures(placed);
     forget_resource(placed);
@@ -101,6 +108,9 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     sweep_retired();
     assert_eq!(retired_texture_census(), (bytes, bytes, 0));
     drop(resolve);
+    sweep_retired();
+    assert_eq!(retired_texture_census(), (bytes, bytes, 0));
+    drop(readback);
     sweep_retired();
     assert_eq!(retired_texture_census(), (0, 0, bytes));
     {
