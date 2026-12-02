@@ -807,6 +807,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
         };
         let mut reserved = false;
         let out = match (name, &kinds[..]) {
+            // A host half's first lane need not be the console wave's first.
+            ("v_readfirstlane_b32", _) => return Err(FIRST),
             ("s_ff1_i32_b64" | "s_ff1_i32_b32", _) if ops.first().is_some_and(is_mask) => Wave::First,
             ("s_bcnt1_i32_b64" | "s_bcnt1_i32_b32", _) if ops.first().is_some_and(is_mask) => {
                 Wave::Total(Op::AddU)
@@ -1115,7 +1117,7 @@ fn cfg_succ(st: &Structured, b: usize) -> Vec<usize> {
 fn hosts_meeting(st: &Structured, i: &Inst, shared_lds: bool) -> bool {
     let name = i.name();
     name.starts_with("v_mbcnt")
-        || matches!(name, "v_readlane_b32" | "v_writelane_b32")
+        || matches!(name, "v_readfirstlane_b32" | "v_readlane_b32" | "v_writelane_b32")
         || name.starts_with("ds_permute")
         || name.starts_with("ds_bpermute")
         || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -1684,6 +1686,11 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        let firstlane_exchange = |i: &Inst| {
+            x.native.wave64
+                && i.name() == "v_readfirstlane_b32"
+                && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+        };
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -1715,6 +1722,7 @@ impl<'a> Lower<'a> {
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
                     || n.starts_with("v_mbcnt")
+                    || firstlane_exchange(i)
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
@@ -1729,13 +1737,14 @@ impl<'a> Lower<'a> {
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
             // console wave (lanes 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
+            // `v_readfirstlane`, `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those use `exchange` + `half_sync`.
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
+                        || firstlane_exchange(i)
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
                         || n.starts_with("ds_bpermute")
