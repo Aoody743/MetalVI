@@ -704,49 +704,51 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         p.blocks[b].exit == Exit::End
             && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
     };
-    // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
-    // comes back by such a move, `unspill`) are the value they copy.
     let mut copy: std::collections::HashMap<Value, Value> = Default::default();
-    // Values something reads, directly or through joins. A scalar operation none of whose
-    // results is read reads nothing either (the compiler restores EXEC from a saved mask
-    // and overwrites it at once where two branches end together).
     let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
-        let name = inst.name();
-        matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
-            && !(name.starts_with("s_setpc")
-                || name.starts_with("s_swappc")
-                || name.starts_with("s_call")
-                || name.starts_with("s_rfe")
-                || name.starts_with("s_movrel")
-                || name.starts_with("s_subvector"))
-            && inst.writes.iter().all(|w| !live.contains(&w.1))
-    };
-    for block in &p.blocks {
-        for inst in &block.insts {
-            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
-                && inst.reads.len() == inst.writes.len()
-                && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
-            {
-                copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
-            }
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
+    if deep {
+        // Scalars moved from register to register (a scalar the compiler parked in a VGPR
+        // lane comes back by such a move, `unspill`) are the value they copy.
         for block in &p.blocks {
             for inst in &block.insts {
-                if !idle(inst, &live) {
-                    for r in &inst.reads {
-                        changed |= live.insert(r.1);
-                    }
+                if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
+                    && inst.reads.len() == inst.writes.len()
+                    && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
+                {
+                    copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
                 }
             }
-            for phi in &block.phis {
-                if live.contains(&phi.value) {
-                    for &a in &phi.args {
-                        changed |= live.insert(a);
+        }
+        // Values something reads, directly or through joins. A scalar operation none of
+        // whose results is read reads nothing either (the compiler restores EXEC from a
+        // saved mask and overwrites it at once where two branches end together).
+        let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+            let name = inst.name();
+            matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
+                && !(name.starts_with("s_setpc")
+                    || name.starts_with("s_swappc")
+                    || name.starts_with("s_call")
+                    || name.starts_with("s_rfe")
+                    || name.starts_with("s_movrel")
+                    || name.starts_with("s_subvector"))
+                && inst.writes.iter().all(|w| !live.contains(&w.1))
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in &p.blocks {
+                for inst in &block.insts {
+                    if !idle(inst, &live) {
+                        for r in &inst.reads {
+                            changed |= live.insert(r.1);
+                        }
+                    }
+                }
+                for phi in &block.phis {
+                    if live.contains(&phi.value) {
+                        for &a in &phi.args {
+                            changed |= live.insert(a);
+                        }
                     }
                 }
             }

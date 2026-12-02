@@ -190,6 +190,41 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+#[derive(Default)]
+struct DescriptorLoadUses {
+    resource: Option<(Site, u8)>,
+    scalar: Option<(Site, u8)>,
+    sampler: bool,
+}
+
+/// Index the first use of a descriptor load in each class in descriptor and
+/// leaf order. An image or vector buffer use takes precedence over a scalar use.
+fn descriptor_load_uses(p: &Program, res: &Resources) -> HashMap<Site, DescriptorLoadUses> {
+    let mut loads: HashMap<Site, DescriptorLoadUses> = HashMap::new();
+    for d in &res.descriptors {
+        for leaf in d.source.leaves() {
+            let Source::Loaded { load, first } = *leaf else {
+                continue;
+            };
+            let uses = loads.entry(load).or_default();
+            match d.role {
+                Role::Sampler => uses.sampler = true,
+                Role::Resource => {
+                    let preferred =
+                        !matches!(p.blocks[d.site.0].insts[d.site.1].fields, Fields::Smem { .. });
+                    let use_site = if preferred {
+                        &mut uses.resource
+                    } else {
+                        &mut uses.scalar
+                    };
+                    use_site.get_or_insert((d.site, first));
+                }
+            }
+        }
+    }
+    loads
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -217,6 +252,7 @@ struct Lower<'a> {
     user_reads: BTreeMap<u32, UserData>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
+    descriptor_load_uses: Option<HashMap<Site, DescriptorLoadUses>>,
     /// Plain buffer loads read coherently (`lower_coherent.rs`), and how many were.
     coherent: HashSet<Site>,
     coherent_loads: u32,
@@ -1939,6 +1975,7 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
+            descriptor_load_uses: None,
             coherent: HashSet::new(),
             coherent_loads: 0,
             scalar: x.res.scalar.iter().copied().collect(),
@@ -6876,22 +6913,10 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
-        let by_scalar_load = |u: &(Site, u8)| {
-            matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
-        };
-        let use_of = |of: Site| uses(of).find(|u| !by_scalar_load(u)).or_else(|| uses(of).next());
+        let loads = self
+            .descriptor_load_uses
+            .get_or_insert_with(|| descriptor_load_uses(x.p, x.res));
+        let use_of = |of: Site| loads.get(&of).and_then(|uses| uses.resource.or(uses.scalar));
         // The console compiler loads a descriptor again wherever it needs it, and for a
         // size it reads the dwords of a load that nothing uses as a descriptor (a texture
         // picked from the heap by an index held per lane: one load for its width, one for
@@ -6910,6 +6935,7 @@ impl<'a> Lower<'a> {
                 .find_map(|(s, _)| use_of(*s))
         };
         let use_at = use_of(site).or_else(twin);
+        let sampler = loads.get(&site).is_some_and(|uses| uses.sampler);
         let Some((at, first)) = use_at else {
             // A descriptor kept per lane in VGPRs (`Resources::lane_copied`): the code only
             // copies its dwords and compares them, lane against first lane, and every load
@@ -6927,12 +6953,6 @@ impl<'a> Lower<'a> {
             // A sampler's descriptor: no program reads its dwords as numbers, so where one
             // meets numbers at a join the register is dead on that path (`dead`), as a
             // descriptor's address or format is.
-            let sampler = x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            });
             if sampler {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
