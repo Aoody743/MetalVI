@@ -2580,7 +2580,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let raw = *desc;
     let key = placed_key(desc);
     let desc = &key;
+    crate::backend::metal::exec_compute::external_phase_detail(54);
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    crate::backend::metal::exec_compute::external_phase_detail(55);
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     if raw != key {
@@ -2607,6 +2609,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     let mut out = std::ptr::null();
+    crate::backend::metal::exec_compute::external_phase_detail(56);
     let made = create_at_address(
         std::ptr::null(),
         address,
@@ -2619,6 +2622,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
+    crate::backend::metal::exec_compute::external_phase_detail(57);
     map.insert((address, *desc), out as usize);
     placed_evict::made(out as usize, address, desc);
     crate::texture::placed_in_host_written(address, desc);

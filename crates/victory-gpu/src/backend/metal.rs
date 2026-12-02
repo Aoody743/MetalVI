@@ -2472,7 +2472,10 @@ impl MetalBackend {
                 // a placed texture view: one resource per (address, description)
                 let address = super::metal_views::placed_address(&desc);
                 crate::resource::texture_at(address, &resource)
-                    .and_then(|t| self.texture_entry(t, Some(&desc[..10]), unordered))
+                    .and_then(|t| {
+                        exec_compute::external_phase_detail(58);
+                        self.texture_entry(t, Some(&desc[..10]), unordered)
+                    })
                     .ok_or(super::metal_heap::Missing::NotYet)
             }
             Some(view) => {

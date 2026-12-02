@@ -43,7 +43,7 @@ pub(super) fn external_phase_set(phase: u8) {
     EXTERNAL_PHASE.store(phase, Ordering::Relaxed);
 }
 
-pub(super) fn external_phase_detail(phase: u8) {
+pub(crate) fn external_phase_detail(phase: u8) {
     if EXTERNAL_ACTIVE.get() {
         external_phase_set(phase);
     }
@@ -89,6 +89,11 @@ pub(crate) fn external_phase_name() -> &'static str {
         51 => "view: resolve buffer",
         52 => "view: resolve typed buffer",
         53 => "prep: descriptor dependency",
+        54 => "placed: lock resource table",
+        55 => "placed: inspect resource table",
+        56 => "placed: create resource",
+        57 => "placed: resource bookkeeping",
+        58 => "placed: texture entry",
         _ => "inactive",
     }
 }
