@@ -39,6 +39,11 @@ pub(crate) mod meshlet;
 pub(crate) mod packed;
 pub(crate) mod positions;
 
+// CPU expansion of rehydrate descriptions. The title import hook and page
+// readiness still need to be connected before the game uses this path.
+#[cfg(windows)]
+pub(crate) mod rehydrate;
+
 // BM BVH-copy trace pure classifier (BareMetalVI@9b1ad561). The live GPU
 // snapshot/present hooks are deferred to phase 2 after T2.4.
 pub(crate) mod bvh_copy_trace;
