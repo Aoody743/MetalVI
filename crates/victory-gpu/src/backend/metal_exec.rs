@@ -66,6 +66,7 @@ pub(crate) fn on() -> bool {
 }
 
 static TIMELINE: OnceLock<Option<Timeline>> = OnceLock::new();
+static PREPARE_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn timeline() -> Option<&'static Timeline> {
     TIMELINE
@@ -91,13 +92,24 @@ fn timeline() -> Option<&'static Timeline> {
                 // What `run_batch` does before encoding: pending remaps and
                 // uploads, then residency.
                 prepare: Box::new(|| {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    struct Reset;
+                    impl Drop for Reset {
+                        fn drop(&mut self) { PREPARE_PHASE.store(0, Relaxed); }
+                    }
+                    let _reset = Reset;
                     let Some(m) = super::metal::backend() else { return false };
+                    PREPARE_PHASE.store(1, Relaxed);
                     m.prewire_pending();
+                    PREPARE_PHASE.store(2, Relaxed);
                     m.retire_mirrors();
+                    PREPARE_PHASE.store(3, Relaxed);
                     super::metal_texture::drain_remap_partial();
+                    PREPARE_PHASE.store(4, Relaxed);
                     if !m.flush_uploads() {
                         return false;
                     }
+                    PREPARE_PHASE.store(5, Relaxed);
                     m.commit_residency();
                     true
                 }),
@@ -168,11 +180,20 @@ fn stall_watch() {
             }
             told = Some(std::time::Instant::now());
             let report = if busy { t.report(Duration::from_millis(500)) } else { "no work held".to_owned() };
+            let prepare = match PREPARE_PHASE.load(std::sync::atomic::Ordering::Relaxed) {
+                1 => "prewire",
+                2 => "retire mirrors",
+                3 => "remap textures",
+                4 => "flush uploads",
+                5 => "commit residency",
+                _ => "inactive",
+            };
             tracing::warn!(
                 idle_ms = idle.as_millis() as u64,
                 frame = crate::frame::current(),
                 builder = crate::pipeline::builder_on(),
                 timeline = %report,
+                prepare,
                 cpu_fence_waits = %waits.join(", "),
                 "Metal: still waiting: the execution timeline made no progress, or the title waits for a fence"
             );
