@@ -673,7 +673,7 @@ static FORGOTTEN_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static FORGOTTEN_TEXTURE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Charged bytes in the retirement queue: still resident, held by another
-/// Arc, and removed from residency but not yet dropped, respectively.
+/// Arc, and requested for removal from residency but not yet dropped.
 fn retired_texture_census() -> (u64, u64, u64) {
     let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     let (mut resident, mut held, mut removed) = (0u64, 0u64, 0u64);
@@ -1026,7 +1026,7 @@ impl MetalBackend {
             let forgotten_bytes = FORGOTTEN_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
             let (retiring_resident, retiring_held, retiring_removed) = retired_texture_census();
             tracing::info!(
-                "{} texture_entity_live_bytes={texture_live} texture_entity_limit_bytes={texture_limit} texture_forgotten_count={forgotten_textures} texture_forgotten_charge_bytes={forgotten_bytes} texture_retiring_resident_bytes={retiring_resident} texture_retiring_held_bytes={retiring_held} texture_retiring_removed_bytes={retiring_removed}",
+                "{} texture_entity_live_bytes={texture_live} texture_entity_limit_bytes={texture_limit} texture_forgotten_count={forgotten_textures} texture_forgotten_charge_bytes={forgotten_bytes} texture_retiring_resident_bytes={retiring_resident} texture_retiring_held_bytes={retiring_held} texture_retiring_removal_requested_bytes={retiring_removed}",
                 census.format_line(recommended)
             );
         }
