@@ -21,10 +21,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-// T2.1: BareMetalVI gameinput slow-path helpers (input latch + stick
-// dead zone), ported as a submodule. Behavioral wiring into the poll loop
-// lands with the gameinput.rs divergence merge; the module compiles and its
-// unit tests run here.
+// Optional latch and stick dead zone for low frame rates.
 #[path = "gameinput_slow.rs"]
 mod slow;
 
@@ -330,6 +327,7 @@ struct Slot {
 
 struct State {
     slots: [Slot; DEVICES],
+    slow: slow::Slow,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -375,6 +373,10 @@ pub(crate) fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>) -> &'static Hub {
+        Self::with_slow(source, slow::Slow::from_env())
+    }
+
+    fn with_slow(source: Box<dyn Source>, slow: slow::Slow) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -384,6 +386,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
+                slow,
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -475,17 +478,27 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        pads: [Option<PadState>; PADS],
+        mut pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        self.slow.dead_zones(&mut pads);
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
+            let pad = self.slow.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
+        let fallback = self
+            .slow
+            .latch(FALLBACK, (!any_pad).then(|| fallback(&keys)), now);
+        self.update(
+            devices,
+            FALLBACK,
+            fallback.map(Value::Pad),
+            now,
+            &mut events,
+        );
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -620,7 +633,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -645,7 +658,14 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    let index = found.and_then(|r| hub.index(r.device));
+    let result = hand(out, found);
+    if result == S_OK
+        && let Some(index) = index
+    {
+        state.slow.handed(index, now());
+    }
+    result
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -724,9 +744,20 @@ extern "system" fn temporal_reading(
     let Some(index) = hub.index(device) else {
         return fail(out, E_INVALIDARG);
     };
-    let state = hub.state();
+    let mut state = hub.state();
     let history = &state.slots[index].history;
-    hand(out, history.iter().rev().find(|r| r.timestamp <= time))
+    let found = history.iter().rev().find(|r| r.timestamp <= time);
+    let is_latest = state.slots[index].connected
+        && found.is_some_and(|r| {
+            history
+                .back()
+                .is_some_and(|latest| r.sequence == latest.sequence)
+        });
+    let result = hand(out, found);
+    if result == S_OK && is_latest {
+        state.slow.handed(index, now());
+    }
+    result
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1329,8 +1360,12 @@ mod tests {
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        fake_with_slow(slow::Slow::default())
+    }
+
+    fn fake_with_slow(slow: slow::Slow) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))));
+        let hub = Hub::with_slow(Box::new(Fake(Arc::clone(&host))), slow);
         hub.poll();
         (hub, host)
     }
@@ -1425,6 +1460,12 @@ mod tests {
         result(hr, out)
     }
 
+    fn temporal(hub: &Hub, device: usize, time: u64) -> Result<*const Reading, HRESULT> {
+        let mut out = std::ptr::null();
+        let hr = temporal_reading(&hub.object, time, &hub.devices[device], &mut out);
+        result(hr, out)
+    }
+
     fn pad(reading: *const Reading) -> PadState {
         let mut state = PadState::default();
         let get =
@@ -1451,6 +1492,170 @@ mod tests {
             Some(Provenance::Hle)
         );
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
+    }
+
+    #[test]
+    fn latch_delivers_a_tap_on_the_keyboard_stand_in() {
+        let (hub, host) = fake_with_slow(slow::latch_for_tests(0));
+        let initial = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(initial).buttons, 0);
+        release(initial);
+
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+
+        let pressed = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(pressed).buttons, A);
+        release(pressed);
+        hub.poll();
+        let released = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(released).buttons, 0);
+        release(released);
+    }
+
+    #[test]
+    fn latch_delivers_a_host_pad_tap_and_clears_on_disconnect() {
+        let (hub, host) = fake_with_slow(slow::latch_for_tests(0));
+        host.lock().unwrap().pads[1] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        host.lock().unwrap().pads[1].as_mut().unwrap().buttons = 0;
+        hub.poll();
+        let pressed = current(hub, GAMEPAD_KIND, 1).unwrap();
+        assert_eq!(pad(pressed).buttons, A);
+        release(pressed);
+
+        host.lock().unwrap().pads[1] = None;
+        hub.poll();
+        host.lock().unwrap().pads[1] = Some(PadState::default());
+        hub.poll();
+        let reconnected = current(hub, GAMEPAD_KIND, 1).unwrap();
+        assert_eq!(pad(reconnected).buttons, 0);
+        release(reconnected);
+    }
+
+    #[test]
+    fn failed_current_read_does_not_consume_a_tap() {
+        let (hub, host) = fake_with_slow(slow::latch_for_tests(0));
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        assert_eq!(
+            current_reading(
+                &hub.object,
+                GAMEPAD_KIND,
+                &hub.devices[FALLBACK],
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        let pressed = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(pressed).buttons, A);
+        release(pressed);
+    }
+
+    #[test]
+    fn temporal_consumes_only_the_latest_reading() {
+        let (hub, host) = fake_with_slow(slow::latch_for_tests(0));
+        let initial = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let (initial_time, _) = stamp(initial);
+        std::thread::sleep(Duration::from_millis(2));
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+
+        let historical = temporal(hub, FALLBACK, initial_time).unwrap();
+        assert_eq!(pad(historical).buttons, 0);
+        release(historical);
+        let walked = walk(hub, 0x28, initial).unwrap();
+        assert_eq!(pad(walked).buttons, A);
+        release(walked);
+        release(initial);
+        hub.poll();
+
+        let latest = temporal(hub, FALLBACK, u64::MAX).unwrap();
+        assert_eq!(pad(latest).buttons, A);
+        release(latest);
+        hub.poll();
+        let released = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(released).buttons, 0);
+        release(released);
+    }
+
+    #[test]
+    fn failed_temporal_read_does_not_consume_a_tap() {
+        let (hub, host) = fake_with_slow(slow::latch_for_tests(0));
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        assert_eq!(
+            temporal_reading(
+                &hub.object,
+                u64::MAX,
+                &hub.devices[FALLBACK],
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        let pressed = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(pressed).buttons, A);
+        release(pressed);
+    }
+
+    #[test]
+    fn disconnected_temporal_read_does_not_affect_reconnected_pad() {
+        let (hub, host) = fake_with_slow(slow::latch_for_tests(1_000_000));
+        host.lock().unwrap().pads[1] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        host.lock().unwrap().pads[1] = None;
+        hub.poll();
+        let stale = temporal(hub, 1, u64::MAX).unwrap();
+        assert_eq!(pad(stale).buttons, A);
+        release(stale);
+
+        host.lock().unwrap().pads[1] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        let reconnected = current(hub, GAMEPAD_KIND, 1).unwrap();
+        assert_eq!(pad(reconnected).buttons, A);
+        release(reconnected);
+    }
+
+    #[test]
+    fn dead_zone_applies_to_host_pad_but_not_keyboard_stand_in() {
+        let (hub, host) = fake_with_slow(slow::dead_zone_for_tests(0.25));
+        host.lock().unwrap().pads[0] = Some(PadState {
+            left_x: 0.2,
+            right_x: 0.625,
+            ..Default::default()
+        });
+        hub.poll();
+        let reading = current(hub, GAMEPAD_KIND, 0).unwrap();
+        let state = pad(reading);
+        assert_eq!(state.left_x, 0.0);
+        assert!((state.right_x - 0.5).abs() < 1e-6);
+        release(reading);
+
+        let mut host = host.lock().unwrap();
+        host.pads[0] = None;
+        host.keys = vec![key(b'W')];
+        drop(host);
+        hub.poll();
+        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(reading).left_y, 1.0);
+        release(reading);
     }
 
     #[test]
