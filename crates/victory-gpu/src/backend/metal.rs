@@ -1215,9 +1215,15 @@ impl MetalBackend {
         // left behind ages through whatever the thread does next and reads
         // as a stuck phase).
         let _idle = external.then(metal_phase::idle_on_exit);
+        let phase = |n| {
+            if external {
+                exec_compute::external_phase_set(n);
+            }
+        };
         if fuse::tripped() {
             return false;
         }
+        phase(4);
         {
             static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let st = self.chunks().stats;
@@ -1340,23 +1346,31 @@ impl MetalBackend {
         let batch = BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         work::trace_ops(batch, ops);
         let started = std::time::Instant::now();
+        phase(5);
         self.prewire_pending();
+        phase(6);
         self.retire_mirrors();
+        phase(7);
         super::metal_texture::drain_remap_partial();
         // Descriptors the title wrote, and slots
         // a remap made stale, since these ops were recorded reach the heaps
         // they read before the command buffer is committed.
+        phase(8);
         if !self.sync_pending_slots(ops) {
             return false;
         }
+        phase(9);
         if !self.flush_uploads() {
             return false;
         }
         let uploaded = started.elapsed();
+        phase(10);
         self.commit_residency();
         let prologue = started.elapsed();
         let _pool = victory_metal::Pool::new();
+        phase(11);
         let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        phase(12);
         // Ring space: the one-view tables' entries, then the bytes draws
         // bind (top levels, draw arguments, index type), 256-aligned.
         let entry = size_of::<DescriptorEntry>();
@@ -1613,6 +1627,11 @@ impl MetalBackend {
             }
             let group_start = i;
             let mut indirect_writes = None;
+            phase(match &*ops[i] {
+                MetalOp::Dispatch(_) | MetalOp::DispatchIndirect(_) => 20,
+                MetalOp::Draw(_) => 21,
+                _ => 22,
+            });
             match &*ops[i] {
                 MetalOp::BufferCopy { .. } => unreachable!("split before encoding"),
                 MetalOp::Dispatch(producer) => {

@@ -34,6 +34,34 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+static EXTERNAL_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(super) fn external_phase_set(phase: u8) {
+    EXTERNAL_PHASE.store(phase, Ordering::Relaxed);
+}
+
+pub(crate) fn external_phase_name() -> &'static str {
+    match EXTERNAL_PHASE.load(Ordering::Relaxed) {
+        1 => "pre-callback",
+        2 => "reserve ring",
+        3 => "external entry",
+        4 => "inspect chunks",
+        5 => "prewire",
+        6 => "retire mirrors",
+        7 => "drain remaps",
+        8 => "sync slots",
+        9 => "flush uploads",
+        10 => "commit residency",
+        11 => "lock backend ring",
+        12 => "prepare operations",
+        20 => "encode dispatch",
+        21 => "encode draw",
+        22 => "encode other operation",
+        23 => "finish external result",
+        _ => "inactive",
+    }
+}
+
 use victory_metal::exec::{ComputeItem, Config, Dispatch, Encoding, Observe, Segment, Work};
 use victory_metal::indirect::{ClampCounter, DispatchSegments, IndirectKind, IndirectSource, IndirectTranslator};
 use victory_metal::ir::DescriptorEntry;
@@ -662,6 +690,12 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
             let encoded_ops = Sendable(sub.to_vec());
             let pre = first.take();
             let encode = Box::new(move |e: &mut Encoding<'_>| -> victory_metal::Result<()> {
+                struct ResetPhase;
+                impl Drop for ResetPhase {
+                    fn drop(&mut self) { external_phase_set(0); }
+                }
+                let _reset = ResetPhase;
+                external_phase_set(1);
                 if let Some(f) = pre {
                     f();
                 }
@@ -669,6 +703,7 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
                 // The timeline orders every encoder of the command buffer by its
                 // queue's fence (`serialize_encoders`): draws, clears, copies and
                 // dispatches packed together run in order over untracked memory.
+                external_phase_set(2);
                 let (cpu, offset) = e.ring.reserve(ring_bytes).ok_or_else(|| Error("ring slice too small for a chunk".into()))?;
                 let mut ext = super::External {
                     cb: e.cb.clone(),
@@ -678,9 +713,11 @@ pub(crate) fn general_segments_capped(m: &'static super::MetalBackend, ops: &[Ar
                     ring_len: ring_bytes,
                     done: None,
                 };
+                external_phase_set(3);
                 if !m.encode_external(ops, &mut ext) {
                     return Err(Error("run_batch refused an externally encoded chunk".into()));
                 }
+                external_phase_set(23);
                 if let Some(d) = ext.done {
                     *for_encode.lock().unwrap_or_else(|p| p.into_inner()) = Some(Sendable((d, e.cb.clone())));
                 }

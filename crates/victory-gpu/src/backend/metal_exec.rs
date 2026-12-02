@@ -173,6 +173,7 @@ fn stall_watch() {
                 frame = crate::frame::current(),
                 builder = crate::pipeline::builder_on(),
                 timeline = %report,
+                external_phase = super::metal::exec_compute::external_phase_name(),
                 cpu_fence_waits = %waits.join(", "),
                 "Metal: still waiting: the execution timeline made no progress, or the title waits for a fence"
             );
