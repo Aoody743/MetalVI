@@ -4,7 +4,10 @@
 //! hooks: run alone (`metal-backend/wt-test.sh`, one process per test).
 
 use super::{MetalBackend, MetalOp, submit_checked};
-use crate::backend::metal_mirrors::{SLOW, attach, batch_wiring_on, record_scope, set_mirror_lifecycle, summary};
+use crate::backend::metal_mirrors::{
+    SLOW, attach, batch_wiring_on, heap_gone, record_scope, set_mirror_lifecycle, slot_scope,
+    slot_written, summary,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -104,6 +107,50 @@ fn backend_with_hooks() -> &'static MetalBackend {
     crate::backend::metal::set_physical_mirror(mirror);
     set_mirror_lifecycle(release, outdated, counts);
     Box::leak(Box::new(MetalBackend::new().unwrap()))
+}
+
+/// A freed title heap's pins must keep its mirror alive while a recorded
+/// operation still holds its Metal heap buffer, then become retireable.
+#[test]
+#[ignore = "sets process-wide switches and hooks; run alone"]
+fn heap_slot_pins_outlive_the_heap_until_recorded_buffers_are_dropped() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE, SEC_COMMIT};
+    let _pool = victory_metal::Pool::new();
+    let backend = backend_with_hooks();
+    // SAFETY: a fresh pagefile-backed section (test).
+    let section = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE, core::ptr::null(), PAGE_READWRITE | SEC_COMMIT, 0,
+            (16 * PAGE) as u32, core::ptr::null(),
+        )
+    };
+    assert!(!section.is_null());
+    SECTION.store(section as usize, SeqCst);
+    let title = map_pages(&[6, 1, 9]);
+    TITLE.store(title, SeqCst);
+    *SHOWN.lock().unwrap() = vec![6, 1, 9];
+
+    let (_, pins) = slot_scope(|| {
+        backend.chunks().window_buffer(title, 3 * PAGE).expect("mirrored");
+    });
+    let heap_id = usize::MAX - 1;
+    slot_written(heap_id, 0, pins);
+    let heap = backend.new_heap(1, false).expect("heap");
+    let recorded = heap.buffer.clone();
+    assert!(heap.buffer.cloned_elsewhere());
+    heap_gone(heap_id, heap.buffer);
+    victory_metal::chunks::tick();
+    victory_metal::chunks::tick();
+    backend.retire_mirrors();
+    assert_eq!(backend.chunks().stats.mirror_retired, 0);
+    assert_eq!(backend.chunks().mirror_census().1, 1);
+
+    drop(recorded);
+    backend.retire_mirrors();
+    assert_eq!(backend.chunks().stats.mirror_retired, 1);
+    assert_eq!(backend.chunks().mirror_census().0, 0);
+    assert_eq!(RELEASED.lock().unwrap().len(), 1);
 }
 
 /// Spans recorded into ops wait for the batch's residency commit: four
