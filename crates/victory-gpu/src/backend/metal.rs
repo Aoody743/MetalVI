@@ -672,6 +672,26 @@ pub(crate) static RETIRED_FREED: std::sync::atomic::AtomicU64 = std::sync::atomi
 static FORGOTTEN_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FORGOTTEN_TEXTURE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Charged bytes in the retirement queue: still resident, held by another
+/// Arc, and removed from residency but not yet dropped, respectively.
+fn retired_texture_census() -> (u64, u64, u64) {
+    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut resident, mut held, mut removed) = (0u64, 0u64, 0u64);
+    for (_, out, _, textures) in retired.iter() {
+        for texture in textures {
+            if *out {
+                removed = removed.saturating_add(texture.bytes);
+            } else {
+                resident = resident.saturating_add(texture.bytes);
+                if Arc::strong_count(texture) > 1 {
+                    held = held.saturating_add(texture.bytes);
+                }
+            }
+        }
+    }
+    (resident, held, removed)
+}
+
 /// Takes `resource`'s Metal texture and views out of the tables (before
 /// the resource is released) into [`RETIRED`]; [`sweep_retired`] takes
 /// them out of the residency set after 20 s once no other Arc holds them,
@@ -1004,8 +1024,9 @@ impl MetalBackend {
             };
             let forgotten_textures = FORGOTTEN_TEXTURES.load(std::sync::atomic::Ordering::Relaxed);
             let forgotten_bytes = FORGOTTEN_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+            let (retiring_resident, retiring_held, retiring_removed) = retired_texture_census();
             tracing::info!(
-                "{} texture_entity_live_bytes={texture_live} texture_entity_limit_bytes={texture_limit} texture_forgotten_count={forgotten_textures} texture_forgotten_charge_bytes={forgotten_bytes}",
+                "{} texture_entity_live_bytes={texture_live} texture_entity_limit_bytes={texture_limit} texture_forgotten_count={forgotten_textures} texture_forgotten_charge_bytes={forgotten_bytes} texture_retiring_resident_bytes={retiring_resident} texture_retiring_held_bytes={retiring_held} texture_retiring_removed_bytes={retiring_removed}",
                 census.format_line(recommended)
             );
         }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{BACKEND, FORGOTTEN_TEXTURE_BYTES, FORGOTTEN_TEXTURES, MetalBackend, RETIRED, forget_resource, retire_resource_textures, sweep_retired};
+use super::{BACKEND, FORGOTTEN_TEXTURE_BYTES, FORGOTTEN_TEXTURES, MetalBackend, RETIRED, forget_resource, retire_resource_textures, retired_texture_census, sweep_retired};
 use crate::backend::metal_texture::MetalTexture;
 use crate::resource::ResourceDesc;
 use victory_metal::texture::TextureDescriptor;
@@ -53,6 +53,7 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     forget_resource(placed);
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
     assert_eq!(FORGOTTEN_TEXTURES.load(std::sync::atomic::Ordering::Relaxed), forgotten + 1);
+    assert_eq!(retired_texture_census(), (bytes, bytes, 0));
 
     {
         let mut retired = RETIRED.lock().unwrap();
@@ -72,6 +73,7 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     RETIRED.lock().unwrap()[0].0 = Instant::now() - Duration::from_secs(21);
     drop(in_use);
     sweep_retired();
+    assert_eq!(retired_texture_census(), (0, 0, bytes));
     {
         let mut retired = RETIRED.lock().unwrap();
         assert!(retired[0].1);
@@ -79,6 +81,7 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     }
     sweep_retired();
     assert!(RETIRED.lock().unwrap().is_empty());
+    assert_eq!(retired_texture_census(), (0, 0, 0));
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial);
     sweep_retired();
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial);
