@@ -3534,10 +3534,14 @@ impl State {
     #[cfg(windows)]
     fn metal_alone_textures(&mut self, list: &HostList, compute: bool) {
         let key = alone_binding_key(self.pipeline, compute, self.roots_ref(compute));
-        if !self.alone_bindings.insert(key) {
+        if self.alone_bindings.contains(&key) {
             ALONE_CHECKS[1].fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        self.alone_bindings.insert(key);
         let walked = ALONE_CHECKS[0].fetch_add(1, Ordering::Relaxed) + 1;
         if walked.is_power_of_two() && walked >= 1024 {
             tracing::info!(
@@ -3547,9 +3551,6 @@ impl State {
                 "Metal-alone texture checks (draws walked, draws whose binding the list had walked, textures queued)"
             );
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return;
-        };
         let mut found: Vec<(usize, &ID3D12Resource, u32)> = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
