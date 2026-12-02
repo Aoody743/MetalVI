@@ -80,6 +80,15 @@ impl Lower<'_> {
             let byte = self.s.m.i32((base + 1 + n as u32) * 4);
             self.s.op(bump, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, byte, iu, w, iu, iu, iu, mask, align]);
         }
+        let (counter, _) = self.counters[&header];
+        let one = self.s.m.i32(1);
+        let iterations = self.s.m.bin(bump, Bin::Add, counter, one);
+        if let Some(spent) = self.spent {
+            for (dword, value) in [(base + DIAG_LOOP_DWORDS - 2, iterations), (base + DIAG_LOOP_DWORDS - 1, spent)] {
+                let byte = self.s.m.i32(dword * 4);
+                self.s.op(bump, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, byte, iu, value, iu, iu, iu, mask, align]);
+            }
+        }
         if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
             eprintln!("WAVE64-LOOP {k}: header IR block {header} at {offset:#x}, values [{}]", regs.join(", "));
         }
