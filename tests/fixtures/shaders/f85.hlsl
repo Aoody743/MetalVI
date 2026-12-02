@@ -87,3 +87,25 @@ float4 ps_static(float4 pos : SV_Position) : SV_Target0
     float v = c.Sample(Point, uv).r - 0.5;
     return float4(saturate(float3(y + 1.596 * v, y - 0.813 * v - 0.391 * u, y + 2.018 * u)), 1);
 }
+
+struct GradientVertex
+{
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+GradientVertex vs_gradient(float3 position : POSITION, float2 uv : TEXCOORD0)
+{
+    GradientVertex result;
+    result.position = float4(position, 1.0);
+    result.uv = uv;
+    return result;
+}
+
+float4 ps_gradient(GradientVertex input) : SV_Target0
+{
+    Texture2D<float4> tex = ResourceDescriptorHeap[k.x];
+    SamplerState heap_sampler = SamplerDescriptorHeap[k.y];
+    return float4(tex.Sample(Point, input.uv).r,
+                  tex.Sample(heap_sampler, input.uv).r, input.uv);
+}

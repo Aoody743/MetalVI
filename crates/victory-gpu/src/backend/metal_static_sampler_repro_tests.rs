@@ -190,6 +190,307 @@ fn readback_rgba8(backend: &MetalBackend, tex: &Texture) -> [u8; 4] {
 }
 
 #[test]
+#[ignore = "requires Metal and F85 DXIL fixtures"]
+fn stage_in_gradient_static_and_heap_sampler() {
+    let dir = dxil_dir().expect(
+        "F85 DXIL fixtures missing; run scripts/macos/build-fixtures.sh and set F85_DXIL_DIR",
+    );
+    let vs_dxil = std::fs::read(dir.join("vs_gradient.dxil"))
+        .expect("vs_gradient.dxil missing; rebuild fixtures with scripts/macos/build-fixtures.sh");
+    let ps_dxil = std::fs::read(dir.join("ps_gradient.dxil"))
+        .expect("ps_gradient.dxil missing; rebuild fixtures with scripts/macos/build-fixtures.sh");
+    victory_metal::require_metal!();
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    let _pool = victory_metal::Pool::new();
+    let backend = MetalBackend::new().unwrap();
+    let texture = make_r8_texture(&backend, 1001, 0);
+    let mut gradient = [0u8; 256 * 4];
+    for y in 0..4 {
+        for x in 0..4 {
+            gradient[y * 256 + x] = 10 + (y * 4 + x) as u8 * 16;
+        }
+    }
+    let upload = backend.device.shared_buffer(&gradient).unwrap();
+    let cb = backend.queue.command_buffer().unwrap();
+    let mut blit = cb.blit_encoder().unwrap();
+    blit.copy_from_buffer_to_texture(
+        &upload,
+        0,
+        256,
+        1024,
+        [4, 4, 1],
+        &texture.texture,
+        0,
+        0,
+        [0; 3],
+    );
+    blit.finish();
+    cb.commit();
+    cb.wait().unwrap();
+
+    let srv_words = [61u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+    let entry = backend
+        .texture_entry(1001 as crate::object::This, Some(&srv_words), false)
+        .unwrap();
+    let mut heap_bytes = vec![0u8; 16 * size_of::<DescriptorEntry>()];
+    let offset = 5 * size_of::<DescriptorEntry>();
+    heap_bytes[offset..offset + size_of::<DescriptorEntry>()].copy_from_slice(entry_bytes(&entry));
+    let heap = backend.device.shared_buffer(&heap_bytes).unwrap();
+    let sampler = backend
+        .device
+        .new_sampler_state(&SamplerDescriptor {
+            support_argument_buffers: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let sampler_heap = backend
+        .device
+        .shared_buffer(entry_bytes(&DescriptorEntry::sampler(
+            sampler.gpu_resource_id(),
+            0.0,
+        )))
+        .unwrap();
+    let static_sampler = StaticSampler {
+        filter: 0,
+        address_u: 3,
+        address_v: 3,
+        address_w: 3,
+        mip_lod_bias: 0.0,
+        max_anisotropy: 1,
+        comparison_func: 1,
+        border_color: 0,
+        min_lod: 0.0,
+        max_lod: 1000.0,
+        shader_register: 0,
+        register_space: 0,
+    };
+    let inputs = [
+        msc::VertexInput {
+            semantic: "POSITION",
+            semantic_index: 0,
+            format: 6,
+            slot: 0,
+            offset: 0,
+            instance_step_rate: None,
+        },
+        msc::VertexInput {
+            semantic: "TEXCOORD",
+            semantic_index: 0,
+            format: 16,
+            slot: 0,
+            offset: 12,
+            instance_step_rate: None,
+        },
+    ];
+    let vs = msc::convert_vertex_with_stage_in(&vs_dxil, &[], &[], &inputs).unwrap();
+    let params = [RootParam::Constants {
+        register: 0,
+        space: 0,
+        num: 4,
+    }];
+    let ps = msc::convert(&ps_dxil, Stage::Fragment, &params, &[static_sampler]).unwrap();
+    let vs_lib = backend.device.library(&vs.shader.metallib).unwrap();
+    let stage_in_lib = backend.device.library(&vs.stage_in).unwrap();
+    let ps_lib = backend.device.library(&ps.metallib).unwrap();
+    let mut desc = RenderPipelineDesc {
+        sample_count: 1,
+        topology_class: 3,
+        ..Default::default()
+    };
+    desc.colors[0].pixel_format = P::WMTPixelFormatRGBA8Unorm.0;
+    desc.colors[0].write_mask = 0xf;
+    let pso = backend
+        .device
+        .render_pipeline_stage_in(
+            (&vs_lib, &vs.shader.entry),
+            Some((&ps_lib, &ps.entry)),
+            &desc,
+            &stage_in_lib,
+        )
+        .unwrap();
+    let dss = backend
+        .device
+        .depth_stencil_state(&DepthStencilDesc {
+            depth_compare: 7,
+            depth_write: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut top = ps.top_level.clone();
+    backend
+        .bind_static_samplers(&mut top, params.len(), &[static_sampler])
+        .unwrap();
+    assert!(top.set_constants(0, 0, &[5, 0, 0, 0]));
+    let graphics = Arc::new(MetalGraphics {
+        cost_ns: Default::default(),
+        name: "stage-in gradient samplers".into(),
+        pso,
+        dss,
+        depth_write: false,
+        stencil_write: false,
+        raster: [0, 0, 0, 1],
+        bias: [0.0; 3],
+        stages: vec![
+            (vs.shader.top_level.clone(), STAGE_VERTEX),
+            (top.clone(), STAGE_FRAGMENT),
+        ],
+        vertex_slots: 1,
+        mesh: false,
+        mesh_threads: [1, 1, 1],
+        geometry: None,
+        colors: [P::WMTPixelFormatRGBA8Unorm.0, 0, 0, 0, 0, 0, 0, 0],
+        depth: 0,
+        stencil: 0,
+        samples: 1,
+    });
+    let vertices: [f32; 30] = [
+        -1., 1., 0., 0., 0., -1., -1., 0., 0., 1., 1., 1., 0., 1., 0., 1., 1., 0., 1., 0., -1.,
+        -1., 0., 0., 1., 1., -1., 0., 1., 1.,
+    ];
+    let vertex_bytes: Vec<u8> = vertices.into_iter().flat_map(f32::to_le_bytes).collect();
+    let vertex_buffer = backend.device.shared_buffer(&vertex_bytes).unwrap();
+    let mut entries = [msc::VertexBufferEntry::default(); msc::VERTEX_TABLE_SLOTS];
+    entries[0] = msc::VertexBufferEntry {
+        address: vertex_buffer.gpu_address,
+        length: vertex_bytes.len() as u32,
+        stride: 20,
+    };
+    backend.chunks().residency().add(&[
+        heap.handle(),
+        sampler_heap.handle(),
+        vertex_buffer.handle(),
+    ]);
+    backend.chunks().residency().commit();
+    let target = backend
+        .device
+        .new_texture(&TextureDescriptor {
+            pixel_format: P::WMTPixelFormatRGBA8Unorm,
+            width: 64,
+            height: 64,
+            usage: sys::WMTTextureUsage(1 | 4),
+            options: Storage::WMTResourceStorageModePrivate,
+            ..Default::default()
+        })
+        .unwrap();
+    let attachment = Attachment {
+        resource: 0,
+        texture: target.clone(),
+        pixel: P::WMTPixelFormatRGBA8Unorm.0,
+        level: 0,
+        slice: 0,
+        width: 64,
+        height: 64,
+        samples: 1,
+        companion: None,
+        twin: None,
+    };
+    let mut targets = Targets::default();
+    targets.colors[0] = Some(attachment.clone());
+    targets.finish();
+    let draw = MetalDraw {
+        trace_inputs: Vec::new(),
+        pso: graphics,
+        targets: Arc::new(targets),
+        stages: vec![
+            StageBind {
+                bind: STAGE_VERTEX,
+                top: vs.shader.top_level.bytes.clone(),
+                tables: Vec::new(),
+                heap: None,
+                sampler_heap: None,
+            },
+            StageBind {
+                bind: STAGE_FRAGMENT,
+                top: top.bytes,
+                tables: Vec::new(),
+                heap: Some(heap),
+                sampler_heap: Some(sampler_heap),
+            },
+        ],
+        vertex: Some(Box::new(crate::backend::metal_draw::VertexFetch {
+            table: msc::vertex_table_bytes(&entries),
+            _buffers: vec![vertex_buffer],
+        })),
+        viewport: sys::WMTViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: 64.0,
+            height: 64.0,
+            znear: 0.0,
+            zfar: 1.0,
+        },
+        scissor: sys::WMTScissorRect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+        },
+        blend: [1.0; 4],
+        stencil_ref: 0,
+        primitive: 3,
+        kind: DrawKind::Vertices {
+            count: 6,
+            instances: 1,
+            first: 0,
+            first_instance: 0,
+        },
+        after_barrier: false,
+    };
+    let clear = MetalClear {
+        target: attachment,
+        color: Some([0.0; 4]),
+        depth: None,
+        stencil: None,
+        has_stencil: false,
+        rects: Vec::new(),
+    };
+    assert!(backend.run(&[
+        Arc::new(MetalOp::Clear(clear)),
+        Arc::new(MetalOp::Draw(draw))
+    ]));
+
+    let mem = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            16384,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    assert!(!mem.is_null());
+    let out = unsafe { backend.device.wrap(mem, 16384) }.unwrap();
+    let cb = backend.queue.command_buffer().unwrap();
+    let mut blit = cb.blit_encoder().unwrap();
+    blit.copy_from_texture_to_buffer(&target, 0, 0, [0; 3], [64, 64, 1], &out, 0, 256, 16384);
+    blit.finish();
+    cb.commit();
+    cb.wait().unwrap();
+    let pixels = unsafe { std::slice::from_raw_parts(mem.cast::<u8>(), 16384) }.to_vec();
+    drop(cb);
+    drop(out);
+    unsafe { VirtualFree(mem, 0, MEM_RELEASE) };
+    for (x, y, expected) in [
+        (0, 0, [10u8, 10, 2, 2]),
+        (63, 0, [58, 58, 253, 2]),
+        (0, 63, [202, 202, 2, 253]),
+        (63, 63, [250, 250, 253, 253]),
+    ] {
+        let offset = (y * 64 + x) * 4;
+        let actual = &pixels[offset..offset + 4];
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(&a, b)| a.abs_diff(b) <= 1),
+            "gradient sample at ({x}, {y}): got {actual:?}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
 fn static_sampler_r8_draw_and_compute_repro() {
     let Some(dir) = dxil_dir() else {
         println!("SKIP: F85_DXIL_DIR not found");

@@ -64,7 +64,7 @@ compile() {
 }
 
 echo "compiling with DXC $DXC_VERSION" >&2
-for spec in cs_order:cs_6_6 cs_slow:cs_6_6 cs_static:cs_6_6 cs_heap_sampler:cs_6_6 vs_main:vs_6_6 ps_static:ps_6_6; do
+for spec in cs_order:cs_6_6 cs_slow:cs_6_6 cs_static:cs_6_6 cs_heap_sampler:cs_6_6 vs_main:vs_6_6 ps_static:ps_6_6 vs_gradient:vs_6_6 ps_gradient:ps_6_6; do
   compile f85.hlsl "${spec%%:*}" "${spec#*:}" "$fixtures/F85/${spec%%:*}.dxil"
 done
 compile f37.hlsl vs_a vs_6_6 "$fixtures/F37/vs_a.dxil"
