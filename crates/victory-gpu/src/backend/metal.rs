@@ -667,6 +667,10 @@ pub(crate) fn forget_heap(heap: usize) {
 static RETIRED: Mutex<Vec<(std::time::Instant, bool, Vec<victory_metal::Object>, Vec<Arc<super::metal_texture::MetalTexture>>)>> =
     Mutex::new(Vec::new());
 pub(crate) static RETIRED_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// Cumulative charges removed by ordinary resource destruction, whose textures
+// are not removed from residency by that path. Aliases may share allocations.
+static FORGOTTEN_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FORGOTTEN_TEXTURE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Takes `resource`'s Metal texture and views out of the tables (before
 /// the resource is released) into [`RETIRED`]; [`sweep_retired`] takes
@@ -738,6 +742,8 @@ pub(crate) fn forget_resource(resource: usize) {
     let removed_texture = b.textures.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
     // T1.5 slice A: release the destroyed texture's charge (saturating).
     if let Some(Some(texture)) = removed_texture {
+        FORGOTTEN_TEXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FORGOTTEN_TEXTURE_BYTES.fetch_add(texture.bytes, std::sync::atomic::Ordering::Relaxed);
         b.note_texture_freed(texture.bytes);
     }
     b.views.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != resource);
@@ -996,8 +1002,10 @@ impl MetalBackend {
                 let budget = self.texture_budget.lock().unwrap_or_else(|e| e.into_inner());
                 (budget.live, budget.limit)
             };
+            let forgotten_textures = FORGOTTEN_TEXTURES.load(std::sync::atomic::Ordering::Relaxed);
+            let forgotten_bytes = FORGOTTEN_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
             tracing::info!(
-                "{} texture_entity_live_bytes={texture_live} texture_entity_limit_bytes={texture_limit}",
+                "{} texture_entity_live_bytes={texture_live} texture_entity_limit_bytes={texture_limit} texture_forgotten_count={forgotten_textures} texture_forgotten_charge_bytes={forgotten_bytes}",
                 census.format_line(recommended)
             );
         }

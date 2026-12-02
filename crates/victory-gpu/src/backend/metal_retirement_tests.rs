@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{BACKEND, MetalBackend, RETIRED, forget_resource, retire_resource_textures, sweep_retired};
+use super::{BACKEND, FORGOTTEN_TEXTURE_BYTES, FORGOTTEN_TEXTURES, MetalBackend, RETIRED, forget_resource, retire_resource_textures, sweep_retired};
 use crate::backend::metal_texture::MetalTexture;
 use crate::resource::ResourceDesc;
 use victory_metal::texture::TextureDescriptor;
@@ -15,6 +15,8 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     let _pool = victory_metal::Pool::new();
     let backend = BACKEND.get_or_init(|| Some(MetalBackend::new().unwrap())).as_ref().unwrap();
     let initial = backend.texture_budget.lock().unwrap().live;
+    let forgotten = FORGOTTEN_TEXTURES.load(std::sync::atomic::Ordering::Relaxed);
+    let forgotten_bytes = FORGOTTEN_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let bytes = 4096;
 
     let add = |key| {
@@ -42,12 +44,15 @@ fn retired_texture_bytes_are_released_once_after_retirement() {
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
     forget_resource(ordinary);
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial);
+    assert_eq!(FORGOTTEN_TEXTURES.load(std::sync::atomic::Ordering::Relaxed), forgotten + 1);
+    assert_eq!(FORGOTTEN_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed), forgotten_bytes + bytes);
 
     let placed = usize::MAX - 2;
     let in_use = add(placed);
     retire_resource_textures(placed);
     forget_resource(placed);
     assert_eq!(backend.texture_budget.lock().unwrap().live, initial + bytes);
+    assert_eq!(FORGOTTEN_TEXTURES.load(std::sync::atomic::Ordering::Relaxed), forgotten + 1);
 
     {
         let mut retired = RETIRED.lock().unwrap();
