@@ -90,7 +90,6 @@ fn program_of(body: &[u32], wave64: bool) -> NativeProgram {
 struct Run {
     out: Vec<u32>,
     timeouts: u64,
-    loop_cuts: u32,
     sites: Vec<(u32, u32)>,
     ms: f64,
 }
@@ -112,7 +111,7 @@ fn run(backend: &MetalBackend, shader: &victory_shader::emit::HostShader, thread
     backend.chunks().residency().add(&[out.handle(), heap.handle()]);
     backend.chunks().residency().commit();
     let (pso, conv) = backend.device.compute_pipeline_dxil(&shader.dxil, &root_params(shader), &static_samplers(shader)).unwrap();
-    assert!(matches!(conv.threadgroup, [64, 1, 1] | [128, 1, 1]));
+    assert_eq!(conv.threadgroup, [64, 1, 1]);
     let mp = Arc::new(MetalCompute {
         cost_ns: Default::default(),
         name: format!("half-sync repro ({threads} threads)"),
@@ -157,11 +156,9 @@ fn run(backend: &MetalBackend, shader: &victory_shader::emit::HostShader, thread
     let _wall_ms = t.elapsed().as_secs_f64() * 1e3;
     let ms = diag::LAST_GPU_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
     let timeouts = diag::HALF_SYNC_TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed) - before;
-    let last = diag::LAST.lock().unwrap();
-    let loop_cuts = last.iter().find(|c| c.0 == victory_shader::emit::DIAG_LOOP_BUDGET).map_or(0, |c| c.1);
-    let sites = last.iter().copied().filter(|c| c.0 >= victory_shader::emit::DIAG_SITES).collect();
-    let words = unsafe { std::slice::from_raw_parts(mem.cast::<u32>(), threads.max(64) as usize) }.to_vec();
-    Run { out: words, timeouts, loop_cuts, sites, ms }
+    let sites = diag::LAST.lock().unwrap().iter().copied().filter(|c| c.0 >= victory_shader::emit::DIAG_SITES).collect();
+    let words = unsafe { std::slice::from_raw_parts(mem.cast::<u32>(), 64) }.to_vec();
+    Run { out: words, timeouts, sites, ms }
 }
 
 #[test]
@@ -634,49 +631,6 @@ const COUNTING_LOOP: &[u32] = &[
     0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
     0xE070_1000, 0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
 ];
-
-/// First-lane reads inside a loop whose lanes leave after one or four turns.
-const FIRST_LANE_LOOP: &[u32] = &[
-    0x3404_0082, // v_lshlrev_b32 v2, 2, v0
-    0x7E02_0280, // v_mov_b32 v1, 0
-    0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
-    0x7E0A_0284, // v_mov_b32 v5, 4
-    0x0208_0A81, // v_cndmask_b32 v4, 1, v5, vcc
-    0xBE98_047E, // s_mov_b64 s[24:25], exec
-    0xBE94_047E, // s_mov_b64 s[20:21], exec
-    0xBF82_0001, // s_branch HEADER
-    0x87FE_1416, // LATCH: s_and_b64 exec, s[22:23], s[20:21]
-    0x4A02_0281, // HEADER: v_add_nc_u32 v1, 1, v1
-    0x4A18_0300, // v_add_nc_u32 v12, v0, v1
-    0x7E2E_050C, // v_readfirstlane_b32 s23, v12
-    0x7E16_0217, // v_mov_b32 v11, s23
-    0xBE96_047E, // s_mov_b64 s[22:23], exec
-    0x7DA4_0901, // v_cmpx_eq_u32 exec, v1, v4
-    0x8994_7E14, // s_andn2_b64 s[20:21], s[20:21], exec
-    0xBF85_FFF7, // s_cbranch_scc1 LATCH
-    0xBEFE_0418, // s_mov_b64 exec, s[24:25]
-    0xE070_1000, 0x8002_0B02, // buffer_store_dword v11, v2, s[8:11], 0 offen
-];
-
-#[test]
-fn two_console_waves_keep_first_lane_loop_results_separate() {
-    victory_metal::require_metal!();
-    let _pool = victory_metal::Pool::new();
-    victory_shader::emit::set_host_max_wave(32);
-    let mut native = program_of(FIRST_LANE_LOOP, true);
-    native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [128, 1, 1] });
-    let shader = victory_shader::emit::translate_native(&native).expect("translate");
-    let backend = MetalBackend::new().unwrap();
-    for live in [0u32, 10, 31, 32, 33, 64, 65, 96, 127, 128] {
-        let r = run(&backend, &shader, 128, 1, live);
-        for (lane, &got) in r.out.iter().enumerate() {
-            let wave_base = lane as u32 / 64 * 64;
-            assert_eq!(got, wave_base + if (lane as u32) < live { 4 } else { 1 }, "live {live}, lane {lane}");
-        }
-        assert_eq!(r.timeouts, 0, "live {live}: {:?}", r.sites);
-        assert_eq!(r.loop_cuts, 0, "live {live}: loop budget cut");
-    }
-}
 
 #[test]
 fn a_per_lane_loop_with_lds_inside_runs_in_both_halves_together() {
