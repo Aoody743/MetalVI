@@ -3533,7 +3533,14 @@ impl State {
     /// (o2A 2.74 s against 2.42 s without the walk).
     #[cfg(windows)]
     fn metal_alone_textures(&mut self, list: &HostList, compute: bool) {
-        let key = alone_binding_key(self.pipeline, compute, self.roots_ref(compute));
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let indexed: Vec<u64> = p.stages.iter().flat_map(|stage| {
+            stage.translated().host.root_indexed_views.iter()
+                .filter_map(|index| crate::state::indexed_view_handle(self.roots_ref(compute), index))
+        }).collect();
+        let key = alone_binding_key(self.pipeline, compute, self.roots_ref(compute), &indexed);
         if !self.alone_bindings.insert(key) {
             ALONE_CHECKS[1].fetch_add(1, Ordering::Relaxed);
             return;
@@ -3547,39 +3554,32 @@ impl State {
                 "Metal-alone texture checks (draws walked, draws whose binding the list had walked, textures queued)"
             );
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return;
-        };
         let mut found: Vec<(usize, &ID3D12Resource, u32)> = Vec::new();
-        for stage in &p.stages {
-            let t = stage.translated();
-            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
-                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-                    continue;
+        let fixed = p.stages.iter().flat_map(|stage| stage.translated().used.iter())
+            .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv)
+            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                Some(Root::Table(table)) => table.checked_add(u64::from(u.table_offset_dwords) * 4),
+                _ => None,
+            });
+        for handle in fixed.chain(indexed.into_iter()) {
+            let Some(view) = crate::descriptor::view(handle) else { continue };
+            // As `readable`: a placed view can name only some mips.
+            let placed = crate::descriptor::host::placed_texture(&view);
+            let view = placed.as_ref().unwrap_or(&view);
+            let View::Shader(resource, desc) = view else {
+                continue;
+            };
+            if crate::resource::alias_of(*resource as This).is_some() {
+                continue;
+            }
+            if let Some(texture) = crate::resource::host_resource(*resource as This)
+                && crate::texture::title_written(texture)
+            {
+                let first = match (&placed, desc) {
+                    (Some(_), Some(desc)) => crate::resource::first_mip(desc),
+                    _ => 0,
                 };
-                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
-                    continue;
-                };
-                // As `readable`: a view the title placed shows its mips of
-                // the texture whose memory it describes.
-                let placed = crate::descriptor::host::placed_texture(&view);
-                let view = placed.as_ref().unwrap_or(&view);
-                let View::Shader(resource, desc) = view else {
-                    continue;
-                };
-                // A view over a texture the host writes: no title memory to check.
-                if crate::resource::alias_of(*resource as This).is_some() {
-                    continue;
-                }
-                if let Some(texture) = crate::resource::host_resource(*resource as This)
-                    && crate::texture::title_written(texture)
-                {
-                    let first = match (&placed, desc) {
-                        (Some(_), Some(desc)) => crate::resource::first_mip(desc),
-                        _ => 0,
-                    };
-                    found.push((*resource, texture, first));
-                }
+                found.push((*resource, texture, first));
             }
         }
         for (resource, texture, first) in found {
@@ -4805,17 +4805,18 @@ mod alone_key_tests {
     use super::{Root, alone_binding_key};
 
     #[test]
-    fn binding_key_follows_pipeline_kind_and_tables_only() {
+    fn binding_key_follows_pipeline_kind_tables_and_indexed_handles() {
         let roots = vec![Root::Table(0x1000), Root::Constants(vec![1, 2]), Root::View(0x2000), Root::Table(0x3000)];
-        let k = alone_binding_key(7, false, &roots);
+        let k = alone_binding_key(7, false, &roots, &[]);
         // Constants and root views do not change which textures tables name.
         let other = vec![Root::Table(0x1000), Root::Constants(vec![9]), Root::View(0x9000), Root::Table(0x3000)];
-        assert_eq!(alone_binding_key(7, false, &other), k);
+        assert_eq!(alone_binding_key(7, false, &other, &[]), k);
         // Another table, slot, pipeline or kind is another binding.
-        assert_ne!(alone_binding_key(7, false, &[Root::Table(0x1000), Root::None, Root::None, Root::Table(0x3040)]), k);
-        assert_ne!(alone_binding_key(7, false, &[Root::None, Root::Table(0x1000), Root::None, Root::Table(0x3000)]), k);
-        assert_ne!(alone_binding_key(8, false, &roots), k);
-        assert_ne!(alone_binding_key(7, true, &roots), k);
+        assert_ne!(alone_binding_key(7, false, &[Root::Table(0x1000), Root::None, Root::None, Root::Table(0x3040)], &[]), k);
+        assert_ne!(alone_binding_key(7, false, &[Root::None, Root::Table(0x1000), Root::None, Root::Table(0x3000)], &[]), k);
+        assert_ne!(alone_binding_key(8, false, &roots, &[]), k);
+        assert_ne!(alone_binding_key(7, true, &roots, &[]), k);
+        assert_ne!(alone_binding_key(7, false, &roots, &[0x1020]), alone_binding_key(7, false, &roots, &[0x1040]));
     }
 }
 
