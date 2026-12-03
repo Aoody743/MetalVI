@@ -692,7 +692,10 @@ fn relative(
     if !device.is_null() && !std::ptr::eq(device, reference.device) {
         return fail(out, E_INVALIDARG);
     }
-    let state = hub.state();
+    let mut state = hub.state();
+    if !device.is_null() && !state.slots[index].connected {
+        return fail(out, DEVICE_DISCONNECTED);
+    }
     let history = &state.slots[index].history;
     if history
         .front()
@@ -713,7 +716,17 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
-    hand(out, found)
+    let is_latest = state.slots[index].connected
+        && found.is_some_and(|r| {
+            history
+                .back()
+                .is_some_and(|latest| r.sequence == latest.sequence)
+        });
+    let result = hand(out, found);
+    if result == S_OK && is_latest {
+        state.slow.handed(index, now());
+    }
+    result
 }
 extern "system" fn next_reading(
     this: This,
@@ -1071,15 +1084,27 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     n as u32
 }
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
-    match &reading(this).value {
-        Value::Pad(state) if !out.is_null() => {
-            // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
-            true
-        }
-        _ => false,
+    if out.is_null() {
+        return false;
     }
+    let (state, is_gamepad) = match &reading(this).value {
+        Value::Pad(state) => (*state, true),
+        Value::Keys(_) => (PadState::default(), false),
+    };
+    // SAFETY: the title passes writable storage for the state.
+    unsafe { out.write(state) };
+    is_gamepad
 }
+
+/// No raw reports are available from these devices.
+extern "system" fn raw_report(_: *const c_void, out: *mut *mut c_void) -> bool {
+    if !out.is_null() {
+        // SAFETY: the title passes room for a pointer or null.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    false
+}
+
 /// Kinds our devices do not have: no count, no state.
 extern "system" fn nothing(_: *const c_void) -> usize {
     0
@@ -1093,7 +1118,7 @@ static READING: Table<25> = Table([
     sequence_number as *const (),   // 0x20
     reading_timestamp as *const (), // 0x28
     reading_device as *const (),    // 0x30
-    nothing as *const (),           // 0x38 raw report
+    raw_report as *const (),        // 0x38 raw report
     nothing as *const (),           // 0x40 controller axes, buttons, switches
     nothing as *const (),           // 0x48
     nothing as *const (),           // 0x50
@@ -1573,9 +1598,6 @@ mod tests {
         let historical = temporal(hub, FALLBACK, initial_time).unwrap();
         assert_eq!(pad(historical).buttons, 0);
         release(historical);
-        let walked = walk(hub, 0x28, initial).unwrap();
-        assert_eq!(pad(walked).buttons, A);
-        release(walked);
         release(initial);
         hub.poll();
 
@@ -1631,6 +1653,94 @@ mod tests {
         let reconnected = current(hub, GAMEPAD_KIND, 1).unwrap();
         assert_eq!(pad(reconnected).buttons, A);
         release(reconnected);
+    }
+
+    #[test]
+    fn next_reading_consumes_latest_latched_state() {
+        let (hub, host) = fake_with_slow(slow::latch_for_tests(0));
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let initial = current(hub, GAMEPAD_KIND, 0).unwrap();
+
+        host.lock().unwrap().pads[0].as_mut().unwrap().buttons = A;
+        hub.poll();
+        let pressed = walk(hub, 0x28, initial).unwrap();
+        assert_eq!(pad(pressed).buttons, A);
+        host.lock().unwrap().pads[0].as_mut().unwrap().buttons = 0;
+        hub.poll();
+        let released = walk(hub, 0x28, pressed).unwrap();
+        assert_eq!(pad(released).buttons, 0);
+        for reading in [initial, pressed, released] {
+            release(reading);
+        }
+    }
+
+    #[test]
+    fn next_reading_does_not_consume_historical_latched_state() {
+        let (hub, host) = fake_with_slow(slow::latch_for_tests(0));
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let initial = current(hub, GAMEPAD_KIND, 0).unwrap();
+
+        host.lock().unwrap().pads[0].as_mut().unwrap().buttons = A;
+        hub.poll();
+        host.lock().unwrap().pads[0].as_mut().unwrap().buttons = B;
+        hub.poll();
+        let historical = walk(hub, 0x28, initial).unwrap();
+        assert_eq!(pad(historical).buttons, A);
+        hub.poll();
+        let latest = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(latest).buttons, A | B);
+        for reading in [initial, historical, latest] {
+            release(reading);
+        }
+    }
+
+    #[test]
+    fn failed_next_reading_does_not_consume_latched_state() {
+        let (hub, host) = fake_with_slow(slow::latch_for_tests(0));
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let initial = current(hub, GAMEPAD_KIND, 0).unwrap();
+
+        host.lock().unwrap().pads[0].as_mut().unwrap().buttons = A;
+        hub.poll();
+        assert_eq!(
+            next_reading(
+                &hub.object,
+                initial,
+                GAMEPAD_KIND,
+                &hub.devices[0],
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+        host.lock().unwrap().pads[0].as_mut().unwrap().buttons = 0;
+        hub.poll();
+        let pressed = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(pressed).buttons, A);
+        for reading in [initial, pressed] {
+            release(reading);
+        }
+    }
+
+    #[test]
+    fn filtered_relative_reads_fail_after_disconnect() {
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let first = current(hub, GAMEPAD_KIND, 0).unwrap();
+        host.lock().unwrap().pads[0].as_mut().unwrap().buttons = A;
+        hub.poll();
+        let second = current(hub, GAMEPAD_KIND, 0).unwrap();
+
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        assert_eq!(walk(hub, 0x28, first), Err(DEVICE_DISCONNECTED));
+        assert_eq!(walk(hub, 0x30, second), Err(DEVICE_DISCONNECTED));
+        for reading in [first, second] {
+            release(reading);
+        }
     }
 
     #[test]
@@ -1753,6 +1863,70 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    #[test]
+    fn non_gamepad_reading_clears_gamepad_state() {
+        let (hub, _) = fake();
+        let keyboard = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        let get =
+            slot::<extern "system" fn(*const Reading, *mut PadState) -> bool, _>(keyboard, 0xb0);
+        let mut state = PadState {
+            buttons: A,
+            left_trigger: 1.0,
+            right_trigger: 1.0,
+            left_x: -1.0,
+            left_y: 1.0,
+            right_x: -1.0,
+            right_y: 1.0,
+        };
+        assert!(!get(keyboard, &mut state));
+        assert_eq!(state, PadState::default());
+        assert!(!get(keyboard, std::ptr::null_mut()));
+        release(keyboard);
+
+        let gamepad = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert!(!get(gamepad, std::ptr::null_mut()));
+        assert!(get(gamepad, &mut state));
+        assert_eq!(state, PadState::default());
+        release(gamepad);
+    }
+
+    #[test]
+    fn unsupported_raw_report_clears_output_pointer() {
+        let (hub, _) = fake();
+        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let get =
+            slot::<extern "system" fn(*const Reading, *mut *mut c_void) -> bool, _>(reading, 0x38);
+        let mut sentinel = 0_u8;
+        let mut report = (&mut sentinel as *mut u8).cast::<c_void>();
+        assert!(!get(reading, &mut report));
+        assert!(report.is_null());
+        assert!(!get(reading, std::ptr::null_mut()));
+        release(reading);
+    }
+
+    #[test]
+    fn reading_history_survives_a_slow_frame_and_remains_bounded() {
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let first = current(hub, GAMEPAD_KIND, 0).unwrap();
+
+        for n in 0..100 {
+            host.lock().unwrap().pads[0].as_mut().unwrap().buttons = if n % 2 == 0 { A } else { 0 };
+            hub.poll();
+        }
+        let next = walk(hub, 0x28, first).unwrap();
+        assert_eq!(pad(next).buttons, A);
+        release(next);
+
+        for n in 100..HISTORY {
+            host.lock().unwrap().pads[0].as_mut().unwrap().buttons = if n % 2 == 0 { A } else { 0 };
+            hub.poll();
+        }
+        assert_eq!(walk(hub, 0x28, first), Err(REFERENCE_TOO_OLD));
+        release(first);
     }
 
     #[test]
