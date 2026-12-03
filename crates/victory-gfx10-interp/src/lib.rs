@@ -81,3 +81,6 @@ pub fn container_mode(container: &[u8]) -> Option<Mode> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod first_lane_tests;
