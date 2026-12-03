@@ -17,6 +17,7 @@ use victory_metal::texture::{Texture, TextureDescriptor};
 
 use super::metal::MetalBackend;
 use super::metal_map::{format_props, map_pixel_format};
+use super::texture_partial_state::{self, PartialEntry};
 use super::texture_version::{self, BindDecision, ShapeKey, WriterClass};
 use crate::object::This;
 use crate::resource::{ResourceDesc, texture_layout, texture_memory};
@@ -162,12 +163,9 @@ pub(crate) fn pixel_format(dxgi: u32) -> Option<WMTPixelFormat> {
     })
 }
 
-#[derive(Clone, Copy)]
-struct PartialEntry {
-    mem: u64,
-    size: u64,
-    first_mip: u32,
-    dirty: bool,
+struct PendingPartial {
+    entry: PartialEntry,
+    mapping_before_fill: Option<smallvec::SmallVec<[u64; 8]>>,
 }
 
 /// Title memory of title-filled Metal textures: address to resource.
@@ -457,8 +455,25 @@ impl MetalBackend {
                     return (cached, true);
                 }
                 super::metal::exec_compute::external_phase_detail(65);
-                let made = self.make_texture(r).map(Arc::new);
+                let (made, partial) = match self.make_texture(r) {
+                    Some((texture, partial)) => (Some(Arc::new(texture)), partial),
+                    None => (None, None),
+                };
                 self.textures.lock().unwrap_or_else(|e| e.into_inner()).insert(key, made.clone());
+                if let Some(pending) = partial {
+                    // Publish the texture first: a concurrent refill must not
+                    // consume its dirty mark before the texture is visible.
+                    let mut entries = PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner());
+                    let after = crate::watch::mapping_snapshot(pending.entry.mem as usize, pending.entry.size as usize);
+                    texture_partial_state::register(
+                        &mut entries,
+                        &PARTIAL_DIRTY,
+                        key,
+                        pending.entry,
+                        pending.mapping_before_fill.as_ref(),
+                        after.as_ref(),
+                    );
+                }
                 (made, false)
             });
             if !reused {
@@ -497,7 +512,7 @@ impl MetalBackend {
         }
     }
 
-    fn make_texture(&self, r: This) -> Option<MetalTexture> {
+    fn make_texture(&self, r: This) -> Option<(MetalTexture, Option<PendingPartial>)> {
         super::metal::exec_compute::external_phase_detail(70);
         let Some((memory, d)) = texture_memory(r) else {
             fail("not a texture", None, None);
@@ -505,7 +520,7 @@ impl MetalBackend {
         };
         super::metal::exec_compute::external_phase_detail(71);
         if let Some(t) = self.alias_texture(r, &d) {
-            return Some(t);
+            return Some((t, None));
         }
         let fmt = if d.flags & (RENDER_TARGET | UNORDERED) != 0 {
             crate::resource::target_format(crate::resource::pc_format(d.format))
@@ -608,24 +623,26 @@ impl MetalBackend {
             twin,
         };
         self.note_texture_created(bytes);
+        let mut partial = None;
         if d.flags & (RENDER_TARGET | DEPTH | UNORDERED) == 0 {
+            let mapping_before_fill = crate::watch::mapping_snapshot(memory as usize, tiled_size as usize);
             super::metal::exec_compute::external_phase_detail(75);
             let first = self.fill(&t, memory, t.mips);
             super::metal::exec_compute::external_phase_detail(76);
             FILLED.lock().unwrap_or_else(|e| e.into_inner()).insert(memory as usize, r as usize);
             if first > 0 && tiled_size > 0 {
-                PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                    r as usize,
-                    PartialEntry {
+                partial = Some(PendingPartial {
+                    entry: PartialEntry {
                         mem: memory as u64,
                         size: tiled_size,
                         first_mip: first,
                         dirty: false,
                     },
-                );
+                    mapping_before_fill,
+                });
             }
         }
-        Some(t)
+        Some((t, partial))
     }
 
     /// A texture the title placed, in another format, in the memory of a

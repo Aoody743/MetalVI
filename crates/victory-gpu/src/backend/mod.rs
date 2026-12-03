@@ -86,6 +86,8 @@ pub(crate) mod watch;
 pub(crate) mod texture_version;
 #[cfg(any(windows, test))]
 mod texture_recheck_state;
+#[cfg(any(windows, test))]
+mod texture_partial_state;
 // m31 dispatch trace: env-gated ordered op dump / pipeline identity map.
 #[cfg(windows)]
 pub(crate) mod metal_trace;
