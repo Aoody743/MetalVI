@@ -57,6 +57,7 @@ struct Latch {
 
 impl Latch {
     fn hand_out(&mut self, now: u64) {
+        self.handed = now;
         if self.holding.is_some() {
             return;
         }
@@ -65,12 +66,14 @@ impl Latch {
         (self.down, self.up, self.again) = (0, 0, 0);
         self.peak = [0.0; 2];
         self.holding = Some(now);
-        self.handed = now;
     }
 
     fn apply(&mut self, pad: PadState, now: u64, hold: u64) -> PadState {
-        if self.holding.is_none() && now.saturating_sub(self.handed) >= LATCH_MAX {
-            self.hand_out(now);
+        if now.saturating_sub(self.handed) >= LATCH_MAX {
+            *self = Latch {
+                handed: now,
+                ..Latch::default()
+            };
         }
         let host = pad.buttons;
         self.again |= self.up & host;
@@ -199,7 +202,7 @@ impl Slow {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 pub(super) fn dead_zone_for_tests(zone: f32) -> Slow {
     Slow {
         dead_zone: zone,
@@ -266,6 +269,24 @@ mod tests {
         assert_eq!(buttons(&mut slow, 0, 20), A);
         // Never handed out: shown as the host has it after `LATCH_MAX`.
         assert_eq!(buttons(&mut slow, 0, LATCH_MAX + 1), 0);
+    }
+
+    #[test]
+    fn an_expired_hold_does_not_leave_a_button_stuck() {
+        let mut slow = latch_for_tests(LATCH_HOLD);
+        assert_eq!(buttons(&mut slow, A, 10), A);
+        slow.handed(0, 11);
+        assert_eq!(buttons(&mut slow, 0, LATCH_MAX + 11), 0);
+    }
+
+    #[test]
+    fn repeated_reads_keep_the_timeout_alive_during_hold() {
+        let mut slow = latch_for_tests(LATCH_HOLD);
+        assert_eq!(buttons(&mut slow, A, 10), A);
+        slow.handed(0, 11);
+        slow.handed(0, LATCH_MAX);
+        assert_eq!(buttons(&mut slow, 0, LATCH_MAX + 11), 0);
+        assert_eq!(buttons(&mut slow, A, LATCH_MAX + 12), 0);
     }
 
     #[test]
