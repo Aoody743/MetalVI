@@ -421,10 +421,10 @@ struct Lane {
     clock: u64,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
-    /// Submitted, by sequence number: reads not started, status entries
-    /// not written, reads running, and failures not yet reported.
+    /// Submitted, by sequence number: reads not started, completions not
+    /// delivered, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Request)>,
-    statuses: VecDeque<(u64, Status)>,
+    statuses: VecDeque<(u64, Completion)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
@@ -620,7 +620,8 @@ impl Lanes {
             self.next_seq += 1;
             match command {
                 Command::Read(request) => lane.reads.push_back((seq, request)),
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(status) => lane.statuses.push_back((seq, Completion::Status(status))),
+                Command::Event(event) => lane.statuses.push_back((seq, Completion::Event(event))),
             }
         }
         lane.flush();
@@ -647,23 +648,26 @@ impl Lane {
         self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
+    /// Delivers completions whose earlier reads have all finished.
     fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
                 return;
             }
-            let Some((_, status)) = self.statuses.pop_front() else {
+            let Some((_, completion)) = self.statuses.pop_front() else {
                 return;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            match completion {
+                Completion::Event(event) => set_event(event),
+                Completion::Status(status) => {
+                    let later = self.failures.split_off(&seq);
+                    let first = std::mem::replace(&mut self.failures, later)
+                        .into_values()
+                        .next();
+                    status.entry().store(first.unwrap_or(S_OK), Ordering::Release);
+                }
+            }
         }
     }
 }
@@ -742,8 +746,13 @@ const PAGE: usize = 64 * 1024;
 enum Command {
     Read(Request),
     Status(Status),
+    Event(usize),
 }
 
+enum Completion {
+    Status(Status),
+    Event(usize),
+}
 
 /// A status entry to write, holding a reference on its array.
 struct Status {
@@ -784,6 +793,27 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(this, Command::Status(Status { array, index }));
+}
+
+/// IDStorageQueueX1: set an event after all preceding reads have finished.
+extern "system" fn enqueue_set_event(this: QueueRef, event: usize) {
+    if event == 0 {
+        tracing::warn!("dstorage: EnqueueSetEvent without an event");
+        return;
+    }
+    queue(this, Command::Event(event));
+}
+
+fn set_event(event: usize) {
+    #[cfg(windows)]
+    let set = unsafe {
+        windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
+    };
+    #[cfg(not(windows))]
+    let set = crate::host_posix::SetEvent(event as *mut c_void);
+    if set == 0 {
+        tracing::warn!(event, "dstorage: an EnqueueSetEvent event could not be set");
+    }
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
@@ -1160,9 +1190,8 @@ fn filled(array: *const usize, n: usize) -> Vec<usize> {
     pages
 }
 
-/// Slots by the 2020 order, which the argument shapes at
-/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// Slots by the 2020 order, followed by the X1 and X2 extensions.
+static QUEUE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
@@ -1175,6 +1204,8 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
+    enqueue_set_event as *const (), // 0x60 (X1: set an event)
+    missing::<13> as *const (),     // 0x68 (X2: queue info)
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1189,8 +1220,32 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use std::time::{Duration, Instant};
 
+    #[cfg(not(windows))]
+    use crate::host_posix::{CloseHandle, CreateEventW, WaitForSingleObject};
+    #[cfg(windows)]
+    use windows_sys::Win32::Foundation::CloseHandle;
+    #[cfg(windows)]
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[allow(unused_unsafe)]
+    fn test_event() -> *mut c_void {
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        event
+    }
+
+    #[allow(unused_unsafe)]
+    fn event_state(event: *mut c_void) -> u32 {
+        unsafe { WaitForSingleObject(event, 0) }
+    }
+
+    #[allow(unused_unsafe)]
+    fn close_event(event: *mut c_void) {
+        assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
@@ -1363,6 +1418,28 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
         assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
+    }
+
+    #[test]
+    fn x1_queue_has_an_event_slot() {
+        let iid = Guid::new(
+            0x3c02_cb0c,
+            0xc050,
+            0x4195,
+            [0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5],
+        );
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 8,
+            priority: 0,
+            name: c"test-x1".as_ptr(),
+            unknown: 1,
+        };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create_queue(factory().cast(), &desc, &iid, &mut queue), S_OK);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+        assert_eq!(QUEUE_VTABLE.0.len(), 14);
+        assert_eq!(QUEUE_VTABLE.0[12], enqueue_set_event as *const ());
     }
 
     fn compress_zlib(plain: &[u8]) -> Vec<u8> {
@@ -1580,6 +1657,68 @@ mod tests {
         assert_eq!(results(), (E_PENDING, E_PENDING));
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    #[test]
+    fn an_event_waits_for_prior_reads_and_keeps_their_failure() {
+        let event = test_event();
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, 0, 16);
+        read(&mut l, 0, 0, 16);
+        let lane = l.lanes.get_mut(&0).unwrap();
+        lane.unsubmitted.push(Command::Event(event as usize));
+        add_ref_instance(array);
+        lane.unsubmitted.push(Command::Status(Status { array, index: 0 }));
+        // SAFETY: this status array was created by the test.
+        (unsafe { &(*array).state.entries })[0].store(E_PENDING, Ordering::Release);
+        l.submit(0);
+
+        let first = l.start().unwrap();
+        let second = l.start().unwrap();
+        l.finish(&second, Ok(()));
+        assert_eq!(event_state(event), 0x102);
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+        l.finish(&first, Err(INVALID_DATA));
+        assert_eq!(event_state(event), 0);
+        assert_eq!(result(array.cast(), 0), INVALID_DATA);
+        assert_eq!(release(array), 0);
+        close_event(event);
+    }
+
+    #[test]
+    fn x1_event_slot_is_delivered_with_submitted_work() {
+        let (queue, array) = (new_queue(1), status_array(1));
+        let event = test_event();
+        let source = [1u8, 2, 3, 4];
+        let mut out = [0u8; 4];
+        enqueue(
+            queue,
+            &request(MEMORY_SOURCE, out.as_mut_ptr().cast(), 4, source.as_ptr().cast(), 0, 4),
+        );
+        let enqueue_event: extern "system" fn(*mut c_void, usize) = call(queue, 0x60);
+        enqueue_event(queue, event as usize);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(event_state(event), 0);
+        assert_eq!(out, source);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+        assert_eq!(release(array.cast::<Instance<StatusArray>>()), 0);
+        close_event(event);
+    }
+
+    #[test]
+    fn closing_a_queue_does_not_set_an_unsubmitted_event() {
+        let queue = new_queue(1);
+        let event = test_event();
+        let enqueue_event: extern "system" fn(*mut c_void, usize) = call(queue, 0x60);
+        enqueue_event(queue, event as usize);
+        void(queue, 0x40);
+        assert_eq!(event_state(event), 0x102);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+        close_event(event);
     }
 
     #[test]
