@@ -7,7 +7,7 @@ const THREADS: usize = 128;
 
 // The body of the first-lane loop tested on Metal in commit 9b0ff5a9. Lanes
 // with v0 < s0 stay in the loop for four iterations; the rest leave after one.
-const FIRST_LANE_LOOP: &[u32] = include!("../../../tests/fixtures/shaders/first-lane-loop.in");
+const FIRST_LANE_LOOP: &[u32] = include!("../../../tests/fixtures/shaders/first-lane-loop.txt");
 
 // All lanes store the first active lane's thread id after restoring EXEC.
 const MASKED_FIRST_LANE: &[u32] = &[
