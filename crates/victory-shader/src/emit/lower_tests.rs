@@ -8,6 +8,99 @@ use crate::{io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+/// A branch to End beside a cross-half meeting. Its condition is either a
+/// root constant or the first lane's thread ID, which may differ by half.
+fn end_beside_meeting(lane_condition: bool) -> NativeProgram {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7E0E_0281, // v_mov_b32 v7, 1
+    ];
+    if lane_condition {
+        words.extend_from_slice(&[
+            0x7E3E_0500, // v_readfirstlane_b32 s31, v0
+            0xBF06_801F, // s_cmp_eq_u32 s31, 0
+        ]);
+    } else {
+        words.extend_from_slice(&[
+            0xBE9F_0300, // s_mov_b32 s31, s0
+            0xBF06_801F, // s_cmp_eq_u32 s31, 0
+        ]);
+    }
+    words.push(0xBF85_0017); // s_cbranch_scc1 over 23 dwords to end
+    words.extend_from_slice(&super::super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+        S_ENDPGM,
+    ]);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam { sgprs: 4, ..root(RootType::Constants, 0, 0) },
+            root(RootType::Table, 4, 1),
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+#[test]
+fn end_beside_meeting_accepts_root_condition_and_keeps_lane_guard() {
+    for lane_condition in [false, true] {
+        let native = end_beside_meeting(lane_condition);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let (branch, when) = st.exits.iter().enumerate().find_map(|(b, exit)| match exit {
+            structure::LaneExit::Branch { when, .. } => Some((b, *when)),
+            _ => None,
+        }).unwrap();
+        assert_eq!(super::root_uniform_branch(&p, &native, &st, when), !lane_condition);
+        if !lane_condition {
+            let mut missing_user_input = native.clone();
+            if let StageIo::Cs(ref mut cs) = missing_user_input.io {
+                cs.rsrc2 &= !(0x1F << 1);
+            }
+            assert!(!super::root_uniform_branch(&p, &missing_user_input, &st, when));
+        }
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+        };
+        let was = super::TEST_HOST_WAVE.replace(Some(32));
+        let bad = std::collections::HashMap::new();
+        let state = super::Lower::new(&parts, &bad);
+        assert!(state.half_sync_slot.is_some());
+        assert_eq!(state.end_coupled.contains(&branch), lane_condition);
+        if !lane_condition {
+            lower(&parts).expect("root-uniform end branch translates");
+        } else {
+            assert!(matches!(
+                lower(&parts),
+                Err(crate::ShaderError::Unsupported { what, .. })
+                    if what == "a branch to the end next to a half-wave meeting where not every lane runs"
+            ));
+        }
+        super::TEST_HOST_WAVE.set(was);
+    }
+}
+
 #[test]
 fn packed_pixel_inputs_find_their_second_row() {
     use super::super::container::SigElement;
