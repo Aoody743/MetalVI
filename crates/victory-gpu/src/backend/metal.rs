@@ -757,9 +757,9 @@ pub(crate) fn sweep_retired() {
 pub(crate) fn forget_resource(resource: usize) {
     super::metal_slot_cache::stale();
     prep::resource_gone(resource);
-    super::metal_texture::forget_resource_textures(resource);
-    let Some(Some(b)) = BACKEND.get() else { return };
-    let removed_texture = b.textures.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
+    let backend = BACKEND.get().and_then(Option::as_ref);
+    let removed_texture = super::metal_texture::forget_resource_textures(resource, backend);
+    let Some(b) = backend else { return };
     // T1.5 slice A: release the destroyed texture's charge (saturating).
     if let Some(Some(texture)) = removed_texture {
         FORGOTTEN_TEXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

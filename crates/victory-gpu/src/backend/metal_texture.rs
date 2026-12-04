@@ -182,11 +182,18 @@ pub(crate) fn tracks_memory(address: usize) -> bool {
     FILLED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address)
 }
 
-pub(crate) fn forget_resource_textures(resource: usize) {
+pub(crate) fn forget_resource_textures(resource: usize, backend: Option<&MetalBackend>) -> Option<Option<Arc<MetalTexture>>> {
     FILLED.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, &mut r| r != resource);
     texture_version::forget_resource(resource);
-    if matches!(PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource), Some(e) if e.dirty) {
-        PARTIAL_DIRTY.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    if let Some(backend) = backend {
+        texture_partial_state::with_locked(&PARTIAL_FILLED, &backend.textures, |partial, textures| {
+            texture_partial_state::remove(partial, &PARTIAL_DIRTY, resource);
+            textures.remove(&resource)
+        })
+    } else {
+        let mut partial = PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner());
+        texture_partial_state::remove(&mut partial, &PARTIAL_DIRTY, resource);
+        None
     }
 }
 
@@ -404,33 +411,15 @@ impl MetalBackend {
         if PARTIAL_DIRTY.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return;
         }
-        let entry = {
-            let mut partial = PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner());
-            partial.get_mut(&key).and_then(|v| {
-                if v.dirty {
-                    v.dirty = false;
-                    PARTIAL_DIRTY.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                    Some((v.mem, v.first_mip))
-                } else {
-                    None
-                }
-            })
-        };
-        let Some((mem, prev_first)) = entry else { return };
-        if mem == 0 {
-            return;
-        }
-        let Some(Some(t)) = self.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() else { return };
+        let entry = texture_partial_state::with_locked(&PARTIAL_FILLED, &self.textures, |partial, textures| {
+            texture_partial_state::take(partial, textures, &PARTIAL_DIRTY, key)
+        });
+        let Some((mem, prev_first, t)) = entry else { return };
         let first = self.fill(&t, mem as *const u8, prev_first);
         if first < prev_first {
-            let mut partial = PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner());
-            if first == 0 {
-                if matches!(partial.remove(&key), Some(e) if e.dirty) {
-                    PARTIAL_DIRTY.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                }
-            } else if let Some(v) = partial.get_mut(&key) {
-                v.first_mip = first;
-            }
+            texture_partial_state::with_locked(&PARTIAL_FILLED, &self.textures, |partial, textures| {
+                texture_partial_state::finish(partial, textures, &PARTIAL_DIRTY, key, &t, first);
+            });
         }
     }
 
@@ -459,20 +448,21 @@ impl MetalBackend {
                     Some((texture, partial)) => (Some(Arc::new(texture)), partial),
                     None => (None, None),
                 };
-                self.textures.lock().unwrap_or_else(|e| e.into_inner()).insert(key, made.clone());
                 if let Some(pending) = partial {
-                    // Publish the texture first: a concurrent refill must not
-                    // consume its dirty mark before the texture is visible.
-                    let mut entries = PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner());
-                    let after = crate::watch::mapping_snapshot(pending.entry.mem as usize, pending.entry.size as usize);
-                    texture_partial_state::register(
-                        &mut entries,
-                        &PARTIAL_DIRTY,
-                        key,
-                        pending.entry,
-                        pending.mapping_before_fill.as_ref(),
-                        after.as_ref(),
-                    );
+                    texture_partial_state::with_locked(&PARTIAL_FILLED, &self.textures, |entries, textures| {
+                        let after = crate::watch::mapping_snapshot(pending.entry.mem as usize, pending.entry.size as usize);
+                        texture_partial_state::register(
+                            entries,
+                            &PARTIAL_DIRTY,
+                            key,
+                            pending.entry,
+                            pending.mapping_before_fill.as_ref(),
+                            after.as_ref(),
+                        );
+                        textures.insert(key, made.clone());
+                    });
+                } else {
+                    self.textures.lock().unwrap_or_else(|e| e.into_inner()).insert(key, made.clone());
                 }
                 (made, false)
             });
@@ -695,8 +685,12 @@ impl MetalBackend {
     /// path found it changed when a list sampled it): fills its Metal copy
     /// again.
     pub(crate) fn refill_memory(&self, memory: *const u8) {
-        let Some(r) = FILLED.lock().unwrap_or_else(|e| e.into_inner()).get(&(memory as usize)).copied() else { return };
-        let Some(Some(t)) = self.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&r).cloned() else { return };
+        let (r, t) = {
+            let filled = FILLED.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&r) = filled.get(&(memory as usize)) else { return };
+            let Some(Some(t)) = self.textures.lock().unwrap_or_else(|e| e.into_inner()).get(&r).cloned() else { return };
+            (r, t)
+        };
         static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
@@ -705,14 +699,9 @@ impl MetalBackend {
         // TVM: title re-staged this memory (CPU stream write) before the refill.
         texture_version::mark_dirty(t.texture.handle() as usize, WriterClass::CpuStream, memory as u64);
         let first = self.fill(&t, memory, t.mips);
-        let mut partial = PARTIAL_FILLED.lock().unwrap_or_else(|e| e.into_inner());
-        if first == 0 {
-            if matches!(partial.remove(&r), Some(e) if e.dirty) {
-                PARTIAL_DIRTY.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            }
-        } else if let Some(v) = partial.get_mut(&r) {
-            v.first_mip = first;
-        }
+        texture_partial_state::with_locked(&PARTIAL_FILLED, &self.textures, |partial, textures| {
+            texture_partial_state::finish(partial, textures, &PARTIAL_DIRTY, r, &t, first);
+        });
     }
 
     /// Detiles a title-filled texture's console memory into it (`first_mip..prev_first_mip`
