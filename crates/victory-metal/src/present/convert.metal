@@ -24,7 +24,20 @@ struct Options {
     float exposure;
 };
 
+// A NaN or infinity in a presented texel becomes black. Left alone, the
+// tone map's pow and the later clamp turn it into a black or undefined
+// pixel, and a spatial upscaler can spread that across neighbours.
+float finite_or_zero(float x) {
+    return isfinite(x) ? x : 0.0;
+}
+
+float3 finite_rgb(float3 rgb) {
+    if (!isfinite(rgb.x) || !isfinite(rgb.y) || !isfinite(rgb.z)) return float3(0.0);
+    return rgb;
+}
+
 float3 convert_rgb(float3 rgb, constant Options &opts) {
+    rgb = finite_rgb(rgb);
     if (opts.source_mode == 0) {
         // SDR code values; only decode when the target encodes automatically.
         return opts.srgb_target ? decode_srgb(rgb) : rgb;
@@ -53,5 +66,5 @@ fragment float4 overlay_fragment(Vertex in [[stage_in]], texture2d<float> source
                                  constant Options &opts [[buffer(0)]]) {
     constexpr sampler filter(filter::linear, address::clamp_to_edge);
     float4 texel = source.sample(filter, in.uv);
-    return float4(convert_rgb(texel.rgb, opts), texel.a);
+    return float4(convert_rgb(texel.rgb, opts), finite_or_zero(texel.a));
 }

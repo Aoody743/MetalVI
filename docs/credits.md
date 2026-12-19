@@ -33,6 +33,10 @@ These repositories were evaluated for specific work. Listing one does not mean i
 | [ProjectLeonida/Mandy-MacOS](https://github.com/ProjectLeonida/Mandy-MacOS) | Native host and GFX10-to-SPIR-V-to-Metal shader path. |
 | [AeroUp/scarlettmac-native](https://github.com/AeroUp/scarlettmac-native) | Only `native-runtime/` and `runtime-preview/` were evaluated for reuse under their own GPLv3 notices. The root `patches/` is not a porting source. |
 | [Mesa RADV](https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/amd/vulkan/bvh) | The MIT-licensed BVH sources in `src/amd/vulkan/bvh/`, not a licence claim about the rest of Mesa. |
+| [EleshVaishnav/VIne](https://github.com/EleshVaishnav/VIne) | Wine launch behaviour: keep the display awake, and hold an App Nap activity while Metal work runs. No VIne source was copied. |
+| [sahib453/WinMac](https://github.com/sahib453/WinMac) | `caffeinate` around Metal launches, and the Apple7/8 rule that `RG32Uint` plus `ShaderAtomic` aborts texture creation. No WinMac source was copied. |
+| [fugegate/troy](https://github.com/fugegate/troy) | M1 findings on compute-barrier cost, register spill, and Wine `msync` lost wakeups. Read as research; `WINEMSYNC` is left to the Wine build. |
+| [Florida Driving Sim](https://codeberg.org/RobinWithoutBatman/florida-driving-sim) | Present-path note that non-finite texels can black out an upscaler. The sanitizer in `convert.metal` is MetalVI's own. |
 
 Check the licence on the **exact revision and files** before porting. Preserve the original notices and authorship, and record the source repository and commit. A comparison, idea or benchmark is not permission to copy code.
 

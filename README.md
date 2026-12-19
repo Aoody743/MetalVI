@@ -218,7 +218,7 @@ VICTORY_NO_HANG_WATCHDOG=1 \
 /path/to/MetalVI/scripts/run-mac.sh /path/to/MetalVI/target/x86_64-pc-windows-gnullvm/release/victory.exe \
   run --execute --console series-x 'Z:\Users\<you>\path\to\your\game_dump\title.exe' 2>&1 | tee run.log
 ```
-Use `--console series-x`. Series S is not the default, and it does not boot reliably yet. Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the console output. Re-run the warm after updating: any translator change invalidates the shader cache, and a cold cache means long black stalls.
+Use `--console series-x`. Series S is not the default, and it does not boot reliably yet. Always pipe through `2>&1 | tee`: under Wine, redirecting with `>` drops the console output. Re-run the warm after updating: any translator change invalidates the shader cache, and a cold cache means long black stalls. `scripts/run-mac.sh` and the shader warm-up hold the display awake with `caffeinate`, and the Metal unix library keeps the Wine process out of App Nap.
 
 ### A few useful variables
 | Variable | Effect |
@@ -277,6 +277,7 @@ Contributions from people **and AI coding agents** are welcome. Work is split in
 - Change the default behaviour rather than adding an opt-in switch. The console profile is the exception: it stays Series X until Series S boots and MetalFX is connected.
 - Include how you verified a change (commands and output) in your PR.
 - GPU tests without the game, on a Mac with victorymetal installed: `scripts/macos/build-fixtures.sh` builds the test shaders from `tests/fixtures/shaders` (once), and `scripts/macos/gpu-tests.sh --ignored` runs every Metal test in a process of its own.
+- Host checks that need neither Wine nor the game: `scripts/macos/host-guards-test.sh`.
 
 ## Legal
 

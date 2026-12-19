@@ -287,6 +287,12 @@ _mw_count_vmsc_entries() {
 _mw_run_bounded() {
   local timeout_secs="$1"
   shift
+  # Same wake assertion as scripts/run-mac.sh: a long shader warm-up should
+  # not pause because the display slept. The timeout still signals this
+  # process; caffeinate forwards it to Wine.
+  if [[ -x /usr/bin/caffeinate ]]; then
+    set -- /usr/bin/caffeinate -dim "$@"
+  fi
   if [[ "$timeout_secs" -le 0 ]]; then
     "$@"
     return $?

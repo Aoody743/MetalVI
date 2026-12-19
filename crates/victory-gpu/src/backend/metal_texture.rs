@@ -531,6 +531,9 @@ impl MetalBackend {
             _ => (WMTTextureType::WMTTextureType2D, 1, 1),
         };
         // shader read | shader write | render target | pixel format view
+        // ShaderAtomic stays off. On a GPU without 64-bit texture atomics,
+        // RG32Uint plus that usage bit aborts texture creation. This backend
+        // lowers 64-bit image atomics to ordinary RG32Uint loads and stores.
         let mut usage = 1 | 0x10;
         if d.flags & UNORDERED != 0 {
             usage |= 2;

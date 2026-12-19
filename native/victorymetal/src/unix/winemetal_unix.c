@@ -35,6 +35,20 @@ execute_on_main(dispatch_block_t block) {
  * count goes to VM_ArchiveAddFailures, the first few to stderr. */
 static _Atomic uint64_t archive_add_failures;
 
+/* The Wine process is the one drawing. Without an activity token macOS can
+ * App-Nap it once the window is hidden or the machine is left alone, and
+ * submit threads then stall. Held for the life of the process. Idle system
+ * sleep stays allowed; the launcher's caffeinate covers the display. */
+static id vm_activity;
+
+__attribute__((constructor)) static void vm_keep_responsive(void) {
+  @autoreleasepool {
+    vm_activity = [[[NSProcessInfo processInfo]
+        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                          reason:@"MetalVI Wine Metal runtime"] retain];
+  }
+}
+
 static void
 archive_add_failed(NSError *err, const char *kind) {
   uint64_t n = atomic_fetch_add(&archive_add_failures, 1) + 1;

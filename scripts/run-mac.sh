@@ -97,4 +97,10 @@ if [[ -f "$SCRIPT_DIR/macos/warm-metal.sh" ]]; then
   fi
 fi
 
+# Keep the display and the machine awake for the Wine process. A run left
+# alone can otherwise stall once the display sleeps and macOS throttles the
+# hidden window. caffeinate drops the assertion when Wine exits.
+if [[ -x /usr/bin/caffeinate ]]; then
+  exec /usr/bin/caffeinate -dim "$WINE_ROOT/bin/wine" "$@"
+fi
 exec "$WINE_ROOT/bin/wine" "$@"

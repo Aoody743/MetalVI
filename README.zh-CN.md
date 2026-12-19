@@ -221,7 +221,7 @@ VICTORY_NO_HANG_WATCHDOG=1 \
 /path/to/MetalVI/scripts/run-mac.sh /path/to/MetalVI/target/x86_64-pc-windows-gnullvm/release/victory.exe \
   run --execute --console series-x 'Z:\Users\<you>\path\to\your\game_dump\title.exe' 2>&1 | tee run.log
 ```
-用 `--console series-x`。Series S 还不是默认，也还不能稳定启动。一定要用 `2>&1 | tee`：在 Wine 下用 `>` 重定向会丢掉控制台输出。更新代码以后要重新预热：着色器翻译器一改，着色器缓存就全部失效，冷缓存会导致长时间黑屏。
+用 `--console series-x`。Series S 还不是默认，也还不能稳定启动。一定要用 `2>&1 | tee`：在 Wine 下用 `>` 重定向会丢掉控制台输出。更新代码以后要重新预热：着色器翻译器一改，着色器缓存就全部失效，冷缓存会导致长时间黑屏。`scripts/run-mac.sh` 和着色器预热会用 `caffeinate` 保持显示器唤醒，Metal unix 库会让 Wine 进程不被 App Nap 降速。
 
 ### 几个常用变量
 | 变量 | 作用 |
@@ -280,6 +280,7 @@ VICTORY_NO_HANG_WATCHDOG=1 \
 - 直接改默认行为，不要新增可选开关。主机配置是例外：Series S 能启动、MetalFX 接上之前，保持 Series X。
 - 在 PR 里写明你是怎么验证的（命令和输出）。
 - 不用游戏的 GPU 测试（需要在装了 victorymetal 的 Mac 上）：`scripts/macos/build-fixtures.sh` 从 `tests/fixtures/shaders` 构建测试着色器（只需一次），`scripts/macos/gpu-tests.sh --ignored` 让每个 Metal 测试各自在独立进程里运行。
+- 既不需要 Wine 也不需要游戏的宿主检查：`scripts/macos/host-guards-test.sh`。
 
 ## 法律声明
 
